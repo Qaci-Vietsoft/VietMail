@@ -1,0 +1,31 @@
+schema: spec-driven
+
+context: |
+  Project: VietMail — Desktop Email Client (Windows-first) + Self-hosted Mail Server (Stalwart)
+  Reference architecture: MailCraft (pure Rust, layered crates, hostile-input safety)
+  Client stack:
+    - Language: Rust (pure Rust, unsafe_code forbidden where practical)
+    - UI: egui / eframe + wgpu (native GPU, no WebView/Electron)
+    - Networking & TLS: rustls + rustls-platform-verifier
+    - HTML Rendering: safe HTML-to-display-blocks parser (no JS, remote assets blocked by default)
+    - Offline Storage: append-only log + SHA-256 content-addressed blobs
+    - Offline Search: pure-Rust inverted word index + Vietnamese accent-folding tokenizer (đ/Đ -> d)
+    - MIME: mail-parser, mail-builder
+    - Credentials: Windows Credential Manager (OS credential store)
+    - Cryptography: RustCrypto (cms, x509-cert, pkcs12, rsa, p256, p384, aes-gcm) + Windows Cert Store (schannel) for S/MIME; pgp (rPGP, MIT/Apache-2.0) + gpg-agent (Assuan) for OpenPGP
+  Server stack:
+    - Primary mail server: Stalwart (JMAP, IMAP, SMTP, ManageSieve / JMAP Sieve, spam/phishing filter, JMAP Sharing / IMAP ACL)
+    - External providers: Gmail (OAuth 2.0 + PKCE, XOAUTH2, X-GM-THRID, X-GM-LABELS), Outlook/M365 (OAuth 2.0 + PKCE, Microsoft Graph or XOAUTH2), generic IMAP/SMTP + DNS SRV (RFC 6186)
+
+rules:
+  proposal:
+    - Keep scope tightly aligned with the 9 core Email capabilities
+    - Explicitly state out-of-scope items and key architectural trade-offs
+  specs:
+    - Every requirement MUST use RFC 2119 keywords (SHALL or MUST)
+    - Every requirement MUST include at least one testable #### Scenario with GIVEN/WHEN/THEN
+    - Treat all external inputs (MIME, HTML, headers, server responses, attachments) as hostile
+  design:
+    - Document security boundaries, offline/sync conflict rules, and pure-Rust crate choices
+  tasks:
+    - Organize tasks by milestone with small, independently verifiable checkbox items

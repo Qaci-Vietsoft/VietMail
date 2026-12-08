@@ -5,11 +5,14 @@
 
 use serde::{Deserialize, Serialize};
 use vietmail_core_types::{
-    AccountId, AccountRecord, DraftId, EmailAddress, ErrorCode, Keyword, MailboxId, MessageId, OutboxItemId,
-    OutboxState, PendingOpId, UtcTimestamp,
+    AccountId, AccountRecord, DisplayBlock, DraftId, EmailAddress, ErrorCode, Keyword, MailboxId, MessageId,
+    OutboxItemId, OutboxState, PendingOpId, SignatureReport, UtcTimestamp,
 };
 use vietmail_model::Rule;
-use vietmail_ports::{BlobRef, MailboxRecord, MailboxRights, MessageRecord, OutboxItem, Page, RemoteMessage};
+use vietmail_ports::{
+    BlobRef, CertMetadata, KeyHandle, MailboxRecord, MailboxRights, MessageRecord, OutboxItem, Page, RemoteMessage,
+    SecretString,
+};
 
 /// A state-changing request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +74,53 @@ pub enum Command {
     ResolveReview { account: AccountId, item: OutboxItemId, resolution: ReviewResolution },
     /// Dispatch every due outbox item now (the background worker does this on its own).
     ProcessOutbox { account: AccountId },
+
+    // ---- security (S/MIME, OpenPGP) -------------------------------------------------------
+    /// Decrypts and verifies a message and converts it for display. The plaintext exists only
+    /// in the returned view (RAM): never in a blob, the store or the search index.
+    ReadMessage { account: AccountId, message: MessageId },
+    /// Imports a `.p12` / `.pfx` into the OS certificate store as the account's S/MIME identity;
+    /// only its public metadata is kept.
+    ImportPkcs12 { account: AccountId, pfx: Vec<u8>, password: Pkcs12Password },
+    /// The account's OpenPGP certificate and the `gpg-agent` keygrips of its signing key and
+    /// encryption subkey.
+    SetPgpIdentity { account: AccountId, certificate: Vec<u8>, signing: KeyHandle, decryption: KeyHandle },
+    /// Adds OpenPGP public keys (armored or binary) to the keyring, `Unverified` until confirmed.
+    ImportPublicKey { account: AccountId, data: Vec<u8> },
+    /// The user compared the fingerprint out of band: the key becomes `Verified`.
+    ConfirmKeyFingerprint { account: AccountId, fingerprint: String },
+    /// Remote images for this sender (never on a message with a decrypted part, nor in Junk).
+    AllowRemoteImages { account: AccountId, sender: String, allow: bool },
+}
+
+/// The password of a `.p12` / `.pfx`: wiped from memory on drop, never printed, and serialized
+/// as an empty string (a command echoed or logged does not carry it).
+#[derive(Clone, PartialEq, Eq)]
+pub struct Pkcs12Password(pub SecretString);
+
+impl Pkcs12Password {
+    #[must_use]
+    pub fn new(password: String) -> Self {
+        Self(SecretString::new(password))
+    }
+}
+
+impl std::fmt::Debug for Pkcs12Password {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Pkcs12Password([redacted])")
+    }
+}
+
+impl Serialize for Pkcs12Password {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str("")
+    }
+}
+
+impl<'de> Deserialize<'de> for Pkcs12Password {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Self::new)
+    }
 }
 
 /// What a command produced.
@@ -92,6 +142,49 @@ pub enum CommandResult {
     RulesSaved { on_server: bool },
     /// Someone else changed the message first; nothing was overwritten.
     Conflict { conflict: Conflict },
+    /// A message ready to read.
+    Reading { view: Box<MessageView> },
+    /// The public metadata of an imported certificate.
+    Certificate { metadata: CertMetadata },
+    /// Fingerprints of the OpenPGP keys added.
+    Keys { fingerprints: Vec<String> },
+}
+
+/// The secure-mail protocol of a message or a draft.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecureProtocol {
+    Smime,
+    OpenPgp,
+}
+
+/// Signing / encryption chosen for a draft.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityOptions {
+    pub protocol: Option<SecureProtocol>,
+    pub sign: bool,
+    pub encrypt: bool,
+}
+
+/// One signature found while reading.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignatureView {
+    pub protocol: SecureProtocol,
+    pub report: SignatureReport,
+    /// The certificate subject (S/MIME) or key fingerprint (OpenPGP), when known.
+    pub signer: Option<String>,
+}
+
+/// A message as displayed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageView {
+    /// Every displayable part, converted in isolation (`PartBoundary` between parts).
+    pub blocks: Vec<DisplayBlock>,
+    pub signatures: Vec<SignatureView>,
+    /// Some part was decrypted: remote content is blocked for the whole message.
+    pub decrypted: bool,
+    /// Parts that could not be decrypted or verified, and why (`crypto_*` codes).
+    pub problems: Vec<ErrorCode>,
 }
 
 /// A read-only request.
@@ -219,6 +312,9 @@ pub struct DraftContent {
     /// The signature block as the user left it; changing it marks the signature as edited.
     #[serde(default)]
     pub signature: Option<SignatureBlock>,
+    /// Signing / encryption applied when the draft is sent.
+    #[serde(default)]
+    pub security: SecurityOptions,
 }
 
 /// A file attached to a draft (content stored with [`Command::PutAttachment`]).

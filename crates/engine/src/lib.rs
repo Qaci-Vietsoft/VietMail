@@ -5,6 +5,8 @@
 //! - Two-way sync with conflict rules, folders, labels, rules, push and search (task 4.2).
 //! - Drafts, signatures, templates and the outbox state machine (task 4.3).
 //! - Shared mailboxes: mounting, rights, Send-As and the workflow keywords (task 4.4).
+//! - S/MIME and OpenPGP: reading (decryption, verification, EFAIL-safe rendering), identities,
+//!   recipient keys and signed / encrypted sending (tasks 5.1–5.3).
 //!
 //! Every outside dependency is a port ([`vietmail_ports`]); the composition root builds the
 //! store, the secret vault and each account's [`vietmail_ports::MailBackend`] and hands them
@@ -15,6 +17,7 @@ mod accounts;
 mod api;
 mod compose;
 mod core;
+mod crypto;
 mod facade;
 mod folders;
 mod messages;
@@ -25,8 +28,10 @@ mod sync;
 
 pub use api::{
     AccountStatus, AccountView, Command, CommandResult, Conflict, DomainEvent, Draft, DraftAttachment, DraftContent,
-    DraftKind, DraftOrigin, EngineError, MailboxView, OriginAction, Query, QueryResult, ReviewResolution,
-    SendSchedule, SignatureBlock, Signatures, SyncReport,
+    DraftKind, DraftOrigin, EngineError, MailboxView, MessageView, OriginAction, Pkcs12Password, Query, QueryResult,
+    ReviewResolution, SecureProtocol, SecurityOptions, SendSchedule, SignatureBlock, SignatureView, Signatures,
+    SyncReport,
 };
 pub use core::{EngineConfig, EngineDeps};
+pub use crypto::CryptoDeps;
 pub use facade::EngineFacade;

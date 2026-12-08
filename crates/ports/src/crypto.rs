@@ -17,7 +17,8 @@ pub struct KeyHandle(pub String);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyInfo {
     pub handle: KeyHandle,
-    /// DER X.509 certificate (S/MIME) or binary public key (OpenPGP).
+    /// DER X.509 certificate (Windows CNG) or the public key as a canonical S-expression
+    /// (`gpg-agent` `READKEY`).
     pub public: Vec<u8>,
 }
 
@@ -50,9 +51,16 @@ pub enum KeyEncryptionAlgorithm {
 /// `PKSIGN` / `PKDECRYPT`). May block for a PIN prompt; the engine calls it off the async runtime.
 pub trait KeyProvider: Send + Sync {
     fn list_keys(&self) -> Result<Vec<KeyInfo>, ErrorCode>;
-    /// Signs a precomputed digest.
+    /// Signs a precomputed digest. The signature comes back raw: the RSA signature integer
+    /// (big-endian, modulus length), ECDSA `r ‖ s` (IEEE P1363, each half the curve size) or the
+    /// 64-byte Ed25519 signature. Callers re-encode it for their format (CMS, OpenPGP MPIs).
     fn sign_digest(&self, key: &KeyHandle, algorithm: SignatureAlgorithm, digest: &[u8]) -> Result<Vec<u8>, ErrorCode>;
-    /// Unwraps a content-encryption key; the result is wiped on drop.
+    /// Runs the private-key half of key transport; the result is wiped on drop.
+    ///
+    /// - RSA: `wrapped` is the encrypted key; the result is the plaintext with the padding
+    ///   removed (the CMS content-encryption key, or the OpenPGP `algo ‖ key ‖ checksum`).
+    /// - ECDH / X25519: `wrapped` is the sender's ephemeral public point; the result is the
+    ///   shared secret, and the caller runs the KDF and key unwrap of its format.
     fn decrypt_key(
         &self,
         key: &KeyHandle,

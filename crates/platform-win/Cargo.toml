@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 vietmail-core-types.workspace = true
 vietmail-ports.workspace = true
+vietmail-smime.workspace = true
 zeroize.workspace = true
 getrandom.workspace = true
 aes-gcm.workspace = true
@@ -20,6 +21,10 @@ windows.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+vietmail-openpgp.workspace = true
+vietmail-mime-codec.workspace = true
+pgp.workspace = true
+x25519-dalek = { version = "2", features = ["static_secrets"] }
 
 # The only crate allowed `unsafe`: `deny` (not `forbid`) so that an FFI module can opt in with
 # `#[allow(unsafe_code)]`, and every block there carries a `// SAFETY:` comment.

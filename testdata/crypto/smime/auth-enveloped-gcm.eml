@@ -1,0 +1,23 @@
+From: alice@example.com
+To: bob@example.com
+Subject: auth-enveloped-gcm
+Date: Tue, 01 Dec 2026 10:00:00 +0700
+Message-ID: <auth-enveloped-gcm@example.com>
+MIME-Version: 1.0
+Content-Disposition: attachment; filename="smime.p7m"
+Content-Type: application/pkcs7-mime; smime-type=authEnveloped-data; name="smime.p7m"
+Content-Transfer-Encoding: base64
+
+MIICJwYLKoZIhvcNAQkQARegggIWMIICEgIBADGCAVQwggFQAgEAMDgwIDEeMBwG
+A1UEAwwVVmlldE1haWwgVGVzdCBSb290IENBAhRY15ABczEAELPqMhg6uzjclML3
+7DANBgkqhkiG9w0BAQEFAASCAQAgOiOb3K7I1Rt9iRfjZuLiGEd+T1yGG8xdG0gj
+FHnGdCGwKXCPRnnF5ksWEuX7h8fX2baaG6r12z+BRGam2G+On7ZeibgozVlESne/
+gR9XtrTHYGqCvwcbiKxm+Luy1EkkpgKQ/OQe31sN60Pu4s9iG6buRyYyQ/2wA99g
+jKAdxBrFh+3xeZqGhaGWP61TZ0Sorq3vF8ALfRcwyeyoSzrj8h4NJB4q7VUl+u4P
+m0JTIgIpMdEVaOR1XTisAA4m7lW2fl/KtYmCCV75ADeEGkw7d5bQ9Uw1V11TfXWD
+yL8eBHzn6lGl+fJ1J0IguNDlrZINNsz0ORqQQA47Wxt4/RKmMIGiBgkqhkiG9w0B
+BwEwHgYJYIZIAWUDBAEuMBEEDFB8ds1aR7faJ9ZfgQIBEIB1t3np5k7c5r0uM/ch
+Zy366K9bI/hppQuO2LELmzcMz97jegKL1cx4CCs+eDO5QJr+FWBOQZJhPHkYE/IM
+TfsmWAEiAQX8wlI3RVGlwSLNVEPxe6VSaER4hXXJ07sMrqefMdi19EB9TQwFZcYw
+UwhBOytwb87VBBBrxakUGi6mwZEgA3LDjYRd
+

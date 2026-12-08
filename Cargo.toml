@@ -19,6 +19,9 @@ vietmail-search-index = { path = "crates/search-index" }    # L1
 vietmail-mime-codec = { path = "crates/mime-codec" }        # L2
 vietmail-proto-imap-smtp = { path = "crates/proto-imap-smtp" } # L2
 vietmail-proto-jmap = { path = "crates/proto-jmap" }        # L2
+vietmail-smime = { path = "crates/smime" }                  # L2
+vietmail-openpgp = { path = "crates/openpgp" }              # L2
+vietmail-html-blocks = { path = "crates/html-blocks" }      # L1
 vietmail-storage = { path = "crates/storage" }              # L3
 
 # external (licences: MIT OR Apache-2.0 unless noted; checked by `cargo deny check`)
@@ -50,9 +53,25 @@ getrandom = "0.4"
 # Windows adapters (task 3.4): raw Win32 for Credential Manager / ShellExecute (unsafe kept in
 # platform-win, each block with `// SAFETY:`), the WinRT projection for toasts (safe calls),
 # AES-256-GCM for token bundles too large for Credential Manager.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 windows = { version = "0.62", features = ["Foundation", "Data_Xml_Dom", "UI_Notifications"] }
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"] }
+# cryptography (tasks 5.1-5.2). Asymmetric side: the RustCrypto generation rPGP 0.22 is built on
+# (der 0.7, rsa 0.9, p256 0.13), so S/MIME and OpenPGP share one copy. Symmetric side: the same
+# aes 0.9 / cipher 0.5 generation as `aes-gcm` above.
+cms = "0.2.3"
+x509-cert = { version = "0.2.5", default-features = false }
+der = { version = "0.7", features = ["alloc", "derive", "oid"] }
+spki = "0.7"
+const-oid = "0.9"
+rsa = { version = "0.9", default-features = false, features = ["std", "u64_digit"] }
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+p384 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+aes = "0.9"
+cbc = { version = "0.2", features = ["alloc"] }
+# rPGP with `default-features = false`: no C bzip2 (bzip2-sys is banned in deny.toml).
+pgp = { version = "0.22", default-features = false }
 
 # dev
 proptest = "1"

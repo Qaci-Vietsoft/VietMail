@@ -15,7 +15,9 @@ use vietmail_core_types::{
     JmapEmailId, Keyword, LabelModel, MailboxId, MailboxRole, MessageId, Protocol, ProviderKind, PushMode,
     ServerMailboxRef, ServerMessageRef, UtcTimestamp,
 };
-use vietmail_engine::{Command, CommandResult, DomainEvent, EngineConfig, EngineDeps, EngineFacade, Query, QueryResult, SyncReport};
+use vietmail_engine::{
+    Command, CommandResult, CryptoDeps, DomainEvent, EngineConfig, EngineDeps, EngineFacade, Query, QueryResult, SyncReport,
+};
 use vietmail_ports::{
     ChangeSet, ChangesOutcome, ChangesRequest, Clock, ConcurrencyGuard, MailBackend, MailStore, MailboxRecord,
     MailboxRights, MessageRecord, Notification, NotificationKind, Notifier, OpOutcome, Page, PushSignal, RemoteIdentity,
@@ -801,18 +803,30 @@ pub struct Harness {
     pub events: broadcast::Receiver<DomainEvent>,
     pub dir: Arc<tempfile::TempDir>,
     pub background: bool,
+    pub crypto: Option<CryptoDeps>,
 }
 
 impl Harness {
     pub fn new() -> Self {
-        Self::open(Arc::new(tempfile::tempdir().unwrap()), ManualClock::new(T0), Arc::default(), false)
+        Self::open(Arc::new(tempfile::tempdir().unwrap()), ManualClock::new(T0), Arc::default(), false, None)
     }
 
     pub fn background() -> Self {
-        Self::open(Arc::new(tempfile::tempdir().unwrap()), ManualClock::new(T0), Arc::default(), true)
+        Self::open(Arc::new(tempfile::tempdir().unwrap()), ManualClock::new(T0), Arc::default(), true, None)
     }
 
-    fn open(dir: Arc<tempfile::TempDir>, clock: Arc<ManualClock>, secrets: Arc<MemorySecrets>, background: bool) -> Self {
+    /// An engine with key providers, its clock at `now_ms`.
+    pub fn with_crypto(crypto: CryptoDeps, now_ms: i64) -> Self {
+        Self::open(Arc::new(tempfile::tempdir().unwrap()), ManualClock::new(now_ms), Arc::default(), false, Some(crypto))
+    }
+
+    fn open(
+        dir: Arc<tempfile::TempDir>,
+        clock: Arc<ManualClock>,
+        secrets: Arc<MemorySecrets>,
+        background: bool,
+        crypto: Option<CryptoDeps>,
+    ) -> Self {
         let store = Arc::new(FileMailStore::open(dir.path()).unwrap());
         let notes = Arc::new(RecordingNotifier::default());
         let config = EngineConfig {
@@ -827,17 +841,18 @@ impl Harness {
                 secrets: Arc::clone(&secrets) as Arc<dyn SecretStore>,
                 clock: Arc::clone(&clock) as Arc<dyn Clock>,
                 notifier: Some(Arc::clone(&notes) as Arc<dyn Notifier>),
+                crypto: crypto.clone(),
             },
             config,
         )
         .unwrap();
         let events = engine.subscribe();
-        Self { engine, store, clock, secrets, notes, events, dir, background }
+        Self { engine, store, clock, secrets, notes, events, dir, background, crypto }
     }
 
     /// Simulates closing and reopening the application (same disk, same clock).
     pub async fn restart(self) -> Self {
-        let Self { engine, store, clock, secrets, dir, background, .. } = self;
+        let Self { engine, store, clock, secrets, dir, background, crypto, .. } = self;
         drop(engine);
         // Background tasks may still hold the store for a moment.
         let mut store = store;
@@ -853,7 +868,7 @@ impl Harness {
                 }
             }
         }
-        let h = Self::open(dir, clock, secrets, background);
+        let h = Self::open(dir, clock, secrets, background, crypto);
         h.engine.start().await.unwrap();
         h
     }

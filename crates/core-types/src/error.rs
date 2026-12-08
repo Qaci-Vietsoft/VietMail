@@ -84,6 +84,25 @@ pub enum ErrorCode {
     /// An OpenPGP encrypted packet lacks a Modification Detection Code.
     #[error("crypto_missing_mdc")]
     CryptoMissingMdc,
+    /// The message uses an algorithm or structure this build does not implement.
+    #[error("crypto_unsupported")]
+    CryptoUnsupported { feature: CryptoFeature },
+    /// The message is not encrypted to any key the user holds.
+    #[error("crypto_no_decryption_key")]
+    CryptoNoDecryptionKey,
+    /// Decryption failed: wrong key, corrupted data or a failed integrity check (GCM tag,
+    /// CBC padding, OpenPGP MDC). No partial plaintext is released.
+    #[error("crypto_decryption_failed")]
+    CryptoDecryptionFailed,
+    /// Encrypting needs a public key for this recipient that is missing or not yet confirmed.
+    #[error("crypto_recipient_key")]
+    CryptoRecipientKey { address: String, problem: RecipientKeyProblem },
+    /// Signing or encrypting needs the user's own certificate / key, and none is configured.
+    #[error("crypto_identity_missing")]
+    CryptoIdentityMissing,
+    /// A certificate, CMS structure or OpenPGP packet could not be decoded.
+    #[error("crypto_malformed")]
+    CryptoMalformed,
 
     // ---- generic ------------------------------------------------------------------------
     /// A hard bound protecting against hostile input was exceeded.
@@ -194,6 +213,12 @@ pub enum PlatformService {
     /// Writing the `Zone.Identifier` stream (Mark-of-the-Web).
     MarkOfTheWeb,
     RandomNumbers,
+    /// The OS key store (Windows CNG `NCryptSignHash` / `NCryptDecrypt`).
+    KeyStore,
+    /// The OS certificate services (CryptoAPI chain building, `PFXImportCertStore`).
+    CertificateStore,
+    /// `gpg-agent` (Assuan over the `S.gpg-agent` TCP socket).
+    GpgAgent,
 }
 
 /// Why an attachment is blocked.
@@ -218,6 +243,31 @@ pub enum CryptoAlgorithm {
     Md5,
     Sha1,
     RsaKeyTooShort,
+    /// 3DES, RC2, DES, CAST5, IDEA content encryption.
+    LegacyCipher,
+}
+
+/// A cryptographic feature the message needs and this build lacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CryptoFeature {
+    /// A digest, signature, key-transport or content-encryption algorithm.
+    Algorithm,
+    /// A recipient kind other than key transport (key agreement, KEK, password).
+    RecipientKind,
+    /// A key type the key provider cannot use.
+    KeyType,
+}
+
+/// What is wrong with a recipient's public key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecipientKeyProblem {
+    /// No certificate / public key is known for the address.
+    Missing,
+    /// Only an automatically collected OpenPGP key exists: the user has not confirmed its
+    /// fingerprint.
+    Unconfirmed,
 }
 
 /// Which hostile-input bound was hit.
@@ -248,6 +298,8 @@ pub enum EntityKind {
     PendingOp,
     OutboxItem,
     Draft,
+    /// An OpenPGP public key or an S/MIME certificate.
+    Key,
 }
 
 /// The argument that was malformed.
@@ -269,6 +321,8 @@ pub enum InputField {
     Schedule,
     /// A draft (no recipient, unknown attachment).
     Draft,
+    /// The password of a `.p12` / `.pfx` file does not open it.
+    Password,
 }
 
 #[cfg(test)]

@@ -12,11 +12,19 @@ vietmail-ports.workspace = true
 vietmail-model.workspace = true
 vietmail-mime-codec.workspace = true
 vietmail-search-index.workspace = true
+vietmail-html-blocks.workspace = true
+vietmail-smime.workspace = true
+vietmail-openpgp.workspace = true
+zeroize.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [dev-dependencies]
+pgp.workspace = true
+rsa.workspace = true
+sha2 = { workspace = true, features = ["oid"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
 vietmail-storage.workspace = true
 async-trait.workspace = true
 tempfile.workspace = true

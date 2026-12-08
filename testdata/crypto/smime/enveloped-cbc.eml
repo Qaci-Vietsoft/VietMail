@@ -1,0 +1,23 @@
+From: alice@example.com
+To: bob@example.com
+Subject: enveloped-cbc
+Date: Tue, 01 Dec 2026 10:00:00 +0700
+Message-ID: <enveloped-cbc@example.com>
+MIME-Version: 1.0
+Content-Disposition: attachment; filename="smime.p7m"
+Content-Type: application/pkcs7-mime; smime-type=enveloped-data; name="smime.p7m"
+Content-Transfer-Encoding: base64
+
+MIICHgYJKoZIhvcNAQcDoIICDzCCAgsCAQAxggFUMIIBUAIBADA4MCAxHjAcBgNV
+BAMMFVZpZXRNYWlsIFRlc3QgUm9vdCBDQQIUWNeQAXMxABCz6jIYOrs43JTC9+ww
+DQYJKoZIhvcNAQEBBQAEggEAGYFdZMOTheccGDi/gDWtiKCL3GOQ8hbeCL+t4yMJ
+9gfHW781U3LP2uBeUANKHXp3bNT7jaZN/c0s2FbnZOOMo+Og/+ISoJs6bo8KO6ij
+QKxinlvZxcjvz3A1cItTVSVx9sa5Kyq5/s0STrPwksUZE/cHMD1L0EbTMs7wMfco
+X5z9EOXF9uhK4Oh0MMI5p/0gyzk/kT2bZWZ2aTbmjpYe/yHEX4BQ/O1N28KXLa0s
+xbEO1rHGmIhjlLB40FTn5y3gJRRURKRtmAew5RNQiQFIAn/Ki0xA+ivw4x36PMn1
+LvTOCfOsv2Q1UkAtzI898OyaaZ02FSlkS/O6bzQCaU2ZkzCBrQYJKoZIhvcNAQcB
+MB0GCWCGSAFlAwQBKgQQIvwh5t+efY/pUbqVYdVQG4CBgNzKEsgKWE+PbV0t1aWV
+nQErwUmbLqlWCMKIGh3JiDSKu/8anRO3kCSVoUn2nqmENfnaFy+8Vyz0gHy3uwLX
+hDBexLf/ktiyu76/Sgk8F4K/OVjRjMhR6t7QROqX3ocCiiGR/Oh9LNBkQuMbpZIt
+iceC//682iTEgWhZBzx8Fcmh
+

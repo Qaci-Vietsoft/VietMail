@@ -235,9 +235,15 @@ impl Core {
                 content.to = seed.to;
                 content.cc = seed.cc;
                 content.subject = seed.subject;
-                content.text = format!("\r\n\r\n{}", seed.quoted_text);
-                if parsed.html_body.is_some() {
-                    content.html = Some(String::new());
+                if let Some(security) = Core::reply_security(&raw) {
+                    // Encrypted original: answer encrypted, and never quote its plaintext into a
+                    // draft that is stored and synchronised in the clear.
+                    content.security = security;
+                } else {
+                    content.text = format!("\r\n\r\n{}", seed.quoted_text);
+                    if parsed.html_body.is_some() {
+                        content.html = Some(String::new());
+                    }
                 }
                 draft.in_reply_to = seed.in_reply_to;
                 draft.references = seed.references;

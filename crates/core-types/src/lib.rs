@@ -25,8 +25,8 @@ pub use address::EmailAddress;
 pub use capabilities::{AccountCapabilities, DelayedSendCapability, LabelModel, PushMode};
 pub use display::{DisplayBlock, ImageBlock, ImageSource, ImageState, Inline, ListItem, TextStyle};
 pub use error::{
-    AttachmentBlockReason, CryptoAlgorithm, EntityKind, ErrorCode, InputField, IoKind, LimitKind, OAuthFailure,
-    PlatformService, Protocol, RequiredCapability, TlsFailureKind,
+    AttachmentBlockReason, CryptoAlgorithm, CryptoFeature, EntityKind, ErrorCode, InputField, IoKind, LimitKind,
+    OAuthFailure, PlatformService, Protocol, RecipientKeyProblem, RequiredCapability, TlsFailureKind,
 };
 pub use filename::{DANGEROUS_EXTENSIONS, SafeFileName, dangerous_extension};
 pub use ids::{AccountId, DraftId, IdParseError, MailboxId, MessageId, OutboxItemId, PendingOpId, RuleId, ThreadId};

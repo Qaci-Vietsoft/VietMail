@@ -45,6 +45,7 @@ impl EngineFacade {
             secrets: deps.secrets,
             clock: deps.clock,
             notifier: deps.notifier,
+            crypto: deps.crypto,
             config,
             events,
             accounts: Mutex::new(HashMap::new()),
@@ -175,6 +176,14 @@ impl Core {
                 self.run_outbox(account).await?;
                 Ok(CommandResult::Done)
             }
+            Command::ReadMessage { account, message } => self.cmd_read_message(account, message).await,
+            Command::ImportPkcs12 { account, pfx, password } => self.cmd_import_pkcs12(account, pfx, &password),
+            Command::SetPgpIdentity { account, certificate, signing, decryption } => {
+                self.cmd_set_pgp_identity(account, certificate, signing, decryption)
+            }
+            Command::ImportPublicKey { account, data } => self.cmd_import_public_key(account, &data),
+            Command::ConfirmKeyFingerprint { account, fingerprint } => self.cmd_confirm_fingerprint(account, &fingerprint),
+            Command::AllowRemoteImages { account, sender, allow } => self.cmd_allow_remote_images(account, &sender, allow),
         }
     }
 

@@ -1,0 +1,4 @@
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 8bit
+
+Xin chào Bob, đây là thư đã ký.

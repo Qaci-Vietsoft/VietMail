@@ -4,6 +4,8 @@
 //! - [`token_vault::TokenVault`]: refresh tokens within the vault's size limit (AES-256-GCM
 //!   sealing under a vaulted master key when too large).
 //! - [`motw::MotwFileWriter`]: `AttachmentFileWriter` with Mark-of-the-Web.
+//! - [`cng::WindowsCertStore`]: S/MIME `KeyProvider` (CNG) and `CertChainVerifier` (CryptoAPI).
+//! - [`gpg_agent::GpgAgent`]: OpenPGP `KeyProvider` over `gpg-agent` (Assuan, TCP + nonce).
 //! - [`browser::SystemBrowser`]: `BrowserLauncher` (http/https only).
 //! - [`notifier::ToastNotifier`]: `Notifier` as toasts.
 //!
@@ -11,10 +13,13 @@
 //! block justified by a `// SAFETY:` comment.
 #![deny(unsafe_code)]
 
+pub mod gpg_agent;
 pub mod token_vault;
 
 #[cfg(windows)]
 pub mod browser;
+#[cfg(windows)]
+pub mod cng;
 #[cfg(windows)]
 pub mod credential_manager;
 #[cfg(windows)]

@@ -1,0 +1,464 @@
+//! S/MIME and OpenPGP in the engine (email-encryption spec): identities, correspondents' keys,
+//! reading (decryption, verification, EFAIL-safe rendering) and securing outgoing mail.
+//!
+//! Decrypted plaintext only lives in RAM, in the [`MessageView`] returned to the caller: the
+//! stored blob, the store and the search index only ever see the encrypted message. Private
+//! keys stay in the OS key store or `gpg-agent` behind `ports::KeyProvider`.
+
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use vietmail_core_types::{
+    AccountId, EmailAddress, ErrorCode, MailboxRole, MessageId, RecipientKeyProblem, SignatureCoverage,
+    SignatureReport, SignatureStatus, UnverifiableReason,
+};
+use vietmail_html_blocks::{MAX_HTML_BYTES, MessagePart, PartBody, RenderOptions, render_message};
+use vietmail_mime_codec::{ParseLimits, SecurePart, SignatureProtocol, join_entity, secure_parts, split_entity};
+use vietmail_openpgp::{KeyOrigin, OwnKey, PublicKeyring};
+use vietmail_ports::{CertChainVerifier, CertMetadata, KeyHandle, KeyProvider, RevocationMode, StoreMutation};
+use vietmail_smime::{ContentCipher, Signer};
+use zeroize::Zeroizing;
+
+use crate::api::{CommandResult, Draft, MessageView, Pkcs12Password, SecureProtocol, SecurityOptions, SignatureView};
+use crate::core::{Core, put_setting};
+
+const IDENTITY: &str = "crypto/identity";
+const SMIME_CERTS: &str = "crypto/smime-certs";
+const PGP_KEYRING: &str = "crypto/pgp-keyring";
+const REMOTE_IMAGES: &str = "display/remote-images";
+/// Signed inside encrypted inside signed…: deeper nesting is not unwrapped.
+const MAX_NESTING: usize = 4;
+
+/// The OS key services, wired by the composition root.
+#[derive(Clone)]
+pub struct CryptoDeps {
+    /// S/MIME private keys (Windows CNG).
+    pub smime_keys: Arc<dyn KeyProvider>,
+    /// Certificate chains and `.p12` import (CryptoAPI).
+    pub chain: Arc<dyn CertChainVerifier>,
+    /// OpenPGP private keys (`gpg-agent`).
+    pub pgp_keys: Arc<dyn KeyProvider>,
+    pub revocation: RevocationMode,
+}
+
+/// The account's own keys: public halves and the providers' handles only.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Identity {
+    smime: Option<SmimeIdentity>,
+    pgp: Option<PgpIdentity>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SmimeIdentity {
+    handle: KeyHandle,
+    certificate: Vec<u8>,
+    metadata: CertMetadata,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PgpIdentity {
+    certificate: Vec<u8>,
+    signing: KeyHandle,
+    decryption: KeyHandle,
+}
+
+/// A correspondent's certificate, collected from an intact signature.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CollectedCert {
+    certificate: Vec<u8>,
+    emails: Vec<String>,
+    /// The sender's client announced AES-GCM in `SMIMECapabilities`.
+    aes_gcm: bool,
+}
+
+/// One displayable part found while unwrapping.
+struct Part {
+    html: bool,
+    text: Zeroizing<String>,
+    decrypted: bool,
+}
+
+/// The state of one reading pass.
+struct Reading<'a> {
+    deps: Option<&'a CryptoDeps>,
+    identity: &'a Identity,
+    keyring: &'a PublicKeyring,
+    from: &'a [EmailAddress],
+    now: vietmail_core_types::UtcTimestamp,
+    parts: Vec<Part>,
+    signatures: Vec<SignatureView>,
+    problems: Vec<ErrorCode>,
+    collected: Vec<CollectedCert>,
+    decrypted: bool,
+}
+
+fn deps_or_missing(deps: Option<&CryptoDeps>) -> Result<&CryptoDeps, ErrorCode> {
+    deps.ok_or(ErrorCode::CryptoIdentityMissing)
+}
+
+/// A verification that failed outright, as a report the reader can show.
+fn refused(error: &ErrorCode, coverage: SignatureCoverage) -> SignatureReport {
+    let reason = match error {
+        ErrorCode::CryptoWeakAlgorithm { .. } => UnverifiableReason::WeakAlgorithm,
+        _ => UnverifiableReason::Malformed,
+    };
+    SignatureReport::new(SignatureStatus::Unverifiable { reason }, false, coverage)
+}
+
+impl Reading<'_> {
+    fn walk(&mut self, entity: &[u8], decrypted: bool, whole: bool, depth: usize) {
+        if depth > MAX_NESTING {
+            self.problems.push(ErrorCode::CryptoMalformed);
+            return;
+        }
+        let parts = match secure_parts(entity, &ParseLimits::default()) {
+            Ok(p) => p,
+            Err(e) => return self.problems.push(e),
+        };
+        // A signature covers what is displayed only when nothing is shown beside it.
+        let whole = whole && parts.len() == 1;
+        let coverage = if whole { SignatureCoverage::Whole } else { SignatureCoverage::Partial };
+        for part in parts {
+            match part {
+                SecurePart::Text { html, text } => self.parts.push(Part { html, text: Zeroizing::new(text), decrypted }),
+                SecurePart::Signed { protocol, content, signature } => {
+                    self.verify(protocol, &content, &signature, coverage);
+                    self.walk(&content, decrypted, whole, depth + 1);
+                }
+                SecurePart::SmimeOpaque { der } => self.smime_opaque(&der, decrypted, whole, coverage, depth),
+                SecurePart::PgpEncrypted { data } => self.pgp_encrypted(&data, whole, coverage, depth),
+            }
+        }
+    }
+
+    fn smime_verify_context<'b>(&'b self, deps: &'b CryptoDeps, coverage: SignatureCoverage) -> vietmail_smime::VerifyContext<'b> {
+        vietmail_smime::VerifyContext {
+            from: self.from,
+            now: self.now,
+            revocation: deps.revocation,
+            chain: deps.chain.as_ref(),
+            coverage,
+        }
+    }
+
+    fn record_smime(&mut self, result: Result<vietmail_smime::Verification, ErrorCode>, coverage: SignatureCoverage) -> Option<Vec<u8>> {
+        match result {
+            Ok(v) => {
+                let signer_info = v.signer_certificate.as_deref().and_then(|c| vietmail_smime::certificate_info(c).ok());
+                if v.is_intact()
+                    && let (Some(cert), Some(info)) = (&v.signer_certificate, &signer_info)
+                {
+                    self.collected.push(CollectedCert {
+                        certificate: cert.clone(),
+                        emails: info.emails.clone(),
+                        aes_gcm: v.capabilities.aes_gcm,
+                    });
+                }
+                self.signatures.push(SignatureView {
+                    protocol: SecureProtocol::Smime,
+                    report: v.report,
+                    signer: signer_info.map(|i| i.metadata.subject),
+                });
+                v.content
+            }
+            Err(e) => {
+                self.signatures.push(SignatureView { protocol: SecureProtocol::Smime, report: refused(&e, coverage), signer: None });
+                self.problems.push(e);
+                None
+            }
+        }
+    }
+
+    fn record_pgp(&mut self, result: Result<vietmail_openpgp::Verification, ErrorCode>, coverage: SignatureCoverage) {
+        match result {
+            Ok(v) => self.signatures.push(SignatureView { protocol: SecureProtocol::OpenPgp, report: v.report, signer: v.signer }),
+            Err(e) => {
+                self.signatures.push(SignatureView { protocol: SecureProtocol::OpenPgp, report: refused(&e, coverage), signer: None });
+                self.problems.push(e);
+            }
+        }
+    }
+
+    fn pgp_context(&self, coverage: SignatureCoverage) -> vietmail_openpgp::VerifyContext<'_> {
+        vietmail_openpgp::VerifyContext { from: self.from, keyring: self.keyring, now: self.now, coverage }
+    }
+
+    fn verify(&mut self, protocol: SignatureProtocol, content: &[u8], signature: &[u8], coverage: SignatureCoverage) {
+        match protocol {
+            SignatureProtocol::Smime => {
+                let result = match deps_or_missing(self.deps) {
+                    Ok(deps) => vietmail_smime::verify_detached(content, signature, &self.smime_verify_context(deps, coverage)),
+                    Err(e) => Err(e),
+                };
+                self.record_smime(result, coverage);
+            }
+            SignatureProtocol::OpenPgp => {
+                let result = vietmail_openpgp::verify_detached(content, signature, &self.pgp_context(coverage));
+                self.record_pgp(result, coverage);
+            }
+        }
+    }
+
+    fn smime_opaque(&mut self, der: &[u8], decrypted: bool, whole: bool, coverage: SignatureCoverage, depth: usize) {
+        let deps = match deps_or_missing(self.deps) {
+            Ok(d) => d,
+            Err(e) => return self.problems.push(e),
+        };
+        if vietmail_smime::is_encrypted(der) {
+            let Some(id) = &self.identity.smime else { return self.problems.push(ErrorCode::CryptoNoDecryptionKey) };
+            let keys = [vietmail_ports::KeyInfo { handle: id.handle.clone(), public: id.certificate.clone() }];
+            match vietmail_smime::decrypt(der, deps.smime_keys.as_ref(), &keys) {
+                Ok(entity) => {
+                    self.decrypted = true;
+                    self.walk(&entity, true, whole, depth + 1);
+                }
+                Err(e) => self.problems.push(e),
+            }
+        } else {
+            let result = vietmail_smime::verify_opaque(der, &self.smime_verify_context(deps, coverage));
+            if let Some(content) = self.record_smime(result, coverage) {
+                self.walk(&content, decrypted, whole, depth + 1);
+            }
+        }
+    }
+
+    fn pgp_encrypted(&mut self, data: &[u8], whole: bool, coverage: SignatureCoverage, depth: usize) {
+        let (deps, id) = match (deps_or_missing(self.deps), &self.identity.pgp) {
+            (Ok(d), Some(id)) => (d, id),
+            (Err(e), _) => return self.problems.push(e),
+            (_, None) => return self.problems.push(ErrorCode::CryptoNoDecryptionKey),
+        };
+        let own = OwnKey { provider: deps.pgp_keys.as_ref(), certificate: &id.certificate, signing: &id.signing, decryption: &id.decryption };
+        match vietmail_openpgp::decrypt(data, &own, &self.pgp_context(coverage)) {
+            Ok(out) => {
+                self.decrypted = true;
+                if let Some(sig) = out.signature {
+                    self.record_pgp(sig, coverage);
+                }
+                self.walk(&out.entity, true, whole, depth + 1);
+            }
+            Err(e) => self.problems.push(e),
+        }
+    }
+}
+
+/// Whether a message is encrypted, and with which protocol.
+pub(crate) fn encrypted_protocol(raw: &[u8]) -> Option<SecureProtocol> {
+    secure_parts(raw, &ParseLimits::default()).ok()?.iter().find_map(|p| match p {
+        SecurePart::SmimeOpaque { der } if vietmail_smime::is_encrypted(der) => Some(SecureProtocol::Smime),
+        SecurePart::PgpEncrypted { .. } => Some(SecureProtocol::OpenPgp),
+        _ => None,
+    })
+}
+
+fn lower(a: &EmailAddress) -> String {
+    a.addr.to_ascii_lowercase()
+}
+
+impl Core {
+    fn crypto_deps(&self) -> Result<&CryptoDeps, ErrorCode> {
+        deps_or_missing(self.crypto.as_ref())
+    }
+
+    fn identity(&self, account: AccountId) -> Result<Identity, ErrorCode> {
+        Ok(self.setting(account, IDENTITY)?.unwrap_or_default())
+    }
+
+    fn keyring(&self, account: AccountId) -> Result<PublicKeyring, ErrorCode> {
+        Ok(self.setting(account, PGP_KEYRING)?.unwrap_or_default())
+    }
+
+    fn collected_certs(&self, account: AccountId) -> Result<Vec<CollectedCert>, ErrorCode> {
+        Ok(self.setting(account, SMIME_CERTS)?.unwrap_or_default())
+    }
+
+    pub(crate) async fn cmd_read_message(&self, account: AccountId, message: MessageId) -> Result<CommandResult, ErrorCode> {
+        let raw = match self.cmd_load_body(account, message).await? {
+            CommandResult::Body { raw } => raw,
+            _ => return Err(ErrorCode::NotFound { entity: vietmail_core_types::EntityKind::Message }),
+        };
+        let record = self.message(account, message)?;
+        let identity = self.identity(account)?;
+        let mut keyring = self.keyring(account)?;
+        let mut reading = Reading {
+            deps: self.crypto.as_ref(),
+            identity: &identity,
+            keyring: &keyring,
+            from: &record.from,
+            now: self.now(),
+            parts: Vec::new(),
+            signatures: Vec::new(),
+            problems: Vec::new(),
+            collected: Vec::new(),
+            decrypted: false,
+        };
+        // Private-key operations may wait for a PIN: off the async workers.
+        self.blocking(|| reading.walk(&raw, false, true, 0));
+        let Reading { parts, signatures, problems, collected, decrypted, .. } = reading;
+
+        let allowed: Vec<String> = self.setting(account, REMOTE_IMAGES)?.unwrap_or_default();
+        let in_junk = self.mailbox_by_role(account, MailboxRole::Junk).is_ok_and(|j| record.mailboxes.contains(&j.id));
+        let options = RenderOptions {
+            allow_remote_images: record.from.iter().any(|f| allowed.contains(&lower(f))),
+            in_junk,
+            has_decrypted_part: decrypted,
+        };
+        // HTML over the size limit is shown as text rather than failing the whole message.
+        let shown: Vec<MessagePart<'_>> = parts
+            .iter()
+            .map(|p| MessagePart {
+                body: if p.html && p.text.len() <= MAX_HTML_BYTES { PartBody::Html(&p.text) } else { PartBody::Text(&p.text) },
+                decrypted: p.decrypted,
+            })
+            .collect();
+        let blocks = render_message(&shown, &[], &options)?;
+
+        // Keys learned from this message: certificates of intact S/MIME signatures, OpenPGP keys
+        // attached to it (always `Unverified`).
+        let mut txn: Vec<StoreMutation> = Vec::new();
+        if !collected.is_empty() {
+            let mut certs = self.collected_certs(account)?;
+            for c in collected {
+                certs.retain(|old| old.certificate != c.certificate);
+                certs.push(c);
+            }
+            txn.push(put_setting(SMIME_CERTS.into(), &certs, Vec::new())?);
+        }
+        if let Ok(parsed) = vietmail_mime_codec::parse(&raw, &ParseLimits::default()) {
+            let before = keyring.clone();
+            for a in parsed.attachments.iter().filter(|a| a.content_type.eq_ignore_ascii_case("application/pgp-keys")) {
+                // An unreadable key is just not collected.
+                let _ = keyring.add(&a.data, KeyOrigin::Collected);
+            }
+            if keyring != before {
+                txn.push(put_setting(PGP_KEYRING.into(), &keyring, Vec::new())?);
+            }
+        }
+        self.commit(account, txn)?;
+        Ok(CommandResult::Reading { view: Box::new(MessageView { blocks, signatures, decrypted, problems }) })
+    }
+
+    pub(crate) fn cmd_import_pkcs12(&self, account: AccountId, pfx: Vec<u8>, password: &Pkcs12Password) -> Result<CommandResult, ErrorCode> {
+        let deps = self.crypto_deps()?;
+        let pfx = Zeroizing::new(pfx);
+        let metadata = self.blocking(|| deps.chain.import_pkcs12(&pfx, &password.0))?;
+        let keys = self.blocking(|| deps.smime_keys.list_keys())?;
+        let key = keys
+            .into_iter()
+            .find(|k| vietmail_smime::certificate_info(&k.public).is_ok_and(|i| i.metadata.fingerprint_sha256 == metadata.fingerprint_sha256))
+            .ok_or(ErrorCode::CryptoIdentityMissing)?;
+        let mut identity = self.identity(account)?;
+        identity.smime = Some(SmimeIdentity { handle: key.handle, certificate: key.public, metadata: metadata.clone() });
+        self.commit(account, vec![put_setting(IDENTITY.into(), &identity, Vec::new())?])?;
+        Ok(CommandResult::Certificate { metadata })
+    }
+
+    pub(crate) fn cmd_set_pgp_identity(
+        &self,
+        account: AccountId,
+        certificate: Vec<u8>,
+        signing: KeyHandle,
+        decryption: KeyHandle,
+    ) -> Result<CommandResult, ErrorCode> {
+        let fingerprint = vietmail_openpgp::certificate_fingerprint(&certificate)?;
+        // One's own key is trusted by definition.
+        let mut keyring = self.keyring(account)?;
+        keyring.add(&certificate, KeyOrigin::Imported)?;
+        keyring.confirm(&fingerprint)?;
+        let mut identity = self.identity(account)?;
+        identity.pgp = Some(PgpIdentity { certificate, signing, decryption });
+        self.commit(
+            account,
+            vec![put_setting(IDENTITY.into(), &identity, Vec::new())?, put_setting(PGP_KEYRING.into(), &keyring, Vec::new())?],
+        )?;
+        Ok(CommandResult::Keys { fingerprints: vec![fingerprint] })
+    }
+
+    pub(crate) fn cmd_import_public_key(&self, account: AccountId, data: &[u8]) -> Result<CommandResult, ErrorCode> {
+        let mut keyring = self.keyring(account)?;
+        let fingerprints = keyring.add(data, KeyOrigin::Imported)?;
+        self.commit(account, vec![put_setting(PGP_KEYRING.into(), &keyring, Vec::new())?])?;
+        Ok(CommandResult::Keys { fingerprints })
+    }
+
+    pub(crate) fn cmd_confirm_fingerprint(&self, account: AccountId, fingerprint: &str) -> Result<CommandResult, ErrorCode> {
+        let mut keyring = self.keyring(account)?;
+        keyring.confirm(fingerprint)?;
+        self.commit(account, vec![put_setting(PGP_KEYRING.into(), &keyring, Vec::new())?])?;
+        Ok(CommandResult::Done)
+    }
+
+    pub(crate) fn cmd_allow_remote_images(&self, account: AccountId, sender: &str, allow: bool) -> Result<CommandResult, ErrorCode> {
+        let sender = sender.to_ascii_lowercase();
+        let mut allowed: Vec<String> = self.setting(account, REMOTE_IMAGES)?.unwrap_or_default();
+        allowed.retain(|s| *s != sender);
+        if allow {
+            allowed.push(sender);
+        }
+        self.commit(account, vec![put_setting(REMOTE_IMAGES.into(), &allowed, Vec::new())?])?;
+        Ok(CommandResult::Done)
+    }
+
+    /// The default security of a reply: an encrypted original is answered encrypted, and its
+    /// decrypted text is not quoted into the (stored, synchronised) draft.
+    pub(crate) fn reply_security(raw: &[u8]) -> Option<SecurityOptions> {
+        encrypted_protocol(raw).map(|p| SecurityOptions { protocol: Some(p), sign: false, encrypt: true })
+    }
+
+    /// Signs and / or encrypts the outgoing message as the draft asks. Encryption covers every
+    /// recipient (Bcc included) and the sender's own key, so the Sent copy stays readable.
+    ///
+    /// # Errors
+    /// `crypto_identity_missing` without an identity for the protocol;
+    /// `crypto_recipient_key { missing | unconfirmed }` for a recipient without a usable key.
+    pub(crate) fn secure_outgoing(&self, draft: &Draft, raw: Vec<u8>) -> Result<Vec<u8>, ErrorCode> {
+        let s = draft.content.security;
+        let Some(protocol) = s.protocol.filter(|_| s.sign || s.encrypt) else { return Ok(raw) };
+        let deps = self.crypto_deps()?;
+        let account = draft.account;
+        let identity = self.identity(account)?;
+        let recipients: Vec<&EmailAddress> =
+            draft.content.to.iter().chain(&draft.content.cc).chain(&draft.content.bcc).collect();
+        let (outer, mut entity) = split_entity(&raw);
+        match protocol {
+            SecureProtocol::Smime => {
+                let id = identity.smime.as_ref().ok_or(ErrorCode::CryptoIdentityMissing)?;
+                if s.sign {
+                    let signer = Signer { provider: deps.smime_keys.as_ref(), key: &id.handle, certificate: &id.certificate, chain: &[] };
+                    entity = self.blocking(|| vietmail_smime::sign_entity(&entity, &signer, self.now()))?;
+                }
+                if s.encrypt {
+                    let certs = self.collected_certs(account)?;
+                    let mut chosen = Vec::with_capacity(recipients.len());
+                    for r in &recipients {
+                        let addr = lower(r);
+                        let cert = certs.iter().rev().find(|c| c.emails.contains(&addr)).ok_or_else(|| {
+                            ErrorCode::CryptoRecipientKey { address: r.addr.clone(), problem: RecipientKeyProblem::Missing }
+                        })?;
+                        chosen.push(cert);
+                    }
+                    // AES-GCM only when every recipient announced it; AES-CBC otherwise.
+                    let cipher = if chosen.iter().all(|c| c.aes_gcm) { ContentCipher::Aes256Gcm } else { ContentCipher::Aes256Cbc };
+                    let mut list: Vec<&[u8]> = chosen.iter().map(|c| c.certificate.as_slice()).collect();
+                    list.push(&id.certificate);
+                    entity = vietmail_smime::encrypt_entity(&entity, &list, cipher)?;
+                }
+            }
+            SecureProtocol::OpenPgp => {
+                let id = identity.pgp.as_ref().ok_or(ErrorCode::CryptoIdentityMissing)?;
+                let own = OwnKey { provider: deps.pgp_keys.as_ref(), certificate: &id.certificate, signing: &id.signing, decryption: &id.decryption };
+                entity = if s.encrypt {
+                    let keyring = self.keyring(account)?;
+                    let mut keys = Vec::with_capacity(recipients.len());
+                    for r in &recipients {
+                        keys.push(keyring.encryption_key(&r.addr)?.key.as_slice());
+                    }
+                    self.blocking(|| vietmail_openpgp::encrypt_entity(&entity, &keys, &own, s.sign))?
+                } else {
+                    self.blocking(|| vietmail_openpgp::sign_entity(&entity, &own))?
+                };
+            }
+        }
+        Ok(join_entity(&outer, &entity))
+    }
+}

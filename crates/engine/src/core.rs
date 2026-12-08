@@ -27,6 +27,9 @@ pub struct EngineDeps {
     pub secrets: Arc<dyn SecretStore>,
     pub clock: Arc<dyn Clock>,
     pub notifier: Option<Arc<dyn Notifier>>,
+    /// The OS key stores for S/MIME and OpenPGP; without them secure mail is refused
+    /// (`crypto_identity_missing`) and encrypted messages show as undecryptable.
+    pub crypto: Option<crate::crypto::CryptoDeps>,
 }
 
 /// Tunables.
@@ -82,6 +85,7 @@ pub(crate) struct Core {
     pub secrets: Arc<dyn SecretStore>,
     pub clock: Arc<dyn Clock>,
     pub notifier: Option<Arc<dyn Notifier>>,
+    pub crypto: Option<crate::crypto::CryptoDeps>,
     pub config: EngineConfig,
     pub events: broadcast::Sender<DomainEvent>,
     pub accounts: Mutex<HashMap<AccountId, AccountRuntime>>,

@@ -1,2 +1,4 @@
 * text=auto eol=lf
 *.eml -text
+testdata/crypto/** -text
+testdata/crypto/generate.sh text eol=lf

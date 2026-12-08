@@ -7,6 +7,19 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+vietmail-core-types.workspace = true
+vietmail-ports.workspace = true
+pgp.workspace = true
+rand_core.workspace = true
+rsa.workspace = true
+sha2.workspace = true
+serde.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+vietmail-mime-codec.workspace = true
+serde_json.workspace = true
+x25519-dalek = { version = "2", features = ["static_secrets"] }
 
 [lints]
 workspace = true

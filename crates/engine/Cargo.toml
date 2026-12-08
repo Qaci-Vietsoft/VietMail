@@ -1,0 +1,12 @@
+[package]
+name = "vietmail-engine"
+description = "EngineFacade: async Command/Query + DomainEvent stream, sync, outbox, shared mailbox (tasks 4.1-4.4)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

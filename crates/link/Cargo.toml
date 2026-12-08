@@ -1,0 +1,12 @@
+[package]
+name = "vietmail-link"
+description = "URL / Punycode (RFC 3492) normalisation and attachment magic-byte checks (task 2.5)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

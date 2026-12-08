@@ -1,0 +1,26 @@
+//! `vietmail-mime-codec` (layer L2): sans-IO RFC 5322 / MIME reading and writing.
+//!
+//! Bytes in, values out; values in, bytes out. No sockets, no files, no clocks: the caller
+//! supplies the date and the Message-ID. Every input is treated as hostile: sizes and header
+//! lists are bounded, identifiers are validated before they are echoed into new headers, and
+//! nothing panics on malformed mail.
+//!
+//! - [`parse`]: a message's envelope, bodies and parts (attachments, inline `cid:` images,
+//!   attached `message/rfc822`).
+//! - [`build`]: `text/plain` only, or `multipart/alternative` (text + HTML, with
+//!   `multipart/related` for inline images), wrapped in `multipart/mixed` for attachments.
+//! - [`reply_seed`] / [`forward_seed`]: header and recipient rules for Reply, Reply All,
+//!   Forward inline and Forward as `message/rfc822`.
+#![forbid(unsafe_code)]
+
+mod build;
+mod forward;
+mod ids;
+mod parse;
+mod reply;
+
+pub use build::{Attachment, Body, InlineImage, OutgoingMessage, build};
+pub use forward::{ForwardMode, ForwardSeed, forward_seed};
+pub use ids::{MAX_MSG_ID_LEN, MAX_REFERENCES, is_valid_msg_id, new_message_id};
+pub use parse::{AttachmentPart, DEFAULT_MAX_MESSAGE_BYTES, ParseLimits, ParsedMessage, parse};
+pub use reply::{ReplyMode, ReplySeed, quote_text, reply_seed};

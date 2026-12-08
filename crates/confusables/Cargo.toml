@@ -1,0 +1,12 @@
+[package]
+name = "vietmail-confusables"
+description = "Unicode TR39 confusable skeletons for homograph detection (task 2.5)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

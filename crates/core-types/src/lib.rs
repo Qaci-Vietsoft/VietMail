@@ -1,0 +1,36 @@
+//! `vietmail-core-types` (layer L0): value types shared by every VietMail layer.
+//!
+//! Everything here is plain data with `serde` support so that a frontend (CLI, egui, a future
+//! unified UI over IPC) can consume it unchanged. Nothing here performs I/O, and nothing here
+//! carries user-facing (localised) text: errors are [`ErrorCode`] values the frontend translates.
+#![forbid(unsafe_code)]
+
+mod account;
+mod address;
+mod capabilities;
+mod display;
+mod error;
+mod filename;
+mod ids;
+mod keyword;
+mod mailbox;
+mod outbox;
+mod server_ids;
+mod signature;
+mod time;
+
+pub use account::{AccountRecord, ProviderKind};
+pub use address::EmailAddress;
+pub use capabilities::{AccountCapabilities, DelayedSendCapability, LabelModel, PushMode};
+pub use display::{DisplayBlock, ImageBlock, ImageSource, ImageState, Inline, ListItem, TextStyle};
+pub use error::{
+    AttachmentBlockReason, CryptoAlgorithm, EntityKind, ErrorCode, InputField, IoKind, LimitKind, TlsFailureKind,
+};
+pub use filename::{DANGEROUS_EXTENSIONS, SafeFileName, dangerous_extension};
+pub use ids::{AccountId, DraftId, IdParseError, MailboxId, MessageId, OutboxItemId, PendingOpId, RuleId, ThreadId};
+pub use keyword::{Keyword, StatusWorkflowConfig};
+pub use mailbox::MailboxRole;
+pub use outbox::{OutboxRemoval, OutboxState};
+pub use server_ids::{GmailMsgId, JmapEmailId, ServerMailboxRef, ServerMessageRef};
+pub use signature::{SignatureCoverage, SignatureReport, SignatureStatus, UnverifiableReason};
+pub use time::UtcTimestamp;

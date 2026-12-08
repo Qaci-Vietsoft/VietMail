@@ -1,0 +1,51 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/*", "xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[workspace.dependencies]
+# internal: declared here once a crate depends on it. Layers are enforced by `cargo xtask layers`.
+vietmail-core-types = { path = "crates/core-types" }        # L0
+vietmail-ports = { path = "crates/ports" }                  # L0
+
+# external (licences: MIT OR Apache-2.0 unless noted; checked by `cargo deny check`)
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v7", "serde"] }
+thiserror = "2"
+zeroize = "1"
+async-trait = "0.1"
+sha2 = "0.10"
+crc32fast = "1"
+mail-parser = "0.11"     # Apache-2.0 OR MIT (Stalwart Labs)
+mail-builder = "0.4"     # Apache-2.0 OR MIT (Stalwart Labs)
+
+# dev
+proptest = "1"
+tempfile = "3"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+# Hostile-input discipline: no panicking shortcuts in production code.
+# Tests may use them (clippy.toml `allow-*-in-tests`).
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2

@@ -1,0 +1,18 @@
+[package]
+name = "vietmail-mime-codec"
+description = "Sans-IO RFC 5322 / MIME reading and writing: parse, build, reply, reply-all, forward (inline and message/rfc822)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+vietmail-core-types.workspace = true
+mail-parser.workspace = true
+mail-builder.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

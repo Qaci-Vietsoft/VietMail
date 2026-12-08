@@ -1,0 +1,12 @@
+[package]
+name = "vietmail-model"
+description = "Mailbox model, ThreadIndex (Union-Find), RuleAst + Sieve compiler, Authentication-Results analysis (tasks 2.2, 2.3, 2.5)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

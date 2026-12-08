@@ -1,0 +1,205 @@
+//! The language-neutral error contract between Core and every frontend.
+//!
+//! Core never returns human text: each failure is an [`ErrorCode`] with typed parameters, and the
+//! frontend renders it in the user's language. `Display` gives a stable English identifier for
+//! logs only.
+
+use serde::{Deserialize, Serialize};
+
+use crate::{AccountId, MailboxId, MailboxRole};
+
+/// Every failure Core reports. New variants may be added (`#[non_exhaustive]`); frontends must
+/// keep a generic fallback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ErrorCode {
+    // ---- storage ------------------------------------------------------------------------
+    /// Local data failed an integrity check (bad checksum, hash mismatch, undecodable record).
+    #[error("storage_corrupted")]
+    StorageCorrupted,
+    /// The local store was written by a newer format than this build understands.
+    #[error("storage_format_unsupported")]
+    StorageFormatUnsupported { found: u32, supported: u32 },
+    /// Another process holds the local store.
+    #[error("store_locked")]
+    StoreLocked,
+    /// A local file-system operation failed.
+    #[error("storage_io")]
+    StorageIo { kind: IoKind },
+
+    // ---- network / auth -----------------------------------------------------------------
+    /// TLS could not be established; nothing was sent in clear text.
+    #[error("tls_handshake_failed")]
+    TlsHandshakeFailed { kind: TlsFailureKind },
+    /// The server refused or did not offer STARTTLS; the connection was abandoned.
+    #[error("starttls_refused")]
+    StarttlsRefused,
+    /// Microsoft 365 tenant has SMTP AUTH disabled (`5.7.139`).
+    #[error("smtp_auth_disabled_by_tenant")]
+    SmtpAuthDisabledByTenant,
+    /// Credentials are missing, expired or revoked: the user must sign in again.
+    #[error("auth_required")]
+    AuthRequired { account: AccountId },
+    /// The network is unreachable or the server did not answer in time.
+    #[error("network_unavailable")]
+    NetworkUnavailable,
+
+    // ---- permissions / policy -----------------------------------------------------------
+    /// The server granted no right for this operation on that mailbox.
+    #[error("permission_denied")]
+    PermissionDenied { mailbox: MailboxId },
+    /// System folders (Inbox, Sent, Drafts, Trash, Junk) cannot be deleted.
+    #[error("system_folder_protected")]
+    SystemFolderProtected { role: MailboxRole },
+    /// Opening this attachment directly is refused.
+    #[error("dangerous_attachment_blocked")]
+    DangerousAttachmentBlocked { reason: AttachmentBlockReason },
+
+    // ---- cryptography -------------------------------------------------------------------
+    /// A signature or encryption uses an algorithm below policy (MD5, SHA-1, RSA < 2048).
+    #[error("crypto_weak_algorithm")]
+    CryptoWeakAlgorithm { algorithm: CryptoAlgorithm },
+    /// An OpenPGP encrypted packet lacks a Modification Detection Code.
+    #[error("crypto_missing_mdc")]
+    CryptoMissingMdc,
+
+    // ---- generic ------------------------------------------------------------------------
+    /// A hard bound protecting against hostile input was exceeded.
+    #[error("limit_exceeded")]
+    LimitExceeded { limit: LimitKind },
+    /// A state-machine step that the rules forbid (e.g. outbox `Sent` → `Pending`).
+    #[error("invalid_transition")]
+    InvalidTransition { from: String, to: String },
+    /// The referenced entity does not exist.
+    #[error("not_found")]
+    NotFound { entity: EntityKind },
+    /// An argument is malformed.
+    #[error("invalid_input")]
+    InvalidInput { field: InputField },
+}
+
+/// Coarse class of a local I/O failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IoKind {
+    NotFound,
+    PermissionDenied,
+    StorageFull,
+    Other,
+}
+
+impl From<&std::io::Error> for IoKind {
+    fn from(e: &std::io::Error) -> Self {
+        match e.kind() {
+            std::io::ErrorKind::NotFound => Self::NotFound,
+            std::io::ErrorKind::PermissionDenied => Self::PermissionDenied,
+            std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => Self::StorageFull,
+            _ => Self::Other,
+        }
+    }
+}
+
+impl From<std::io::Error> for ErrorCode {
+    fn from(e: std::io::Error) -> Self {
+        Self::StorageIo { kind: IoKind::from(&e) }
+    }
+}
+
+/// Why a TLS session could not be established.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TlsFailureKind {
+    InvalidCertificate,
+    HandshakeFailed,
+    ProtocolDowngradeRefused,
+}
+
+/// Why an attachment is blocked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AttachmentBlockReason {
+    /// The (final) extension is on the dangerous list.
+    DangerousExtension { extension: String },
+    /// A harmless-looking extension hides a dangerous one (`invoice.pdf.exe`).
+    DoubleExtension { extension: String },
+    /// The content's magic bytes say executable whatever the name says.
+    ExecutableContent,
+    /// An archive holds an entry with a dangerous extension.
+    ArchiveContainsExecutable { entry_extension: String },
+}
+
+/// Cryptographic algorithms that policy can reject.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CryptoAlgorithm {
+    Md5,
+    Sha1,
+    RsaKeyTooShort,
+}
+
+/// Which hostile-input bound was hit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitKind {
+    MessageSize,
+    HtmlSize,
+    HtmlDepth,
+    ImageSize,
+    ImageDimensions,
+    RecordSize,
+    RuleTimeBudget,
+}
+
+/// The kind of entity that was not found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntityKind {
+    Account,
+    Mailbox,
+    Message,
+    Blob,
+    PendingOp,
+    OutboxItem,
+}
+
+/// The argument that was malformed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputField {
+    Keyword,
+    MessageBytes,
+    Address,
+    Mailbox,
+    Account,
+    OutboxItem,
+    PendingOp,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serialises_as_a_tagged_code_with_typed_parameters() {
+        let e = ErrorCode::StorageFormatUnsupported { found: 9, supported: 1 };
+        let json = serde_json::to_value(&e).unwrap();
+        assert_eq!(json, serde_json::json!({"code": "storage_format_unsupported", "found": 9, "supported": 1}));
+        assert_eq!(serde_json::from_value::<ErrorCode>(json).unwrap(), e);
+        assert_eq!(e.to_string(), "storage_format_unsupported");
+    }
+
+    #[test]
+    fn unit_codes_and_nested_reasons_round_trip() {
+        for e in [
+            ErrorCode::SmtpAuthDisabledByTenant,
+            ErrorCode::DangerousAttachmentBlocked {
+                reason: AttachmentBlockReason::DoubleExtension { extension: "exe".into() },
+            },
+            ErrorCode::TlsHandshakeFailed { kind: TlsFailureKind::InvalidCertificate },
+        ] {
+            let json = serde_json::to_string(&e).unwrap();
+            assert_eq!(serde_json::from_str::<ErrorCode>(&json).unwrap(), e);
+        }
+    }
+}

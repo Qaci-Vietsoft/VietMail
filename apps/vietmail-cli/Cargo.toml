@@ -1,0 +1,12 @@
+[package]
+name = "vietmail-cli"
+description = "Headless composition root: wires platform-win + storage + net into engine (task 6.1)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

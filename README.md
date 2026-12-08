@@ -12,6 +12,28 @@ Toàn bộ đặc tả nằm trong thư mục `openspec/`:
 - `openspec/changes/email-module-core/specs/` — 9 file `spec.md` chi tiết (35 requirements, 54 scenarios).
 - `openspec/changes/email-module-core/tasks.md` — Checklist triển khai Core-first theo 8 giai đoạn (Phase 0 Spikes → Phase 7 Quality Gates).
 
+## Workspace Rust
+
+Toolchain được pin trong `rust-toolchain.toml` (stable MSVC). Crate nằm trong `crates/` (phân lớp L0–L5), composition root trong `apps/`, công cụ kiểm tra trong `xtask/`.
+
+| Layer | Crate |
+|---|---|
+| L0 | `core-types`, `ports`, `link`, `confusables` |
+| L1 | `model`, `html-blocks`, `search-index` |
+| L2 | `mime-codec`, `smime`, `openpgp`, `proto-jmap`, `proto-imap-smtp` |
+| L3 | `net`, `storage` |
+| L4 | `engine` |
+| L5 | `platform-win` (crate duy nhất được dùng `unsafe`, cô lập và kèm `// SAFETY:`) |
+
+Cổng chất lượng (chạy trước mỗi commit):
+
+```powershell
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo xtask layers          # phụ thuộc chỉ trỏ xuống layer thấp hơn + L0–L4 có #![forbid(unsafe_code)]
+cargo deny check            # cài: cargo install cargo-deny --locked
+```
+
 ## Kiểm tra Spec với OpenSpec CLI
 
 ```powershell

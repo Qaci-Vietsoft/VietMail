@@ -1,0 +1,12 @@
+[package]
+name = "vietmail-search-index"
+description = "Vietnamese accent-folding tokenizer, inverted word index and query language (task 2.4)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

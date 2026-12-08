@@ -1,0 +1,12 @@
+[package]
+name = "vietmail-html-blocks"
+description = "Hostile HTML to static DisplayBlock tree, no script, no remote loads (task 2.1)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

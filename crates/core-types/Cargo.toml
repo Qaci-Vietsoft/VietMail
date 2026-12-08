@@ -1,0 +1,19 @@
+[package]
+name = "vietmail-core-types"
+description = "Stable value types shared by every layer: IDs, capabilities, error codes, outbox state, keywords, safe file names."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+uuid.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true

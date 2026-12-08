@@ -1,0 +1,25 @@
+[package]
+name = "vietmail-platform-win"
+description = "Windows adapters for ports: Credential Manager, CNG / CryptoAPI, Gpg4win Assuan, Mark-of-the-Web, browser launcher (tasks 3.4, 5.1, 5.2)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+# The only crate allowed `unsafe`: `deny` (not `forbid`) so that an FFI module can opt in with
+# `#[allow(unsafe_code)]`, and every block there carries a `// SAFETY:` comment.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+undocumented_unsafe_blocks = "deny"

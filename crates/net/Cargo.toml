@@ -1,0 +1,12 @@
+[package]
+name = "vietmail-net"
+description = "tokio + rustls transport, DNS SRV, OAuth PKCE loopback; ports::MailBackend for JMAP and IMAP/SMTP (task 3.3)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

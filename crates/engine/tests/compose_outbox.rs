@@ -1,0 +1,329 @@
+//! compose-automation spec: signatures, templates, the outbox state machine (undo send, crash
+//! recovery) and server-side scheduled send with cancellation.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
+mod support;
+
+use std::time::Duration;
+
+use support::{DAY_MS, FakeServer, Flavor, HOUR_MS, Harness, T0, kw, mail};
+use vietmail_core_types::{AccountId, DraftId, EmailAddress, Keyword, MailboxRole, OutboxState, UtcTimestamp};
+use vietmail_engine::{
+    Command, CommandResult, DomainEvent, Draft, DraftAttachment, DraftContent, DraftKind, Query, QueryResult,
+    ReviewResolution, SendSchedule, SignatureBlock, Signatures,
+};
+use vietmail_ports::{MailStore, NotificationKind, OutboxItem};
+
+fn at(ms: i64) -> UtcTimestamp {
+    UtcTimestamp::from_millis(ms)
+}
+
+fn sig(text: &str) -> SignatureBlock {
+    SignatureBlock { text: text.into(), html: format!("<p>{text}</p>") }
+}
+
+async fn create(h: &Harness, account: AccountId, kind: DraftKind) -> Draft {
+    match h.exec(Command::CreateDraft { account, kind }).await {
+        CommandResult::Draft { draft } => *draft,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A new draft with a recipient, ready to send.
+async fn ready(h: &Harness, account: AccountId, subject: &str) -> DraftId {
+    let draft = create(h, account, DraftKind::New).await;
+    let content = DraftContent {
+        to: vec![EmailAddress::new("partner@other.example")],
+        subject: subject.into(),
+        text: "body".into(),
+        ..DraftContent::default()
+    };
+    h.exec(Command::UpdateDraft { account, draft: draft.id, content }).await;
+    draft.id
+}
+
+async fn send(h: &Harness, account: AccountId, draft: DraftId, schedule: SendSchedule) -> OutboxItem {
+    match h.exec(Command::Send { account, draft, schedule }).await {
+        CommandResult::Outbox { item } => *item,
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn draft(h: &Harness, account: AccountId, id: DraftId) -> Option<Draft> {
+    match h.query(Query::Draft { account, draft: id }).await {
+        QueryResult::Draft { draft } => draft,
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn setup(flavor: Flavor, address: &str) -> (Harness, std::sync::Arc<FakeServer>, AccountId) {
+    let h = Harness::new();
+    let server = FakeServer::new(flavor, address);
+    let a = h.add(address, flavor.provider(), &server).await;
+    h.sync(a).await;
+    (h, server, a)
+}
+
+/// compose-automation › Tự động chèn chữ ký theo tài khoản và loại thao tác.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_signature_follows_the_action_and_the_sending_account_unless_edited() {
+    let h = Harness::new();
+    let work = FakeServer::new(Flavor::Jmap, "work@company.example");
+    let home = FakeServer::new(Flavor::Imap, "me@home.example");
+    work.deliver(mail("boss@company.example", "work@company.example", "Kế hoạch", "plan@c", "hi"), &["Inbox"], at(T0 - HOUR_MS));
+    let w = h.add("work@company.example", Flavor::Jmap.provider(), &work).await;
+    let p = h.add("me@home.example", Flavor::Imap.provider(), &home).await;
+    h.sync(w).await;
+    h.sync(p).await;
+    h.exec(Command::SetSignatures { account: w, signatures: Signatures { new_message: Some(sig("A")), reply_forward: Some(sig("B")) } }).await;
+    h.exec(Command::SetSignatures { account: p, signatures: Signatures { new_message: Some(sig("C")), reply_forward: Some(sig("D")) } }).await;
+    let original = h.by_subject(w, h.role(w, MailboxRole::Inbox), "Kế hoạch");
+
+    assert_eq!(create(&h, w, DraftKind::New).await.content.signature, Some(sig("A")));
+    let reply = create(&h, w, DraftKind::Reply { message: original.id, all: false }).await;
+    assert_eq!(reply.content.signature, Some(sig("B")));
+    let forward = create(&h, w, DraftKind::Forward { message: original.id, as_attachment: false }).await;
+    assert_eq!(forward.content.signature, Some(sig("B")));
+
+    // From changed to another account with the signature untouched: it is swapped.
+    let CommandResult::Draft { draft: moved } = h.exec(Command::ChangeDraftFrom { account: w, draft: reply.id, to_account: p }).await else { panic!() };
+    assert_eq!(moved.account, p);
+    assert_eq!(moved.from, EmailAddress::new("me@home.example"));
+    assert_eq!(moved.content.signature, Some(sig("D")));
+    assert!(draft(&h, w, reply.id).await.is_none(), "no longer under the old account");
+
+    // An edited signature is the user's text: it stays.
+    let mut content = forward.content.clone();
+    content.signature = Some(sig("Thân, Nam"));
+    h.exec(Command::UpdateDraft { account: w, draft: forward.id, content }).await;
+    let CommandResult::Draft { draft: kept } = h.exec(Command::ChangeDraftFrom { account: w, draft: forward.id, to_account: p }).await else { panic!() };
+    assert_eq!(kept.content.signature, Some(sig("Thân, Nam")));
+}
+
+/// compose-automation › Đồng bộ chữ ký mặc định lên Stalwart.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_default_signature_pair_is_pushed_through_identity_set() {
+    let (h, server, a) = setup(Flavor::Jmap, "work@company.example").await;
+    let saved = h.exec(Command::SetSignatures { account: a, signatures: Signatures { new_message: Some(sig("A")), reply_forward: Some(sig("B")) } }).await;
+    assert_eq!(saved, CommandResult::SignaturesSaved { pushed: true });
+    assert_eq!(server.st().signatures, vec![("id-work@company.example".into(), "A".into(), "<p>A</p>".into())]);
+    let QueryResult::Signatures { signatures } = h.query(Query::Signatures { account: a }).await else { panic!() };
+    assert_eq!(signatures.reply_forward, Some(sig("B")), "the reply pair stays local");
+
+    // Without JMAP Identity, the signatures are local only.
+    let (h, _, b) = setup(Flavor::Imap, "me@home.example").await;
+    let saved = h.exec(Command::SetSignatures { account: b, signatures: Signatures { new_message: Some(sig("C")), reply_forward: None } }).await;
+    assert_eq!(saved, CommandResult::SignaturesSaved { pushed: false });
+}
+
+/// compose-automation › Tạo thư mới từ một mẫu thư đã lưu.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draft_from_a_template_copies_it_and_leaves_the_template_untouched() {
+    let (h, server, a) = setup(Flavor::Jmap, "sales@company.example").await;
+    let CommandResult::Attachment { blob } = h.exec(Command::PutAttachment { account: a, data: b"bang-gia-2026".to_vec() }).await else { panic!() };
+    let content = DraftContent {
+        subject: "Báo giá chuẩn".into(),
+        text: "Kính gửi Quý khách, xin gửi báo giá.".into(),
+        attachments: vec![DraftAttachment { filename: "bang-gia.pdf".into(), content_type: "application/pdf".into(), blob }],
+        ..DraftContent::default()
+    };
+    h.exec(Command::SaveTemplate { account: a, content }).await;
+    h.sync(a).await;
+    assert_eq!(server.msgs_in("Templates").len(), 1, "synced through the Templates folder");
+
+    let QueryResult::Messages { messages } = h.query(Query::Templates { account: a }).await else { panic!() };
+    let template = messages.into_iter().find(|m| m.subject == "Báo giá chuẩn").unwrap();
+    let new = create(&h, a, DraftKind::FromTemplate { template: template.id }).await;
+    assert_eq!(new.content.subject, "Báo giá chuẩn");
+    assert!(new.content.text.contains("xin gửi báo giá"));
+    assert_eq!(new.content.attachments.len(), 1);
+    assert_eq!(new.content.attachments[0].filename, "bang-gia.pdf");
+
+    let mut edited = new.content.clone();
+    edited.subject = "Báo giá cho ACME".into();
+    h.exec(Command::UpdateDraft { account: a, draft: new.id, content: edited }).await;
+    h.sync(a).await;
+    let after = h.message(a, template.id).unwrap();
+    assert_eq!(after.subject, "Báo giá chuẩn");
+    assert_eq!(after.body, template.body, "the template's content is unchanged");
+    assert_eq!(server.msgs_in("Templates").len(), 1);
+}
+
+/// compose-automation › Hoàn tác gửi trong cửa sổ trễ ở client.
+#[tokio::test(flavor = "multi_thread")]
+async fn undo_send_within_the_window_returns_the_draft_and_transmits_nothing() {
+    let (h, server, a) = setup(Flavor::Jmap, "me@company.example").await;
+    let id = ready(&h, a, "Oops").await;
+    for bad in [4, 31] {
+        assert!(h.try_exec(Command::Send { account: a, draft: id, schedule: SendSchedule::UndoWindow { seconds: bad } }).await.is_err());
+    }
+    let item = send(&h, a, id, SendSchedule::UndoWindow { seconds: 15 }).await;
+    assert_eq!(item.state, OutboxState::Pending { send_at: at(T0 + 15_000) });
+    h.clock.advance(5_000);
+    h.exec(Command::ProcessOutbox { account: a }).await;
+    h.exec(Command::UndoSend { account: a, item: item.id }).await;
+    assert!(h.store.outbox(a).unwrap().is_empty());
+    let back = draft(&h, a, id).await.unwrap();
+    assert_eq!(back.outbox, None, "a Draft again");
+    h.clock.advance(60_000);
+    h.exec(Command::ProcessOutbox { account: a }).await;
+    assert!(server.st().submitted.is_empty(), "never transmitted");
+
+    // Once the window has passed it goes, and can no longer be withdrawn.
+    let item = send(&h, a, id, SendSchedule::UndoWindow { seconds: 5 }).await;
+    h.clock.advance(5_000);
+    h.exec(Command::ProcessOutbox { account: a }).await;
+    assert_eq!(server.st().submitted.len(), 1);
+    assert!(h.try_exec(Command::UndoSend { account: a, item: item.id }).await.is_err());
+    assert!(draft(&h, a, id).await.is_none(), "sent: the draft is gone");
+}
+
+/// compose-automation › Ứng dụng tắt đột ngột khi thư đang ở trạng thái Pending.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pending_item_survives_a_crash_and_goes_out_when_due() {
+    let (h, server, a) = setup(Flavor::Imap, "me@company.example").await;
+    let id = ready(&h, a, "Later").await;
+    let item = send(&h, a, id, SendSchedule::UndoWindow { seconds: 30 }).await;
+
+    let h = h.restart().await;
+    let record = h.store.accounts().unwrap().into_iter().find(|r| r.id == a).unwrap();
+    h.attach(record, &server).await;
+    let items = h.store.outbox(a).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].state, OutboxState::Pending { send_at: at(T0 + 30_000) });
+    h.exec(Command::ProcessOutbox { account: a }).await;
+    assert!(server.st().submitted.is_empty(), "not before send_at");
+    h.clock.advance(31_000);
+    h.exec(Command::ProcessOutbox { account: a }).await;
+    assert_eq!(server.st().submitted.len(), 1);
+    assert!(h.store.outbox(a).unwrap().iter().all(|i| i.id != item.id));
+}
+
+/// compose-automation › Ứng dụng tắt đột ngột sau khi đã ghi trạng thái Dispatching.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_item_caught_dispatching_by_a_crash_waits_for_review_and_is_never_resent_or_dropped() {
+    let (h, server, a) = setup(Flavor::Imap, "me@company.example").await;
+    let id = ready(&h, a, "Uncertain").await;
+    let item = send(&h, a, id, SendSchedule::Now).await;
+    server.st().hang_submit = true;
+    // The connection hangs mid-send; the application is then killed.
+    let stuck = tokio::time::timeout(Duration::from_millis(300), h.engine.execute(Command::ProcessOutbox { account: a })).await;
+    assert!(stuck.is_err());
+    assert!(matches!(h.store.outbox(a).unwrap()[0].state, OutboxState::Dispatching { .. }), "durable before transmitting");
+
+    server.st().hang_submit = false;
+    let mut h = h.restart().await;
+    let record = h.store.accounts().unwrap().into_iter().find(|r| r.id == a).unwrap();
+    h.attach(record, &server).await;
+    let items = h.store.outbox(a).unwrap();
+    assert_eq!(items.len(), 1, "never dropped");
+    assert!(matches!(items[0].state, OutboxState::UncertainNeedsReview { .. }));
+    assert!(h.drain().contains(&DomainEvent::OutboxNeedsReview { account: a, item: item.id }));
+    assert!(h.notes.kinds().contains(&NotificationKind::OutboxNeedsReview));
+    for _ in 0..3 {
+        h.clock.advance(DAY_MS);
+        h.exec(Command::ProcessOutbox { account: a }).await;
+    }
+    assert_eq!(server.st().submitted.len(), 1, "never resent automatically");
+
+    // The user checked the recipient's copy: it did arrive.
+    h.exec(Command::ResolveReview { account: a, item: item.id, resolution: ReviewResolution::Delivered }).await;
+    assert!(h.store.outbox(a).unwrap().is_empty());
+    assert_eq!(server.st().submitted.len(), 1);
+}
+
+/// The user may also decide to send an uncertain item again, explicitly.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_uncertain_send_is_retried_only_on_the_users_word() {
+    let (h, server, a) = setup(Flavor::Imap, "me@company.example").await;
+    let id = ready(&h, a, "Again").await;
+    let item = send(&h, a, id, SendSchedule::Now).await;
+    server.st().submit_script.push_back(Err(vietmail_ports::SubmitError {
+        code: vietmail_core_types::ErrorCode::NetworkUnavailable,
+        phase: vietmail_ports::SubmitPhase::AfterTransmissionStarted,
+    }));
+    h.exec(Command::ProcessOutbox { account: a }).await;
+    assert!(matches!(h.store.outbox(a).unwrap()[0].state, OutboxState::UncertainNeedsReview { .. }));
+    h.exec(Command::ResolveReview { account: a, item: item.id, resolution: ReviewResolution::SendAgain }).await;
+    h.exec(Command::ProcessOutbox { account: a }).await;
+    assert_eq!(server.st().submitted.len(), 2);
+    assert!(h.store.outbox(a).unwrap().is_empty());
+}
+
+/// compose-automation › Hẹn giờ gửi dài hạn và hủy lịch gửi trên tài khoản Stalwart.
+#[tokio::test(flavor = "multi_thread")]
+async fn stalwart_holds_a_scheduled_send_which_can_be_cancelled_before_release() {
+    let (h, server, a) = setup(Flavor::Jmap, "me@company.example").await;
+    let tomorrow_8am = at(T0 + DAY_MS + HOUR_MS); // 08:00 ICT the next day
+    let id = ready(&h, a, "Sáng mai").await;
+    let item = send(&h, a, id, SendSchedule::At { send_at: tomorrow_8am }).await;
+    assert!(!item.scheduled_locally);
+    h.exec(Command::ProcessOutbox { account: a }).await;
+    let submitted = server.st().submitted.clone();
+    assert_eq!(submitted.len(), 1, "handed to the server now");
+    assert_eq!(submitted[0].send_at, Some(tomorrow_8am), "with the release time");
+    assert!(h.store.outbox(a).unwrap().is_empty(), "the server holds it, even with this client off");
+    assert_eq!(draft(&h, a, id).await.unwrap().outbox, Some(item.id), "kept until released, to allow cancelling");
+
+    h.clock.advance(HOUR_MS);
+    h.exec(Command::CancelScheduled { account: a, item: item.id }).await;
+    assert_eq!(server.st().cancelled, vec!["sub-1".to_owned()]);
+    let back = draft(&h, a, id).await.unwrap();
+    assert_eq!(back.outbox, None, "a Draft again");
+
+    // Not cancelled: after release the draft goes away by itself.
+    let item = send(&h, a, id, SendSchedule::At { send_at: at(T0 + 2 * DAY_MS) }).await;
+    h.exec(Command::ProcessOutbox { account: a }).await;
+    h.clock.advance(2 * DAY_MS);
+    h.sync(a).await;
+    assert!(draft(&h, a, id).await.is_none());
+    assert!(h.try_exec(Command::CancelScheduled { account: a, item: item.id }).await.is_err(), "too late to cancel");
+}
+
+/// Beyond the server's limit, or without server support: the local outbox holds it.
+#[tokio::test(flavor = "multi_thread")]
+async fn scheduled_sends_fall_back_to_the_local_outbox_and_cancel_locally() {
+    for (flavor, delay) in [(Flavor::Jmap, 8 * DAY_MS), (Flavor::Imap, DAY_MS)] {
+        let (h, server, a) = setup(flavor, "me@company.example").await;
+        let id = ready(&h, a, "Xa").await;
+        let send_at = at(T0 + delay);
+        let item = send(&h, a, id, SendSchedule::At { send_at }).await;
+        assert!(item.scheduled_locally, "{flavor:?}");
+        assert_eq!(item.state, OutboxState::Pending { send_at });
+        h.exec(Command::ProcessOutbox { account: a }).await;
+        assert!(server.st().submitted.is_empty(), "{flavor:?}");
+        h.exec(Command::CancelScheduled { account: a, item: item.id }).await;
+        assert!(h.store.outbox(a).unwrap().is_empty());
+        assert_eq!(draft(&h, a, id).await.unwrap().outbox, None);
+        h.clock.advance(delay + 1);
+        h.exec(Command::ProcessOutbox { account: a }).await;
+        assert!(server.st().submitted.is_empty(), "{flavor:?}: cancelled means never sent");
+    }
+}
+
+/// Replying / forwarding flags the original `$answered` / `$forwarded` once sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn sending_a_reply_or_forward_flags_the_original() {
+    let (h, server, a) = setup(Flavor::Jmap, "me@company.example").await;
+    let k1 = server.deliver(mail("x@other.example", "me@company.example", "Q1", "q1@o", "hi"), &["Inbox"], at(T0));
+    let k2 = server.deliver(mail("y@other.example", "me@company.example", "Q2", "q2@o", "hi"), &["Inbox"], at(T0));
+    h.sync(a).await;
+    let inbox = h.role(a, MailboxRole::Inbox);
+    for kind in [
+        DraftKind::Reply { message: h.by_subject(a, inbox, "Q1").id, all: false },
+        DraftKind::Forward { message: h.by_subject(a, inbox, "Q2").id, as_attachment: true },
+    ] {
+        let d = create(&h, a, kind).await;
+        let mut content = d.content.clone();
+        if content.to.is_empty() {
+            content.to = vec![EmailAddress::new("z@other.example")];
+        }
+        h.exec(Command::UpdateDraft { account: a, draft: d.id, content }).await;
+        send(&h, a, d.id, SendSchedule::Now).await;
+        h.exec(Command::ProcessOutbox { account: a }).await;
+    }
+    h.sync(a).await;
+    assert!(server.keywords(k1).contains(&Keyword::ANSWERED.to_owned()));
+    assert!(server.keywords(k2).contains(&Keyword::FORWARDED.to_owned()));
+    assert!(h.by_subject(a, inbox, "Q1").keywords.contains(&kw(Keyword::ANSWERED)));
+}

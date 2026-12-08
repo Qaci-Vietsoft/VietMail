@@ -20,7 +20,7 @@ mod signature;
 mod time;
 mod warning;
 
-pub use account::{AccountRecord, ProviderKind};
+pub use account::{AccountRecord, ProviderKind, SharedOrigin};
 pub use address::EmailAddress;
 pub use capabilities::{AccountCapabilities, DelayedSendCapability, LabelModel, PushMode};
 pub use display::{DisplayBlock, ImageBlock, ImageSource, ImageState, Inline, ListItem, TextStyle};

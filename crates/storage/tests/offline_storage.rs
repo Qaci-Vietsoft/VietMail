@@ -50,7 +50,7 @@ fn setup(store: &FileMailStore) -> Fixture {
 }
 
 fn mailbox(id: MailboxId, name: &str, role: Option<MailboxRole>) -> MailboxRecord {
-    MailboxRecord { id, name: name.into(), parent: None, role, server: None }
+    MailboxRecord { id, name: name.into(), parent: None, role, server: None, rights: None }
 }
 
 fn message(mailbox: MailboxId, received: i64, body: Option<BlobRef>) -> MessageRecord {
@@ -86,6 +86,8 @@ fn outbox_item(mime: BlobRef, send_at: i64) -> OutboxItem {
         state: OutboxState::Pending { send_at: t(send_at) },
         scheduled_locally: true,
         created_at: t(0),
+        hold_until: None,
+        identity_id: None,
     }
 }
 
@@ -466,4 +468,46 @@ fn removing_a_parent_with_children_is_refused() {
     store.apply(fx.account, vec![StoreMutation::RemoveMailbox { id: child.id }]).unwrap();
     store.apply(fx.account, vec![StoreMutation::RemoveMailbox { id: fx.inbox }]).unwrap();
     assert_eq!(store.mailboxes(fx.account).unwrap().len(), 1);
+}
+
+#[test]
+fn settings_persist_list_by_prefix_and_pin_their_blobs_through_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = StoreOptions { blob_gc_grace: Duration::ZERO };
+    let store = FileMailStore::open_with(dir.path(), options).unwrap();
+    let fx = setup(&store);
+    let pinned = store.put_blob(fx.account, &big_body(b'p')).unwrap();
+    let put = |key: &str, value: &str, blobs: Vec<BlobRef>| StoreMutation::PutSetting {
+        key: key.into(),
+        value: value.into(),
+        blobs,
+    };
+    store
+        .apply(
+            fx.account,
+            vec![
+                put("draft/b", "{\"n\":2}", vec![pinned.clone()]),
+                put("draft/a", "{\"n\":1}", Vec::new()),
+                put("signatures", "{}", Vec::new()),
+            ],
+        )
+        .unwrap();
+    // A failing transaction leaves the settings untouched.
+    let bad = vec![put("draft/c", "{}", Vec::new()), StoreMutation::RemoveMailbox { id: fx.inbox }, StoreMutation::UpsertMessage {
+        message: message(MailboxId::new(), 9, None),
+    }];
+    assert!(store.apply(fx.account, bad).is_err());
+
+    let drafts: Vec<String> = store.settings(fx.account, "draft/").unwrap().into_iter().map(|(k, _)| k).collect();
+    assert_eq!(drafts, ["draft/a", "draft/b"]);
+    store.compact(fx.account).unwrap();
+    drop(store);
+
+    let store = FileMailStore::open_with(dir.path(), options).unwrap();
+    assert_eq!(store.setting(fx.account, "draft/b").unwrap().as_deref(), Some("{\"n\":2}"));
+    assert_eq!(store.read_blob(fx.account, &pinned).unwrap(), big_body(b'p'), "a setting keeps its blob alive");
+    store.apply(fx.account, vec![StoreMutation::RemoveSetting { key: "draft/b".into() }]).unwrap();
+    store.apply(fx.account, vec![StoreMutation::RemoveSetting { key: "draft/b".into() }]).unwrap();
+    assert_eq!(store.setting(fx.account, "draft/b").unwrap(), None);
+    assert_eq!(store.compact(fx.account).unwrap().blobs_removed, 1, "unpinned blob is collected");
 }

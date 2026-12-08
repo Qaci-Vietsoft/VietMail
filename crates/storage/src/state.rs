@@ -32,6 +32,14 @@ enum Undo {
     Ops(Vec<PendingOp>),
     Outbox(Vec<OutboxItem>),
     Cursor(SyncScope, Option<SyncCursor>),
+    Setting(String, Option<Setting>),
+}
+
+/// One engine setting: its JSON text and the blobs it keeps alive.
+#[derive(Debug, Clone)]
+struct Setting {
+    value: String,
+    blobs: Vec<BlobRef>,
 }
 
 /// Undo entries of an applied transaction, newest last.
@@ -47,6 +55,7 @@ pub(crate) struct AccountState {
     ops: Vec<PendingOp>,
     outbox: Vec<OutboxItem>,
     cursors: BTreeMap<SyncScope, SyncCursor>,
+    settings: BTreeMap<String, Setting>,
 }
 
 impl AccountState {
@@ -88,6 +97,7 @@ impl AccountState {
                 Undo::Ops(prev) => self.ops = prev,
                 Undo::Outbox(prev) => self.outbox = prev,
                 Undo::Cursor(scope, prev) => restore(&mut self.cursors, scope, prev),
+                Undo::Setting(key, prev) => restore(&mut self.settings, key, prev),
             }
         }
     }
@@ -179,6 +189,14 @@ impl AccountState {
             StoreMutation::ClearSyncCursor { scope } => {
                 let prev = self.cursors.remove(scope);
                 undo.0.push(Undo::Cursor(scope.clone(), prev));
+            }
+            StoreMutation::PutSetting { key, value, blobs } => {
+                let prev = self.settings.insert(key.clone(), Setting { value: value.clone(), blobs: blobs.clone() });
+                undo.0.push(Undo::Setting(key.clone(), prev));
+            }
+            StoreMutation::RemoveSetting { key } => {
+                let prev = self.settings.remove(key);
+                undo.0.push(Undo::Setting(key.clone(), prev));
             }
         }
         Ok(())
@@ -283,12 +301,26 @@ impl AccountState {
         self.cursors.get(scope).cloned()
     }
 
+    pub(crate) fn setting(&self, key: &str) -> Option<String> {
+        self.settings.get(key).map(|s| s.value.clone())
+    }
+
+    pub(crate) fn settings(&self, prefix: &str) -> Vec<(String, String)> {
+        self.settings
+            .range(prefix.to_owned()..)
+            .take_while(|(k, _)| k.starts_with(prefix))
+            .map(|(k, v)| (k.clone(), v.value.clone()))
+            .collect()
+    }
+
     /// Every blob hash a record still references (compaction's live set).
     pub(crate) fn referenced_blobs(&self) -> HashSet<BlobHash> {
         let bodies = self.messages.values().filter_map(|m| m.body.as_ref());
         let outbox = self.outbox.iter().map(|i| &i.mime);
+        let pinned = self.settings.values().flat_map(|s| s.blobs.iter());
         bodies
             .chain(outbox)
+            .chain(pinned)
             .filter_map(|b| match b {
                 BlobRef::Sha256 { hash, .. } => Some(*hash),
                 BlobRef::Inline { .. } => None,
@@ -317,6 +349,9 @@ impl AccountState {
                 LogRecord::Mutation(StoreMutation::SetSyncCursor { scope: s.clone(), cursor: c.clone() })
             }),
         );
+        out.extend(self.settings.iter().map(|(k, v)| {
+            LogRecord::Mutation(StoreMutation::PutSetting { key: k.clone(), value: v.value.clone(), blobs: v.blobs.clone() })
+        }));
         out
     }
 }

@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
+use crate::MailboxRights;
 use vietmail_core_types::{
     AccountId, AccountRecord, DraftId, EmailAddress, ErrorCode, Keyword, MailboxId, MailboxRole, MessageId,
     OutboxItemId, OutboxRemoval, OutboxState, PendingOpId, ServerMailboxRef, ServerMessageRef, ThreadId, UtcTimestamp,
@@ -87,6 +88,17 @@ pub struct MailboxRecord {
     pub role: Option<MailboxRole>,
     #[serde(default)]
     pub server: Option<ServerMailboxRef>,
+    /// What the user may do here; `None`: the user's own mailbox (every right).
+    #[serde(default)]
+    pub rights: Option<MailboxRights>,
+}
+
+impl MailboxRecord {
+    /// The effective rights (owner rights when the server reported none).
+    #[must_use]
+    pub fn effective_rights(&self) -> MailboxRights {
+        self.rights.unwrap_or(MailboxRights::OWNER)
+    }
 }
 
 /// A message's metadata. The body is loaded lazily from [`MessageRecord::body`].
@@ -165,6 +177,12 @@ pub struct OutboxItem {
     #[serde(default)]
     pub scheduled_locally: bool,
     pub created_at: UtcTimestamp,
+    /// Server-held release time (JMAP delayed submission / SMTP FUTURERELEASE).
+    #[serde(default)]
+    pub hold_until: Option<UtcTimestamp>,
+    /// JMAP `Identity` to send as (shared mailbox Send-As).
+    #[serde(default)]
+    pub identity_id: Option<String>,
 }
 
 /// What a sync cursor belongs to.
@@ -259,6 +277,18 @@ pub enum StoreMutation {
     ClearSyncCursor {
         scope: SyncScope,
     },
+    /// Stores an engine setting (signatures, drafts, rules, label names…) as JSON text. Blobs
+    /// listed in `blobs` stay referenced (never garbage-collected) while the setting exists.
+    PutSetting {
+        key: String,
+        value: String,
+        #[serde(default)]
+        blobs: Vec<BlobRef>,
+    },
+    /// Idempotent: removing an absent setting is not an error.
+    RemoveSetting {
+        key: String,
+    },
 }
 
 /// The durable local store. All methods are synchronous; errors are [`ErrorCode`]s
@@ -298,6 +328,10 @@ pub trait MailStore: Send + Sync {
     /// Outbox items, oldest first.
     fn outbox(&self, account: AccountId) -> Result<Vec<OutboxItem>, ErrorCode>;
     fn sync_cursor(&self, account: AccountId, scope: &SyncScope) -> Result<Option<SyncCursor>, ErrorCode>;
+    /// One setting's JSON text.
+    fn setting(&self, account: AccountId, key: &str) -> Result<Option<String>, ErrorCode>;
+    /// Every setting whose key starts with `prefix`, sorted by key.
+    fn settings(&self, account: AccountId, prefix: &str) -> Result<Vec<(String, String)>, ErrorCode>;
 
     /// Rewrites the account's log as one snapshot and removes unreferenced blobs.
     fn compact(&self, account: AccountId) -> Result<CompactStats, ErrorCode>;

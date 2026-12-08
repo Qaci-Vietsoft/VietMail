@@ -48,7 +48,7 @@ proptest! {
         let log = {
             let store = FileMailStore::open(dir.path()).unwrap();
             store.put_account(rec).unwrap();
-            let mb = MailboxRecord { id: inbox, name: "Inbox".into(), parent: None, role: None, server: None };
+            let mb = MailboxRecord { id: inbox, name: "Inbox".into(), parent: None, role: None, server: None, rights: None };
             store.apply(account, vec![StoreMutation::UpsertMailbox { mailbox: mb }]).unwrap();
             let log = store.account_log_path(account);
             ends.push(std::fs::metadata(&log).unwrap().len());

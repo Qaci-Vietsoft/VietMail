@@ -9,7 +9,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use support::{Pki, Transcript, listen, read_line, rule, serve_imap, write};
 use tokio::io::{AsyncRead, AsyncWrite};
-use vietmail_core_types::{AccountId, EmailAddress, ErrorCode, MailboxId, TlsFailureKind};
+use vietmail_core_types::{AccountId, EmailAddress, ErrorCode, MailboxId, ServerMailboxRef, TlsFailureKind};
 use vietmail_net::auth::{Credentials, TokenSource};
 use vietmail_net::http::{Auth, HttpClient};
 use vietmail_net::imap_backend::{ImapConfig, ImapSmtpBackend, MailboxDirectory};
@@ -320,3 +320,20 @@ impl ImapRuleOwned {
     }
 }
 
+
+/// folders-labels-rules › moving a folder over IMAP renames it to its path under the new parent.
+#[tokio::test]
+async fn imap_folder_move_renames_into_the_new_parent_path() {
+    let pki = Pki::new();
+    let port = imap_server(
+        &pki,
+        "* 0 EXISTS\r\n* OK [UIDVALIDITY 1] v\r\n",
+        vec![rule("RENAME CLIENTS \"PROJECTS/CLIENTS 2026\"", "", "OK renamed")],
+    )
+    .await;
+    let b = backend(&pki, port, MailboxId::new());
+    let target = ServerMailboxRef::Imap { name: "Clients".into(), delimiter: Some('/') };
+    let parent = ServerMailboxRef::Imap { name: "Projects".into(), delimiter: Some('/') };
+    let moved = b.rename_mailbox(&target, "Clients 2026", Some(Some(&parent))).await.unwrap();
+    assert_eq!(moved, ServerMailboxRef::Imap { name: "Projects/Clients 2026".into(), delimiter: Some('/') });
+}

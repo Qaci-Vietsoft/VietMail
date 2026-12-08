@@ -10,7 +10,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use support::{HttpRequest, Pki, listen, serve_https};
 use vietmail_core_types::{
-    AccountId, EmailAddress, ErrorCode, JmapEmailId, Keyword, RequiredCapability, ServerMessageRef, UtcTimestamp,
+    AccountId, EmailAddress, ErrorCode, JmapEmailId, Keyword, RequiredCapability, ServerMailboxRef, ServerMessageRef,
+    UtcTimestamp,
 };
 use vietmail_net::auth::{Credentials, TokenSource};
 use vietmail_net::http::HttpClient;
@@ -18,7 +19,7 @@ use vietmail_net::jmap_backend::{JmapBackend, JmapConfig};
 use vietmail_net::oauth::{OAuthProvider, RefreshingTokens, RotationHook};
 use vietmail_ports::{
     ChangesOutcome, ChangesRequest, Clock, ConcurrencyGuard, MailBackend, OpOutcome, PushSignal, RemoteOp,
-    SubmitPhase, SubmitRequest, SyncCursor, SyncScope, SystemClock,
+    RemoteSharedAccount, SubmitPhase, SubmitRequest, SyncCursor, SyncScope, SystemClock,
 };
 use zeroize::Zeroizing;
 
@@ -95,7 +96,9 @@ fn session_json(port: u16) -> String {
       "accounts": {
         "a1": {"name": "alice@company.example", "isPersonal": true, "isReadOnly": false,
                "accountCapabilities": {"urn:ietf:params:jmap:mail": {},
-                 "urn:ietf:params:jmap:submission": {"maxDelayedSend": 86400}}}
+                 "urn:ietf:params:jmap:submission": {"maxDelayedSend": 86400}}},
+        "s9": {"name": "support@company.example", "isPersonal": false, "isReadOnly": false,
+               "accountCapabilities": {"urn:ietf:params:jmap:mail": {}, "urn:ietf:params:jmap:submission": {}}}
       },
       "primaryAccounts": {"urn:ietf:params:jmap:mail": "a1"},
       "username": "alice@company.example",
@@ -283,4 +286,54 @@ async fn revoked_credentials_surface_as_auth_required() {
         jmap_account: None,
     });
     assert_eq!(b.list_mailboxes().await, Err(ErrorCode::AuthRequired { account }));
+}
+
+/// The engine hands its account sync cursor (possibly a full-sync cursor) as the guard.
+#[tokio::test]
+async fn guard_accepts_an_encoded_full_sync_cursor() {
+    let (_pki, b) = jmap_server(|method, args, _| match method {
+        "Email/set" => {
+            assert_eq!(args["ifInState"], "s1");
+            json!({"oldState": "s1", "newState": "s2", "updated": {"M1": null}})
+        }
+        _ => json!({"error": "unknownMethod"}),
+    })
+    .await;
+    assert_eq!(b.apply_op(&assign_op("vm-full|M7|s1")).await.unwrap(), OpOutcome::Applied { created: None });
+}
+
+/// folders-labels-rules › moving a folder re-parents it with one `Mailbox/set`.
+#[tokio::test]
+async fn rename_can_move_a_mailbox_under_another_parent() {
+    let (_pki, b) = jmap_server(|method, args, _| match method {
+        "Mailbox/set" => {
+            assert_eq!(args["update"]["mb1"]["name"], "Khách hàng 2026");
+            assert_eq!(args["update"]["mb1"]["parentId"], "mb2");
+            json!({"oldState": "m1", "newState": "m2", "updated": {"mb1": null}})
+        }
+        _ => json!({"error": "unknownMethod"}),
+    })
+    .await;
+    let target = ServerMailboxRef::Jmap { id: "mb1".into() };
+    let parent = ServerMailboxRef::Jmap { id: "mb2".into() };
+    assert_eq!(b.rename_mailbox(&target, "Khách hàng 2026", Some(Some(&parent))).await.unwrap(), target);
+}
+
+/// shared-mailbox › a shared account is opened as its own backend on the same session.
+#[tokio::test]
+async fn shared_account_backend_works_on_the_shared_account_id() {
+    let (_pki, b) = jmap_server(|method, args, _| match method {
+        "Mailbox/get" => {
+            assert_eq!(args["accountId"], "s9");
+            json!({"accountId": "s9", "state": "m1", "list": [], "notFound": []})
+        }
+        _ => json!({"error": "unknownMethod"}),
+    })
+    .await;
+    let shared = b.shared_accounts().await.unwrap();
+    assert_eq!(shared.len(), 1);
+    let support = b.open_shared(&shared[0]).unwrap();
+    assert!(support.list_mailboxes().await.unwrap().is_empty());
+    let bad = RemoteSharedAccount { account_id: "bad id".into(), name: "x".into(), read_only: true };
+    assert!(b.open_shared(&bad).is_err());
 }

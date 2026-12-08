@@ -243,6 +243,14 @@ impl MailStore for FileMailStore {
         self.with_partition(account, |p| Ok(p.state.cursor(scope)))
     }
 
+    fn setting(&self, account: AccountId, key: &str) -> Result<Option<String>, ErrorCode> {
+        self.with_partition(account, |p| Ok(p.state.setting(key)))
+    }
+
+    fn settings(&self, account: AccountId, prefix: &str) -> Result<Vec<(String, String)>, ErrorCode> {
+        self.with_partition(account, |p| Ok(p.state.settings(prefix)))
+    }
+
     fn compact(&self, account: AccountId) -> Result<CompactStats, ErrorCode> {
         let grace = self.options.blob_gc_grace;
         self.with_partition(account, |p| p.compact(grace))

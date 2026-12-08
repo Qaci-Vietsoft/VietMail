@@ -15,8 +15,11 @@ vietmail-ports = { path = "crates/ports" }                  # L0
 vietmail-link = { path = "crates/link" }                    # L0
 vietmail-confusables = { path = "crates/confusables" }      # L0
 vietmail-model = { path = "crates/model" }                  # L1
+vietmail-search-index = { path = "crates/search-index" }    # L1
+vietmail-mime-codec = { path = "crates/mime-codec" }        # L2
 vietmail-proto-imap-smtp = { path = "crates/proto-imap-smtp" } # L2
 vietmail-proto-jmap = { path = "crates/proto-jmap" }        # L2
+vietmail-storage = { path = "crates/storage" }              # L3
 
 # external (licences: MIT OR Apache-2.0 unless noted; checked by `cargo deny check`)
 serde = { version = "1", features = ["derive"] }

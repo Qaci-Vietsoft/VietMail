@@ -1,0 +1,335 @@
+//! The frontend contract: commands, queries, their results and the domain events.
+//!
+//! Everything is a serde DTO with stable ids; failures are [`ErrorCode`]s (never localised
+//! text). A frontend (CLI, egui, a future unified UI over IPC) consumes these unchanged.
+
+use serde::{Deserialize, Serialize};
+use vietmail_core_types::{
+    AccountId, AccountRecord, DraftId, EmailAddress, ErrorCode, Keyword, MailboxId, MessageId, OutboxItemId,
+    OutboxState, PendingOpId, UtcTimestamp,
+};
+use vietmail_model::Rule;
+use vietmail_ports::{BlobRef, MailboxRecord, MailboxRights, MessageRecord, OutboxItem, Page, RemoteMessage};
+
+/// A state-changing request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+pub enum Command {
+    /// Pull server changes, then push queued operations, for one account.
+    SyncNow { account: AccountId },
+    /// Credentials were renewed: resume automatic sync and sending for the account.
+    ResumeAccount { account: AccountId },
+    /// Forget an account: its secrets always, its local data when `purge_local_data`.
+    /// Shared mailboxes mounted under it go with it.
+    RemoveAccount { account: AccountId, purge_local_data: bool },
+    /// Mount (and unmount) the shared mailboxes the server grants this account.
+    RefreshSharedMailboxes { account: AccountId },
+
+    // ---- messages (queued as idempotent pending operations) ----------------------------
+    SetKeyword { account: AccountId, message: MessageId, keyword: Keyword, set: bool },
+    MoveMessage { account: AccountId, message: MessageId, from: MailboxId, to: MailboxId },
+    DeleteMessage { account: AccountId, message: MessageId },
+    AddLabel { account: AccountId, message: MessageId, label: String },
+    RemoveLabel { account: AccountId, message: MessageId, label: String },
+    /// Download the full message (outside the sync window, or a server search hit's body).
+    LoadBody { account: AccountId, message: MessageId },
+    /// Store a server search hit locally, with its body.
+    OpenServerHit { account: AccountId, hit: RemoteMessage },
+    /// Shared-mailbox workflow: the complete new state (no status = new, no assignee =
+    /// unassigned), sent as one atomic, concurrency-guarded keyword patch.
+    SetWorkflow { account: AccountId, message: MessageId, status: Option<String>, assignee: Option<String> },
+
+    // ---- folders (online) ----------------------------------------------------------------
+    CreateFolder { account: AccountId, name: String, parent: Option<MailboxId> },
+    RenameFolder { account: AccountId, mailbox: MailboxId, name: String },
+    MoveFolder { account: AccountId, mailbox: MailboxId, parent: Option<MailboxId> },
+    DeleteFolder { account: AccountId, mailbox: MailboxId },
+
+    // ---- rules ---------------------------------------------------------------------------
+    /// Sieve-capable accounts get a compiled script installed beside the active one; the others
+    /// run the rules on new `Inbox` mail during sync.
+    SaveRules { account: AccountId, rules: Vec<Rule> },
+
+    // ---- compose -------------------------------------------------------------------------
+    /// Stores attachment content; the returned reference goes into [`DraftContent`].
+    PutAttachment { account: AccountId, data: Vec<u8> },
+    CreateDraft { account: AccountId, kind: DraftKind },
+    UpdateDraft { account: AccountId, draft: DraftId, content: DraftContent },
+    /// Moves the draft to another sending account (the signature follows unless edited).
+    ChangeDraftFrom { account: AccountId, draft: DraftId, to_account: AccountId },
+    DiscardDraft { account: AccountId, draft: DraftId },
+    SetSignatures { account: AccountId, signatures: Signatures },
+    SaveTemplate { account: AccountId, content: DraftContent },
+
+    // ---- outbox --------------------------------------------------------------------------
+    Send { account: AccountId, draft: DraftId, schedule: SendSchedule },
+    /// Undo send / cancel a locally held schedule: back to Draft, nothing transmitted.
+    UndoSend { account: AccountId, item: OutboxItemId },
+    /// Cancels a scheduled send, on the server when it holds it.
+    CancelScheduled { account: AccountId, item: OutboxItemId },
+    RetrySend { account: AccountId, item: OutboxItemId },
+    ResolveReview { account: AccountId, item: OutboxItemId, resolution: ReviewResolution },
+    /// Dispatch every due outbox item now (the background worker does this on its own).
+    ProcessOutbox { account: AccountId },
+}
+
+/// What a command produced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum CommandResult {
+    Done,
+    Synced { report: SyncReport },
+    Mailbox { mailbox: MailboxId },
+    Message { message: MessageId },
+    Body { raw: Vec<u8> },
+    Attachment { blob: BlobRef },
+    Draft { draft: Box<Draft> },
+    Outbox { item: Box<OutboxItem> },
+    SharedMounted { accounts: Vec<AccountId> },
+    /// `pushed`: the default pair also reached the server (`Identity/set`).
+    SignaturesSaved { pushed: bool },
+    /// Rules were installed on the server (`true`) or will run on this client.
+    RulesSaved { on_server: bool },
+    /// Someone else changed the message first; nothing was overwritten.
+    Conflict { conflict: Conflict },
+}
+
+/// A read-only request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Query {
+    Accounts,
+    Mailboxes { account: AccountId },
+    Messages { account: AccountId, mailbox: MailboxId, page: Page },
+    Message { account: AccountId, message: MessageId },
+    Drafts { account: AccountId },
+    Draft { account: AccountId, draft: DraftId },
+    Signatures { account: AccountId },
+    Templates { account: AccountId },
+    Outbox { account: AccountId },
+    /// Display names of keyword labels (plain IMAP), keyed by keyword.
+    LabelNames { account: AccountId },
+    /// Offline search (`from:` `to:` `subject:` `has:attachment` `is:unread` `after:` `before:`).
+    Search { account: AccountId, query: String, mailbox: Option<MailboxId> },
+    /// The same query on the server, minus what the local search already found.
+    SearchServer { account: AccountId, query: String, mailbox: Option<MailboxId>, page: Page },
+}
+
+/// What a query returned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum QueryResult {
+    Accounts { accounts: Vec<AccountView> },
+    Mailboxes { mailboxes: Vec<MailboxView> },
+    Messages { messages: Vec<MessageRecord> },
+    Message { message: Option<MessageRecord> },
+    Drafts { drafts: Vec<Draft> },
+    Draft { draft: Option<Draft> },
+    Signatures { signatures: Signatures },
+    Outbox { items: Vec<OutboxItem> },
+    LabelNames { labels: Vec<(String, String)> },
+    ServerHits { hits: Vec<RemoteMessage>, total: Option<u64> },
+}
+
+/// One account with its live status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountView {
+    pub record: AccountRecord,
+    pub status: AccountStatus,
+    pub unread: u64,
+}
+
+/// Whether an account is being synchronised.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountStatus {
+    Active,
+    /// Credentials were refused: nothing is retried until [`Command::ResumeAccount`].
+    AuthRequired,
+    /// No server connection attached (local data only).
+    Offline,
+}
+
+/// One mailbox with its counters and the user's rights.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailboxView {
+    pub record: MailboxRecord,
+    pub total: u64,
+    pub unread: u64,
+    pub rights: MailboxRights,
+}
+
+/// What a sync pass did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncReport {
+    pub new_messages: u32,
+    pub updated_messages: u32,
+    pub removed_messages: u32,
+    pub ops_pushed: u32,
+    /// Operations still queued (the server could not be reached).
+    pub ops_pending: u32,
+}
+
+/// A signature (text and HTML versions).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignatureBlock {
+    pub text: String,
+    #[serde(default)]
+    pub html: String,
+}
+
+/// An account's signatures: one for new mail (synchronised as the server identity's default
+/// pair) and one for replies and forwards (kept locally: JMAP `Identity` has a single pair).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Signatures {
+    pub new_message: Option<SignatureBlock>,
+    pub reply_forward: Option<SignatureBlock>,
+}
+
+/// How a draft starts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DraftKind {
+    New,
+    Reply { message: MessageId, all: bool },
+    Forward { message: MessageId, as_attachment: bool },
+    /// A copy of a message of the `Templates` folder (the template stays untouched).
+    FromTemplate { template: MessageId },
+}
+
+/// The editable part of a draft.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftContent {
+    #[serde(default)]
+    pub to: Vec<EmailAddress>,
+    #[serde(default)]
+    pub cc: Vec<EmailAddress>,
+    /// Envelope only, never written into the message headers.
+    #[serde(default)]
+    pub bcc: Vec<EmailAddress>,
+    #[serde(default)]
+    pub subject: String,
+    #[serde(default)]
+    pub text: String,
+    /// Rich mode when present (`multipart/alternative`); plain text only otherwise.
+    #[serde(default)]
+    pub html: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<DraftAttachment>,
+    /// The signature block as the user left it; changing it marks the signature as edited.
+    #[serde(default)]
+    pub signature: Option<SignatureBlock>,
+}
+
+/// A file attached to a draft (content stored with [`Command::PutAttachment`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftAttachment {
+    pub filename: String,
+    pub content_type: String,
+    pub blob: BlobRef,
+}
+
+/// What sending a draft does to the original message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OriginAction {
+    /// Mark it `$answered`.
+    Answered,
+    /// Mark it `$forwarded`.
+    Forwarded,
+}
+
+/// The message a draft replies to or forwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftOrigin {
+    pub account: AccountId,
+    pub message: MessageId,
+    pub action: OriginAction,
+}
+
+/// A draft.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Draft {
+    pub id: DraftId,
+    pub account: AccountId,
+    pub from: EmailAddress,
+    /// JMAP identity to send as (the group identity inside a shared mailbox).
+    pub identity_id: Option<String>,
+    pub content: DraftContent,
+    /// The user changed the inserted signature: it no longer follows the sending account.
+    pub signature_edited: bool,
+    /// Reply/forward drafts use the reply signature.
+    pub is_reply: bool,
+    /// Forward as attachment: the original message.
+    pub forwarded_message: Option<BlobRef>,
+    pub in_reply_to: Option<String>,
+    pub references: Vec<String>,
+    pub origin: Option<DraftOrigin>,
+    /// RFC 5322 `Message-ID` (without brackets), stable across saves.
+    pub message_id: String,
+    /// The copy in the account's `Drafts` folder.
+    pub message: Option<MessageId>,
+    /// In the outbox (sent or scheduled, not yet delivered).
+    pub outbox: Option<OutboxItemId>,
+    /// Saved apart because another device changed the same draft on the server.
+    pub conflict_copy: bool,
+    pub updated_at: UtcTimestamp,
+}
+
+/// When to send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "when", rename_all = "snake_case")]
+pub enum SendSchedule {
+    Now,
+    /// Hold for 5–30 seconds so the user can undo.
+    UndoWindow { seconds: u32 },
+    /// Scheduled send: held by the server when it can, else by this client.
+    At { send_at: UtcTimestamp },
+}
+
+/// The user's decision on an item whose delivery is uncertain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewResolution {
+    /// It did arrive (found in Sent / confirmed by the recipient).
+    Delivered,
+    SendAgain,
+    /// Drop it from the outbox; the draft stays.
+    Discard,
+}
+
+/// A concurrent change that was not overwritten.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Conflict {
+    /// The server copy of a draft changed on another device: it is kept, and the local edit
+    /// lives on as a separate draft.
+    Draft { draft: DraftId },
+    /// A shared-mailbox message's workflow changed first elsewhere; this is its current state.
+    Workflow { message: MessageId, status: Option<String>, assignee: Option<String> },
+}
+
+/// Something that happened, for every subscriber.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum DomainEvent {
+    AccountAdded { account: AccountId },
+    AccountRemoved { account: AccountId },
+    SyncCompleted { account: AccountId, report: SyncReport },
+    SyncFailed { account: AccountId, error: ErrorCode },
+    MailboxesChanged { account: AccountId },
+    MessageArrived { account: AccountId, message: MessageId },
+    /// `state: None`: the item left the outbox (delivered, withdrawn or discarded).
+    OutboxStateChanged { account: AccountId, item: OutboxItemId, state: Option<OutboxState> },
+    /// Delivery is uncertain: never resent nor dropped without the user.
+    OutboxNeedsReview { account: AccountId, item: OutboxItemId },
+    ConflictDetected { account: AccountId, conflict: Conflict },
+    /// Sign-in needed: automatic retries stopped.
+    AuthRequired { account: AccountId },
+    /// The server refused a queued operation; it was dropped and the next sync restores the
+    /// server's state.
+    OperationRejected { account: AccountId, op: PendingOpId, error: ErrorCode },
+}
+
+/// Failures of the engine are the language-neutral [`ErrorCode`]s.
+pub type EngineError = ErrorCode;

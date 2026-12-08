@@ -2301,6 +2301,20 @@ dependencies = [
 [[package]]
 name = "vietmail-engine"
 version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "vietmail-core-types",
+ "vietmail-mime-codec",
+ "vietmail-model",
+ "vietmail-ports",
+ "vietmail-search-index",
+ "vietmail-storage",
+ "zeroize",
+]
 
 [[package]]
 name = "vietmail-html-blocks"

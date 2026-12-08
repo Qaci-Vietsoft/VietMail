@@ -1,13 +1,14 @@
 //! The mail server port: one implementation per protocol family (JMAP; IMAP/SMTP), and later
 //! Microsoft Graph behind the same trait (resolved decision OQ1).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use vietmail_core_types::{
-    AccountCapabilities, EmailAddress, ErrorCode, Keyword, MailboxRole, ServerMailboxRef, ServerMessageRef,
-    UtcTimestamp,
+    AccountCapabilities, EmailAddress, ErrorCode, Keyword, MailboxRole, RequiredCapability, ServerMailboxRef,
+    ServerMessageRef, UtcTimestamp,
 };
 
 use crate::{Page, SyncCursor, SyncScope};
@@ -235,8 +236,14 @@ pub trait MailBackend: Send + Sync {
     async fn search(&self, query: &ServerSearch, page: Page) -> Result<SearchPage, ErrorCode>;
 
     async fn create_mailbox(&self, name: &str, parent: Option<&ServerMailboxRef>) -> Result<ServerMailboxRef, ErrorCode>;
-    /// Renames in place; returns the mailbox's (possibly new) reference.
-    async fn rename_mailbox(&self, target: &ServerMailboxRef, new_name: &str) -> Result<ServerMailboxRef, ErrorCode>;
+    /// Renames a mailbox and, with `new_parent: Some(..)`, moves it (`Some(None)`: to the top
+    /// level). Returns the mailbox's (possibly new) reference.
+    async fn rename_mailbox(
+        &self,
+        target: &ServerMailboxRef,
+        new_name: &str,
+        new_parent: Option<Option<&ServerMailboxRef>>,
+    ) -> Result<ServerMailboxRef, ErrorCode>;
     /// Deletes an empty mailbox. System folders must be refused by the caller beforehand.
     async fn delete_mailbox(&self, target: &ServerMailboxRef) -> Result<(), ErrorCode>;
 
@@ -251,4 +258,11 @@ pub trait MailBackend: Send + Sync {
     async fn shared_accounts(&self) -> Result<Vec<RemoteSharedAccount>, ErrorCode>;
     /// Blocks until the server pushes a change (IMAP IDLE / JMAP EventSource) or `timeout`.
     async fn wait_for_change(&self, timeout: Duration) -> Result<PushSignal, ErrorCode>;
+
+    /// A backend working on one of [`MailBackend::shared_accounts`], with the same server and
+    /// credentials. Default: `capability_missing { sharing }`.
+    fn open_shared(&self, shared: &RemoteSharedAccount) -> Result<Arc<dyn MailBackend>, ErrorCode> {
+        let _ = shared;
+        Err(ErrorCode::CapabilityMissing { capability: RequiredCapability::Sharing })
+    }
 }

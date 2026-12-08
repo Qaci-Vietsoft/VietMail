@@ -36,6 +36,20 @@ pub struct AccountRecord {
     /// Days of mail synchronised in full; older mail keeps metadata only.
     #[serde(default = "default_sync_window_days")]
     pub sync_window_days: u32,
+    /// Set when this account is a shared mailbox mounted under another account.
+    #[serde(default)]
+    pub shared: Option<SharedOrigin>,
+}
+
+/// Where a mounted shared mailbox comes from (JMAP Sharing).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedOrigin {
+    /// The user's own account the shared mailbox is shown under.
+    pub parent: AccountId,
+    /// The server's id of the shared account.
+    pub remote_id: String,
+    /// The server grants read access only.
+    pub read_only: bool,
 }
 
 impl AccountRecord {
@@ -48,6 +62,7 @@ impl AccountRecord {
             provider,
             capabilities: AccountCapabilities::default(),
             sync_window_days: DEFAULT_SYNC_WINDOW_DAYS,
+            shared: None,
         }
     }
 }

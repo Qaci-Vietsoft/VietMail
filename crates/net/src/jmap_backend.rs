@@ -31,6 +31,7 @@ const PAGE: usize = 500;
 const MAX_SCRIPT: usize = 1024 * 1024;
 
 /// Everything a JMAP account needs.
+#[derive(Clone)]
 pub struct JmapConfig {
     pub account: AccountId,
     /// `https://host/.well-known/jmap` (or the session URL the server advertises).
@@ -297,7 +298,13 @@ impl JmapBackend {
                 let id = jmap_email(target)?;
                 let patch = mail::keyword_patch(set, unset);
                 match guard {
-                    Some(ConcurrencyGuard::JmapState { state }) => self.guarded(&account, id, patch, state).await,
+                    // The caller may hand over its account sync cursor as is.
+                    Some(ConcurrencyGuard::JmapState { state }) => {
+                        let state = match AccountCursor::decode(state) {
+                            AccountCursor::Full { state, .. } | AccountCursor::Changes { state } => state,
+                        };
+                        self.guarded(&account, id, patch, &state).await
+                    }
                     Some(ConcurrencyGuard::ImapModseq { .. }) => Err(ErrorCode::InvalidInput { field: InputField::PendingOp }),
                     None => op_outcome(self.simple_set("Email/set", update(id, patch)?, id, false).await?),
                 }
@@ -534,10 +541,16 @@ impl MailBackend for JmapBackend {
         }
     }
 
-    async fn rename_mailbox(&self, target: &ServerMailboxRef, new_name: &str) -> Result<ServerMailboxRef, ErrorCode> {
+    async fn rename_mailbox(
+        &self,
+        target: &ServerMailboxRef,
+        new_name: &str,
+        new_parent: Option<Option<&ServerMailboxRef>>,
+    ) -> Result<ServerMailboxRef, ErrorCode> {
         let (_, account) = self.account_id().await?;
         let id = jmap_mailbox(target)?;
-        match self.simple_set("Mailbox/set", mail::mailbox_update(&account, id, new_name, None)?, id, false).await? {
+        let parent = new_parent.map(|p| p.map(jmap_mailbox).transpose()).transpose()?;
+        match self.simple_set("Mailbox/set", mail::mailbox_update(&account, id, new_name, parent)?, id, false).await? {
             SetItem::Done => Ok(target.clone()),
             SetItem::NotFound => Err(ErrorCode::NotFound { entity: EntityKind::Mailbox }),
             SetItem::Refused(_) => Err(rejected()),
@@ -620,6 +633,14 @@ impl MailBackend for JmapBackend {
             .into_iter()
             .map(|a| RemoteSharedAccount { account_id: a.account_id, name: a.name, read_only: a.read_only })
             .collect())
+    }
+
+    fn open_shared(&self, shared: &RemoteSharedAccount) -> Result<Arc<dyn MailBackend>, ErrorCode> {
+        if !vietmail_proto_jmap::is_valid_id(&shared.account_id) {
+            return Err(ErrorCode::InvalidInput { field: InputField::Account });
+        }
+        let cfg = JmapConfig { jmap_account: Some(shared.account_id.clone()), ..self.cfg.clone() };
+        Ok(Arc::new(Self::new(cfg)))
     }
 
     async fn wait_for_change(&self, timeout: Duration) -> Result<PushSignal, ErrorCode> {

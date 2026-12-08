@@ -98,6 +98,9 @@ pub enum ErrorCode {
     /// An argument is malformed.
     #[error("invalid_input")]
     InvalidInput { field: InputField },
+    /// The engine stopped before the request could complete.
+    #[error("engine_shut_down")]
+    EngineShutDown,
 }
 
 /// Coarse class of a local I/O failure.
@@ -244,6 +247,7 @@ pub enum EntityKind {
     Blob,
     PendingOp,
     OutboxItem,
+    Draft,
 }
 
 /// The argument that was malformed.
@@ -261,6 +265,10 @@ pub enum InputField {
     Rule,
     /// A URL to open (only `http`/`https` without embedded credentials).
     Url,
+    /// An undo-send delay outside 5–30 s, or a send time in the past.
+    Schedule,
+    /// A draft (no recipient, unknown attachment).
+    Draft,
 }
 
 #[cfg(test)]

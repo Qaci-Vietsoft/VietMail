@@ -632,9 +632,16 @@ impl MailBackend for ImapSmtpBackend {
         .await
     }
 
-    async fn rename_mailbox(&self, target: &ServerMailboxRef, new_name: &str) -> Result<ServerMailboxRef, ErrorCode> {
+    async fn rename_mailbox(
+        &self,
+        target: &ServerMailboxRef,
+        new_name: &str,
+        new_parent: Option<Option<&ServerMailboxRef>>,
+    ) -> Result<ServerMailboxRef, ErrorCode> {
         let target = target.clone();
         let new_name = new_name.to_owned();
+        let new_parent: Option<Option<String>> =
+            new_parent.map(|p| p.map(|r| Self::imap_name(r).map(str::to_owned)).transpose()).transpose()?;
         self.with(move |_, s| {
             Box::pin(async move {
                 let ServerMailboxRef::Imap { name, delimiter } = &target else {
@@ -646,9 +653,15 @@ impl MailBackend for ImapSmtpBackend {
                 if new_name.trim().is_empty() || delimiter.is_some_and(|d| new_name.contains(d)) {
                     return Err(ErrorCode::InvalidInput { field: InputField::Mailbox });
                 }
-                let full = match delimiter.and_then(|d| name.rsplit_once(d).map(|(p, _)| (p, d))) {
-                    Some((prefix, d)) => format!("{prefix}{d}{new_name}"),
-                    None => new_name.clone(),
+                let full = match (new_parent, delimiter) {
+                    (Some(Some(parent)), Some(d)) => format!("{parent}{d}{new_name}"),
+                    // A server without hierarchy cannot nest.
+                    (Some(Some(_)), None) => return Err(ErrorCode::InvalidInput { field: InputField::Mailbox }),
+                    (Some(None), _) => new_name.clone(),
+                    (None, _) => match delimiter.and_then(|d| name.rsplit_once(d).map(|(p, _)| (p, d))) {
+                        Some((prefix, d)) => format!("{prefix}{d}{new_name}"),
+                        None => new_name.clone(),
+                    },
                 };
                 let cmd = s.client.encoder().rename(name, &full);
                 s.client.ok(cmd).await?;

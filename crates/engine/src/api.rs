@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 use vietmail_core_types::{
     AccountId, AccountRecord, DisplayBlock, DraftId, EmailAddress, ErrorCode, Keyword, MailboxId, MessageId,
-    OutboxItemId, OutboxState, PendingOpId, SignatureReport, UtcTimestamp,
+    OutboxItemId, OutboxState, PendingOpId, SignatureReport, ThreadId, UtcTimestamp,
 };
 use vietmail_model::Rule;
 use vietmail_ports::{
@@ -206,6 +206,45 @@ pub enum Query {
     Search { account: AccountId, query: String, mailbox: Option<MailboxId> },
     /// The same query on the server, minus what the local search already found.
     SearchServer { account: AccountId, query: String, mailbox: Option<MailboxId>, page: Page },
+    /// The mailbox as conversations. With `pinned_first`, conversations holding a pinned
+    /// message come first, each group in `sort` order.
+    Threads { account: AccountId, mailbox: MailboxId, sort: ThreadSort, pinned_first: bool, page: Page },
+}
+
+/// Order of a conversation list. Ties go to the most recent activity.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadSort {
+    /// Most recent activity first.
+    #[default]
+    DateDesc,
+    /// Oldest activity first.
+    DateAsc,
+    /// By the latest message's sender (display name, else address), A to Z.
+    Sender,
+    /// By subject without `Re:` / `Fwd:` prefixes, A to Z.
+    Subject,
+}
+
+/// One conversation of a mailbox, as a list row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadView {
+    pub id: ThreadId,
+    /// The conversation's messages in this mailbox, oldest first.
+    pub messages: Vec<MessageId>,
+    pub total: u64,
+    pub unread: u64,
+    /// Every sender, each once, in order of first message.
+    pub participants: Vec<EmailAddress>,
+    /// Some message of the conversation carries `vm-pinned`.
+    pub pinned: bool,
+    /// Some message of the conversation carries `$flagged`.
+    pub flagged: bool,
+    /// The latest message's subject.
+    pub subject: String,
+    pub latest_at: UtcTimestamp,
+    /// The start of the latest message's text; empty when its body is not stored or encrypted.
+    pub snippet: String,
 }
 
 /// What a query returned.
@@ -222,6 +261,8 @@ pub enum QueryResult {
     Outbox { items: Vec<OutboxItem> },
     LabelNames { labels: Vec<(String, String)> },
     ServerHits { hits: Vec<RemoteMessage>, total: Option<u64> },
+    /// One page of conversations and how many the mailbox holds in all.
+    Threads { threads: Vec<ThreadView>, total: u64 },
 }
 
 /// One account with its live status.

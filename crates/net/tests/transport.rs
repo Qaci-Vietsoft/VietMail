@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use support::{Pki, Transcript, listen, read_line, rule, serve_imap, write};
-use tokio::io::{AsyncRead, AsyncWrite};
-use vietmail_core_types::{AccountId, EmailAddress, ErrorCode, MailboxId, ServerMailboxRef, TlsFailureKind};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use vietmail_core_types::{AccountId, EmailAddress, ErrorCode, MailboxId, ProviderKind, ServerMailboxRef, TlsFailureKind};
 use vietmail_net::auth::{Credentials, TokenSource};
 use vietmail_net::http::{Auth, HttpClient};
 use vietmail_net::imap_backend::{ImapConfig, ImapSmtpBackend, MailboxDirectory};
@@ -17,7 +17,9 @@ use vietmail_net::imap_client::ImapClient;
 use vietmail_net::smtp_client::SmtpClient;
 use vietmail_net::stream::{Endpoint, Security};
 use vietmail_net::tls::client_config;
-use vietmail_ports::{ChangesOutcome, ChangesRequest, MailBackend, SubmitPhase, SyncCursor, SyncScope, SystemClock};
+use vietmail_ports::{
+    ChangesOutcome, ChangesRequest, MailBackend, SubmitPhase, SubmitRequest, SyncCursor, SyncScope, SystemClock,
+};
 use zeroize::Zeroizing;
 
 const T: Duration = Duration::from_secs(10);
@@ -252,11 +254,16 @@ async fn imap_server(pki: &Pki, select: &str, extra: Vec<support::ImapRule>) -> 
 }
 
 fn backend(pki: &Pki, port: u16, inbox: MailboxId) -> ImapSmtpBackend {
+    backend_with(pki, port, 1, inbox, ProviderKind::GenericImap)
+}
+
+fn backend_with(pki: &Pki, imap_port: u16, smtp_port: u16, inbox: MailboxId, provider: ProviderKind) -> ImapSmtpBackend {
     ImapSmtpBackend::new(ImapConfig {
         account: AccountId::new(),
+        provider,
         address: EmailAddress { name: None, addr: "me@company.example".into() },
-        imap: ep(port, Security::ImplicitTls),
-        smtp: ep(1, Security::ImplicitTls),
+        imap: ep(imap_port, Security::ImplicitTls),
+        smtp: ep(smtp_port, Security::ImplicitTls),
         managesieve: None,
         credentials: password(),
         tls: client_config(&pki.trust(), &[]).unwrap(),
@@ -336,4 +343,104 @@ async fn imap_folder_move_renames_into_the_new_parent_path() {
     let parent = ServerMailboxRef::Imap { name: "Projects".into(), delimiter: Some('/') };
     let moved = b.rename_mailbox(&target, "Clients 2026", Some(Some(&parent))).await.unwrap();
     assert_eq!(moved, ServerMailboxRef::Imap { name: "Projects/Clients 2026".into(), delimiter: Some('/') });
+}
+
+/// An implicit-TLS SMTP stand-in that accepts one submission.
+async fn smtp_server(pki: &Pki) -> u16 {
+    let acceptor = pki.acceptor(&[]);
+    let (listener, port) = listen().await;
+    tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        write(&mut tls, "220 mail.company.example ESMTP\r\n").await;
+        serve_smtp(&mut tls, "250-mail.company.example\r\n250 AUTH PLAIN\r\n", "235 2.7.0 ok\r\n", &Transcript::default()).await;
+    });
+    port
+}
+
+/// What the IMAP stand-in saw of an `APPEND`: the command line and the message bytes.
+#[derive(Default)]
+struct Appended {
+    command: String,
+    message: Vec<u8>,
+}
+
+/// An implicit-TLS IMAP stand-in whose `LIST` advertises a `\Sent` mailbox and which accepts
+/// `APPEND` with a synchronizing literal. `connected` turns true when a client connects.
+async fn imap_server_with_sent(pki: &Pki) -> (u16, Arc<std::sync::Mutex<Appended>>, Arc<std::sync::atomic::AtomicBool>) {
+    let acceptor = pki.acceptor(&[]);
+    let (listener, port) = listen().await;
+    let appended = Arc::new(std::sync::Mutex::new(Appended::default()));
+    let connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (seen, hit) = (appended.clone(), connected.clone());
+    tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        hit.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        let t = Transcript::default();
+        write(&mut tls, "* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN UIDPLUS] ready\r\n").await;
+        while let Some(line) = read_line(&mut tls, &t).await {
+            let Some((tag, cmd)) = line.split_once(' ') else { continue };
+            let upper = cmd.to_ascii_uppercase();
+            let reply = if upper.starts_with("APPEND") {
+                let size: usize = cmd.rsplit_once('{').unwrap().1.trim_end_matches('}').parse().unwrap();
+                write(&mut tls, "+ go ahead\r\n").await;
+                let mut message = vec![0_u8; size];
+                tls.read_exact(&mut message).await.unwrap();
+                read_line(&mut tls, &t).await;
+                *seen.lock().unwrap() = Appended { command: cmd.to_owned(), message };
+                format!("{tag} OK [APPENDUID 9 1] appended\r\n")
+            } else if upper.starts_with("CAPABILITY") {
+                format!("* CAPABILITY IMAP4rev1 AUTH=PLAIN UIDPLUS SPECIAL-USE\r\n{tag} OK done\r\n")
+            } else if upper.starts_with("LIST") {
+                format!("* LIST (\\HasNoChildren) \"/\" INBOX\r\n* LIST (\\HasNoChildren \\Sent) \"/\" \"Sent Items\"\r\n{tag} OK listed\r\n")
+            } else if upper.starts_with("LOGOUT") {
+                format!("* BYE\r\n{tag} OK bye\r\n")
+            } else {
+                format!("{tag} OK done\r\n")
+            };
+            write(&mut tls, &reply).await;
+        }
+    });
+    (port, appended, connected)
+}
+
+fn submission(raw: &[u8]) -> SubmitRequest {
+    SubmitRequest {
+        raw: raw.to_vec(),
+        envelope_from: EmailAddress { name: None, addr: "me@company.example".into() },
+        recipients: vec![EmailAddress { name: None, addr: "you@company.example".into() }],
+        send_at: None,
+        identity_id: None,
+    }
+}
+
+/// email-messaging › Two-Way Synchronization: a plain IMAP server does not keep a copy of what
+/// SMTP sent, so the backend stores it in the server's `\Sent` mailbox.
+#[tokio::test]
+async fn plain_imap_gets_a_seen_copy_of_the_sent_message_in_its_sent_mailbox() {
+    let pki = Pki::new();
+    let smtp = smtp_server(&pki).await;
+    let (imap, appended, _) = imap_server_with_sent(&pki).await;
+    let b = backend_with(&pki, imap, smtp, MailboxId::new(), ProviderKind::GenericImap);
+    let raw = "Subject: Báo cáo tuần\r\n\r\nNội dung\r\n".as_bytes();
+    let outcome = b.submit(&submission(raw)).await.unwrap();
+    assert!(!outcome.scheduled_on_server);
+    let appended = appended.lock().unwrap();
+    assert!(appended.command.starts_with("APPEND \"Sent Items\" (\\Seen)"), "{}", appended.command);
+    assert_eq!(appended.message, raw);
+}
+
+/// Gmail and Outlook save the sent copy on submission themselves: no second copy.
+#[tokio::test]
+async fn providers_that_save_sent_mail_themselves_get_no_appended_copy() {
+    for provider in [ProviderKind::Gmail, ProviderKind::Outlook] {
+        let pki = Pki::new();
+        let smtp = smtp_server(&pki).await;
+        let (imap, appended, connected) = imap_server_with_sent(&pki).await;
+        let b = backend_with(&pki, imap, smtp, MailboxId::new(), provider);
+        b.submit(&submission(b"Subject: x\r\n\r\nbody\r\n")).await.unwrap();
+        assert!(!connected.load(std::sync::atomic::Ordering::SeqCst), "{provider:?} opened IMAP");
+        assert!(appended.lock().unwrap().message.is_empty());
+    }
 }

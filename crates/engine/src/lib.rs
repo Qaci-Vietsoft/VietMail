@@ -7,6 +7,7 @@
 //! - Shared mailboxes: mounting, rights, Send-As and the workflow keywords (task 4.4).
 //! - S/MIME and OpenPGP: reading (decryption, verification, EFAIL-safe rendering), identities,
 //!   recipient keys and signed / encrypted sending (tasks 5.1–5.3).
+//! - Conversation lists ([`Query::Threads`]) and search over HTML-only messages.
 //!
 //! Every outside dependency is a port ([`vietmail_ports`]); the composition root builds the
 //! store, the secret vault and each account's [`vietmail_ports::MailBackend`] and hands them
@@ -25,12 +26,13 @@ mod outbox;
 mod search;
 mod shared;
 mod sync;
+mod threads;
 
 pub use api::{
     AccountStatus, AccountView, Command, CommandResult, Conflict, DomainEvent, Draft, DraftAttachment, DraftContent,
     DraftKind, DraftOrigin, EngineError, MailboxView, MessageView, OriginAction, Pkcs12Password, Query, QueryResult,
     ReviewResolution, SecureProtocol, SecurityOptions, SendSchedule, SignatureBlock, SignatureView, Signatures,
-    SyncReport,
+    SyncReport, ThreadSort, ThreadView,
 };
 pub use core::{EngineConfig, EngineDeps};
 pub use crypto::CryptoDeps;

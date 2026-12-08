@@ -274,3 +274,39 @@ proptest! {
         prop_assert!(depth(&blocks) <= MAX_DEPTH);
     }
 }
+
+#[test]
+fn plain_text_of_html_only_body_keeps_visible_text_only() {
+    let text = extract_plain_text(
+        "<html><head><style>p{color:red}</style><script>alert('x')</script></head><body>\
+         <h1>Đơn hàng tháng 12</h1><p>Địa điểm giao tại <b>Đà&nbsp;Nẵng</b></p>\
+         <ul><li>Mục <a href='https://x.example/secret'>một</a></li></ul>\
+         <table><tr><td>ô A</td><td>ô B</td></tr></table><img src='https://t.example/p.png' alt='logo'></body></html>",
+    );
+    for expected in ["Đơn hàng tháng 12", "Địa điểm giao tại Đà\u{a0}Nẵng", "Mục một", "ô A", "ô B", "logo"] {
+        assert!(text.contains(expected), "{expected:?} missing in {text:?}");
+    }
+    for hidden in ["color:red", "alert", "x.example", "t.example"] {
+        assert!(!text.contains(hidden), "{hidden:?} leaked into {text:?}");
+    }
+}
+
+#[test]
+fn plain_text_of_oversized_html_is_cut_not_refused() {
+    let mut html = String::from("<p>đầu thư</p>");
+    while html.len() <= MAX_HTML_BYTES {
+        html.push_str("<p>ừ</p>");
+    }
+    let text = extract_plain_text(&html);
+    assert!(text.starts_with("đầu thư"));
+    assert!(text.len() < MAX_HTML_BYTES);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn plain_text_never_panics_on_arbitrary_input(s in any::<String>()) {
+        let _ = extract_plain_text(&s);
+    }
+}

@@ -8,8 +8,8 @@ use rustls::ClientConfig;
 use tokio::sync::Mutex;
 use vietmail_core_types::{
     AccountCapabilities, AccountId, DelayedSendCapability, EmailAddress, EntityKind, ErrorCode, GmailMsgId,
-    InputField, LabelModel, MailboxId, MailboxRole, Protocol, PushMode, RequiredCapability, ServerMailboxRef,
-    ServerMessageRef, UtcTimestamp,
+    InputField, LabelModel, MailboxId, MailboxRole, Protocol, ProviderKind, PushMode, RequiredCapability,
+    ServerMailboxRef, ServerMessageRef, UtcTimestamp,
 };
 use vietmail_ports::{
     ChangeSet, ChangesOutcome, ChangesRequest, Clock, ConcurrencyGuard, MailBackend, MailboxRights, OpOutcome, Page,
@@ -43,6 +43,9 @@ pub trait MailboxDirectory: Send + Sync {
 /// Everything an IMAP/SMTP account needs.
 pub struct ImapConfig {
     pub account: AccountId,
+    /// Decides who stores the copy of a sent message: Gmail and Outlook save it themselves on
+    /// SMTP submission, any other server gets it by `APPEND` to its `\Sent` mailbox.
+    pub provider: ProviderKind,
     pub address: EmailAddress,
     pub imap: Endpoint,
     pub smtp: Endpoint,
@@ -122,6 +125,26 @@ impl ImapSmtpBackend {
         let out = s.client.ok(cmd).await?;
         s.list = out.untagged.into_iter().filter_map(|u| if let Untagged::List(e) = u { Some(e) } else { None }).collect();
         Ok(())
+    }
+
+    /// Stores a just-submitted message in the server's `\Sent` mailbox (RFC 6154 SPECIAL-USE),
+    /// marked `\Seen`. A server that advertises no `\Sent` mailbox gets no copy: guessing a
+    /// folder by name could file the message in the wrong place.
+    async fn append_sent_copy(&self, raw: &[u8]) -> Result<(), ErrorCode> {
+        let raw = raw.to_vec();
+        self.with(move |_, s| {
+            Box::pin(async move {
+                if s.list.is_empty() {
+                    Self::refresh_list(s).await?;
+                }
+                let Some(sent) = s.list.iter().find(|e| e.role() == Some(MailboxRole::Sent)).map(|e| e.name.clone()) else {
+                    return Ok(());
+                };
+                let cmd = s.client.encoder().append(&sent, &["\\Seen".into()], &raw);
+                s.client.ok(cmd).await.map(|_| ())
+            })
+        })
+        .await
     }
 
     /// Gmail's "All Mail" (`\All`), where every message has exactly one UID.
@@ -573,6 +596,11 @@ impl MailBackend for ImapSmtpBackend {
         let hold = plan_hold(self.cfg.clock.now_utc(), request.send_at, smtp.capabilities()).map_err(before)?;
         smtp.submit(&request.envelope_from, &request.recipients, &request.raw, hold).await?;
         smtp.quit().await;
+        if self.cfg.provider == ProviderKind::GenericImap {
+            // The message is already on its way: a failed copy must not turn into a failed send
+            // (the outbox would send it again). The copy is simply missing from `Sent`.
+            let _ = self.append_sent_copy(&request.raw).await;
+        }
         Ok(SubmitOutcome { scheduled_on_server: hold.is_some(), submission_id: None })
     }
 

@@ -240,6 +240,9 @@ impl Core {
             Query::SearchServer { account, query, mailbox, page } => {
                 self.query_search_server(account, &query, mailbox, page).await
             }
+            Query::Threads { account, mailbox, sort, pinned_first, page } => {
+                self.query_threads(account, mailbox, sort, pinned_first, page)
+            }
         }
     }
 }

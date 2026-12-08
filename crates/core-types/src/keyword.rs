@@ -29,6 +29,8 @@ impl Keyword {
     pub const FORWARDED: &'static str = "$forwarded";
     /// `$draft`
     pub const DRAFT: &'static str = "$draft";
+    /// `vm-pinned`: the user pinned the message to the top of its list.
+    pub const PINNED: &'static str = "vm-pinned";
 
     /// Validates and lowercases `raw`.
     ///

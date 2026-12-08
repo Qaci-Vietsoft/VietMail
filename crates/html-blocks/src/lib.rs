@@ -142,6 +142,49 @@ pub fn render_message(
     Ok(out)
 }
 
+/// The visible text of an HTML body, for the search index of HTML-only messages.
+///
+/// Uses the same safe conversion as [`html_to_blocks`] (no script, style or hidden markup
+/// reaches the text). An input over [`MAX_HTML_BYTES`] is cut at that size instead of being
+/// refused, so a large message stays searchable by its beginning. Blocks are separated by a
+/// newline, link texts and image `alt` texts are kept, URLs are not.
+#[must_use]
+pub fn extract_plain_text(html: &str) -> String {
+    let mut end = html.len().min(MAX_HTML_BYTES);
+    while !html.is_char_boundary(end) {
+        end -= 1;
+    }
+    let blocks = builder::build(&html[..end], &[], &RenderOptions::default());
+    let mut out = String::new();
+    push_blocks_text(&blocks, &mut out);
+    out.truncate(out.trim_end().len());
+    out
+}
+
+fn push_blocks_text(blocks: &[DisplayBlock], out: &mut String) {
+    for block in blocks {
+        match block {
+            DisplayBlock::Paragraph { inlines } | DisplayBlock::Heading { inlines, .. } => {
+                for inline in inlines {
+                    match inline {
+                        Inline::Text { text, .. } | Inline::Link { text, .. } => out.push_str(text),
+                        _ => out.push('\n'),
+                    }
+                }
+            }
+            DisplayBlock::Preformatted { text } => out.push_str(text),
+            DisplayBlock::Quote { blocks } => push_blocks_text(blocks, out),
+            DisplayBlock::List { items, .. } => items.iter().for_each(|i| push_blocks_text(&i.blocks, out)),
+            DisplayBlock::Table { rows } => rows.iter().flatten().for_each(|cell| push_blocks_text(cell, out)),
+            DisplayBlock::Image(img) => out.push_str(img.alt.as_deref().unwrap_or_default()),
+            _ => {}
+        }
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+}
+
 /// Every image placeholder of a tree, depth-first (for callers that list or fetch them).
 #[must_use]
 pub fn images(blocks: &[DisplayBlock]) -> Vec<(&ImageSource, ImageState)> {

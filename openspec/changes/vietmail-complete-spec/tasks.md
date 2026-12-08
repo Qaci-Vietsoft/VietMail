@@ -22,7 +22,7 @@
 ## 2. Core Engine L4 (Phase 4) & Khắc phục giới hạn nền — [MVP Core]
 
 - [x] 2.1 Hoàn thiện test, pass 4 gates (`cargo test`, `clippy -D warnings`, `xtask layers`, `cargo deny`) và commit/push Phase 4 `crates/engine` (`EngineFacade`, multi-account isolation, two-way sync, folders/labels/rules, compose/signatures/templates/outbox/undo/schedule, shared mailbox workflow & conflict control — commit `eb5a850`).
-- [ ] 2.2 Khắc phục các giới hạn kỹ thuật còn tồn sau Phase 4: trích xuất văn bản sạch từ HTML-only email vào `search-index` (trừ thư mã hóa), hỗ trợ `IMAP APPEND` bản sao vào `Sent` cho máy chủ IMAP thông thường, và nối truy vấn `ThreadIndex` (Conversation view + sort + `pinned_first`) vào `EngineFacade`.
+- [x] 2.2 Khắc phục các giới hạn kỹ thuật còn tồn sau Phase 4: trích xuất văn bản sạch từ HTML-only email vào `search-index` (trừ thư mã hóa), hỗ trợ `IMAP APPEND` bản sao vào `Sent` cho máy chủ IMAP thông thường, và nối truy vấn `ThreadIndex` (Conversation view + sort + `pinned_first`) vào `EngineFacade`.
 
 ## 3. Lỗ hổng MVP theo VS-FEAT-01 (Bổ sung bắt buộc đạt 100% MVP)
 

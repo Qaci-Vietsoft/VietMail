@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashSet};
 
 use vietmail_core_types::{AccountId, ErrorCode, Keyword, MailboxId, MessageId, ServerMessageRef};
-use vietmail_mime_codec::ParseLimits;
+use vietmail_mime_codec::{ParseLimits, ParsedMessage};
 use vietmail_ports::{MessageRecord, Page, RemoteMessage, SearchCriterion, ServerSearch, StoreMutation};
 use vietmail_search_index::{Field, IndexDocument, Query, SearchIndex, Term, parse_query};
 
@@ -17,12 +17,8 @@ impl Core {
     fn index_document(&self, account: AccountId, m: &MessageRecord) -> IndexDocument {
         let mut body = None;
         let mut attachment_names = Vec::new();
-        if !m.encrypted
-            && let Some(blob) = &m.body
-            && let Ok(raw) = self.read_blob(account, blob)
-            && let Ok(parsed) = vietmail_mime_codec::parse(&raw, &ParseLimits::default())
-        {
-            body = parsed.text_body;
+        if let Some(parsed) = self.clear_body(account, m) {
+            body = body_text(&parsed);
             attachment_names = parsed.attachments.into_iter().filter(|a| !a.inline).filter_map(|a| a.filename).collect();
         }
         let unread = Keyword::new(Keyword::SEEN).is_ok_and(|seen| !m.keywords.contains(&seen));
@@ -40,6 +36,16 @@ impl Core {
             unread,
             encrypted: m.encrypted,
         }
+    }
+
+    /// The stored body of a message that is not encrypted, parsed (`None` when not downloaded,
+    /// encrypted or unreadable).
+    pub(crate) fn clear_body(&self, account: AccountId, m: &MessageRecord) -> Option<ParsedMessage> {
+        if m.encrypted {
+            return None;
+        }
+        let raw = self.read_blob(account, m.body.as_ref()?).ok()?;
+        vietmail_mime_codec::parse(&raw, &ParseLimits::default()).ok()
     }
 
     /// Keeps a built index in step with committed changes (unbuilt indexes are left alone).
@@ -155,6 +161,11 @@ impl Core {
         ])?;
         Ok(CommandResult::Message { message: id })
     }
+}
+
+/// The readable text of a body: its `text/plain` part, else the visible text of its HTML part.
+pub(crate) fn body_text(parsed: &ParsedMessage) -> Option<String> {
+    parsed.text_body.clone().or_else(|| parsed.html_body.as_deref().map(vietmail_html_blocks::extract_plain_text))
 }
 
 /// Server criteria for a parsed query (read-state filters the server cannot express are left

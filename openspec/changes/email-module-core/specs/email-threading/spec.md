@@ -7,7 +7,7 @@
 ## ADDED Requirements
 
 ### Requirement: Server-Provided Thread Identifier Priority
-Khi máy chủ cung cấp định danh hội thoại (`JMAP threadId`, Gmail `X-GM-THRID`, hoặc Microsoft Graph `conversationId`), hệ thống SHALL ưu tiên sử dụng định danh đó để gom các thư thuộc cùng một tài khoản thành một cuộc hội thoại.
+Khi máy chủ cung cấp định danh hội thoại (`JMAP threadId` hoặc Gmail `X-GM-THRID`), hệ thống SHALL ưu tiên sử dụng định danh đó để gom các thư thuộc cùng một tài khoản thành một cuộc hội thoại.
 
 #### Scenario: Gom hội thoại theo JMAP threadId trên Stalwart
 - **GIVEN** hai email trong cùng một tài khoản Stalwart có cùng giá trị `threadId` trả về từ JMAP

@@ -1,31 +1,35 @@
 schema: spec-driven
 
 context: |
-  Project: VietMail — Desktop Email Client (Windows-first) + Self-hosted Mail Server (Stalwart)
-  Reference architecture: MailCraft (pure Rust, layered crates, hostile-input safety)
-  Client stack:
-    - Language: Rust (pure Rust, unsafe_code forbidden where practical)
-    - UI: egui / eframe + wgpu (native GPU, no WebView/Electron)
-    - Networking & TLS: rustls + rustls-platform-verifier
-    - HTML Rendering: safe HTML-to-display-blocks parser (no JS, remote assets blocked by default)
-    - Offline Storage: append-only log + SHA-256 content-addressed blobs
+  Project: VietMail — Local-First Email Core (Windows-first, UI-agnostic) + Self-hosted Mail Server (Stalwart)
+  Reference architecture: MailCraft (pure Rust, layered crates, sans-IO protocols, hostile-input safety)
+  Core stack (L0–L5, strictly UI-agnostic):
+    - Language: Rust (pure Rust, #![forbid(unsafe_code)] for L0–L4; minimal isolated FFI in platform-win)
+    - Architecture: Hexagonal / Ports-and-Adapters (`ports` at L0, sans-IO protocols, `engine` facade with async Command/Query + Event stream over tokio)
+    - Networking & TLS: rustls (ring provider, zero C OpenSSL) + rustls-platform-verifier + hickory-resolver (DNS SRV)
+    - HTML Rendering: safe HTML-to-display-blocks AST parser (no JS, remote assets blocked by default, bounded depth/memory)
+    - Offline Storage: MailStore trait — versioned append-only log + SHA-256 content-addressed blobs + persistent pending-ops queue
     - Offline Search: pure-Rust inverted word index + Vietnamese accent-folding tokenizer (đ/Đ -> d)
     - MIME: mail-parser, mail-builder
-    - Credentials: Windows Credential Manager (OS credential store)
-    - Cryptography: RustCrypto (cms, x509-cert, pkcs12, rsa, p256, p384, aes-gcm) + Windows Cert Store (schannel) for S/MIME; pgp (rPGP, MIT/Apache-2.0) + gpg-agent (Assuan) for OpenPGP
+    - Windows Platform (platform-win): Windows Credential Manager, Windows CNG (NCryptSignHash/NCryptDecrypt), CryptoAPI (CertGetCertificateChain with Email Protection EKU, PFXImportCertStore), Mark-of-the-Web (Zone.Identifier), Gpg4win Assuan (TCP + nonce)
+    - Cryptography: RustCrypto (cms, x509-cert, der, aes, cbc, aes-gcm, rsa/p256/p384 for verify) + Windows CNG for S/MIME private ops; pgp (rPGP, default-features=false, MIT/Apache-2.0) + gpg-agent (Assuan) for OpenPGP; zeroize for secret memory hygiene
+  Frontend (L6, swappable):
+    - Core exposes serde DTOs, stable IDs, typed ErrorCode, AccountCapabilities, and DomainEvent stream so a unified frontend (or thin reference egui shell / CLI) attaches cleanly without core changes.
   Server stack:
-    - Primary mail server: Stalwart (JMAP, IMAP, SMTP, ManageSieve / JMAP Sieve, spam/phishing filter, JMAP Sharing / IMAP ACL)
-    - External providers: Gmail (OAuth 2.0 + PKCE, XOAUTH2, X-GM-THRID, X-GM-LABELS), Outlook/M365 (OAuth 2.0 + PKCE, Microsoft Graph or XOAUTH2), generic IMAP/SMTP + DNS SRV (RFC 6186)
+    - Primary mail server: Stalwart (JMAP Core/Mail/Sieve/Sharing, IMAP4rev1 + CONDSTORE/QRESYNC/ACL/MOVE/UIDPLUS, SMTP + FUTURERELEASE, SPF/DKIM/DMARC/spam filtering)
+    - External providers (MVP): Gmail (OAuth 2.0 + PKCE, XOAUTH2 IMAP/SMTP, X-GM-THRID, X-GM-MSGID, X-GM-LABELS), Outlook/M365 (OAuth 2.0 + PKCE, XOAUTH2 IMAP/SMTP; Microsoft Graph deferred to a follow-up change behind MailBackend trait), generic IMAP/SMTP + DNS SRV (RFC 6186)
 
 rules:
   proposal:
-    - Keep scope tightly aligned with the 9 core Email capabilities
-    - Explicitly state out-of-scope items and key architectural trade-offs
+    - Keep scope tightly aligned with the 9 core Email capabilities and Core-first delivery
+    - Explicitly state out-of-scope items, resolved decisions, and key architectural trade-offs
   specs:
     - Every requirement MUST use RFC 2119 keywords (SHALL or MUST)
     - Every requirement MUST include at least one testable #### Scenario with GIVEN/WHEN/THEN
-    - Treat all external inputs (MIME, HTML, headers, server responses, attachments) as hostile
+    - Keep requirements implementation-agnostic (avoid hardcoding crate names or UI framework names; put library choices in design.md)
+    - Use concrete, testable bounds and status values rather than vague adjectives
+    - Treat all external inputs (MIME, HTML, headers, filenames, server responses, attachments) as hostile
   design:
-    - Document security boundaries, offline/sync conflict rules, and pure-Rust crate choices
+    - Document layer rules (ports & adapters), Core-Frontend API contract, offline/sync conflict rules, storage/ID model, Outbox state machine, security boundaries, and pure-Rust crate choices
   tasks:
-    - Organize tasks by milestone with small, independently verifiable checkbox items
+    - Organize tasks Core-first (Pre-implementation spikes -> L0-L5 Core -> Engine API & Headless CLI -> Thin UI Shell -> Verification) with small, independently verifiable checkbox items mapped to spec scenarios

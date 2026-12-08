@@ -90,6 +90,9 @@ pub enum ImageSource {
 pub enum ImageState {
     /// Not loaded (remote by default, Junk, decrypted mail).
     Blocked,
+    /// Remote, and the user allowed remote images for this sender: the engine may fetch it.
+    /// Never produced for `Junk` or for a message with a decrypted part (EFAIL).
+    RemoteAllowed,
     /// Decoded and safe to show.
     Decoded,
     /// Refused: SVG, wrong magic bytes, too large.

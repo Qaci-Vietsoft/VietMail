@@ -123,7 +123,8 @@ pub enum AttachmentBlockReason {
     DangerousExtension { extension: String },
     /// A harmless-looking extension hides a dangerous one (`invoice.pdf.exe`).
     DoubleExtension { extension: String },
-    /// The content's magic bytes say executable whatever the name says.
+    /// The content's magic bytes say executable or script-capable (PE, ELF, Mach-O, shebang,
+    /// HTML, SVG) whatever the name says.
     ExecutableContent,
     /// An archive holds an entry with a dangerous extension.
     ArchiveContainsExecutable { entry_extension: String },
@@ -174,6 +175,8 @@ pub enum InputField {
     Account,
     OutboxItem,
     PendingOp,
+    /// A filter rule (condition value, mailbox reference).
+    Rule,
 }
 
 #[cfg(test)]

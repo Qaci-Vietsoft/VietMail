@@ -18,6 +18,7 @@ mod outbox;
 mod server_ids;
 mod signature;
 mod time;
+mod warning;
 
 pub use account::{AccountRecord, ProviderKind};
 pub use address::EmailAddress;
@@ -34,3 +35,4 @@ pub use outbox::{OutboxRemoval, OutboxState};
 pub use server_ids::{GmailMsgId, JmapEmailId, ServerMailboxRef, ServerMessageRef};
 pub use signature::{SignatureCoverage, SignatureReport, SignatureStatus, UnverifiableReason};
 pub use time::UtcTimestamp;
+pub use warning::{AuthWarning, PhishingWarning};

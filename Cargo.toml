@@ -12,6 +12,8 @@ publish = false
 # internal: declared here once a crate depends on it. Layers are enforced by `cargo xtask layers`.
 vietmail-core-types = { path = "crates/core-types" }        # L0
 vietmail-ports = { path = "crates/ports" }                  # L0
+vietmail-link = { path = "crates/link" }                    # L0
+vietmail-confusables = { path = "crates/confusables" }      # L0
 
 # external (licences: MIT OR Apache-2.0 unless noted; checked by `cargo deny check`)
 serde = { version = "1", features = ["derive"] }
@@ -24,6 +26,12 @@ sha2 = "0.10"
 crc32fast = "1"
 mail-parser = "0.11"     # Apache-2.0 OR MIT (Stalwart Labs)
 mail-builder = "0.4"     # Apache-2.0 OR MIT (Stalwart Labs)
+html5ever = "0.40"       # tokenizer only; the display tree is built by html-blocks
+imagesize = "0.15"       # MIT: image header sniffing (type + dimensions) without decoding
+unicode-security = "0.1" # TR39 confusable skeletons
+unicode-normalization = "0.1" # (MIT OR Apache-2.0) AND Unicode-3.0
+url = "2"
+idna = "1"               # UTS 46 / Punycode (RFC 3492)
 
 # dev
 proptest = "1"

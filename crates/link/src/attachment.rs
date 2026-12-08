@@ -1,0 +1,305 @@
+//! Whether an attachment may be opened directly: name, magic bytes, ZIP entries.
+
+use vietmail_core_types::{AttachmentBlockReason, ErrorCode, SafeFileName, dangerous_extension};
+
+/// Longest extension still treated as a "decoy" in front of a dangerous one (`.pdf`, `.docx`).
+const MAX_DECOY_EXTENSION_CHARS: usize = 5;
+/// ZIP entries inspected at most (a hostile archive may claim millions).
+const MAX_ZIP_ENTRIES: usize = 65_536;
+/// How far into a file text sniffing looks for an `<svg` root.
+const SNIFF_WINDOW: usize = 1024;
+
+/// What the first bytes of a file say it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ContentKind {
+    /// Windows PE (`MZ`).
+    WindowsExecutable,
+    /// ELF.
+    Elf,
+    /// Mach-O (thin or fat).
+    MachO,
+    /// `#!` script.
+    Shebang,
+    Html,
+    Svg,
+    Zip,
+    Pdf,
+    Png,
+    Jpeg,
+    Gif,
+    WebP,
+    Unknown,
+}
+
+impl ContentKind {
+    /// Code that runs, or a document that runs script, when opened.
+    #[must_use]
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::WindowsExecutable | Self::Elf | Self::MachO | Self::Shebang | Self::Html | Self::Svg)
+    }
+}
+
+/// Classifies content by magic bytes (and, for markup, its leading text).
+#[must_use]
+pub fn sniff(bytes: &[u8]) -> ContentKind {
+    const MACHO: [[u8; 4]; 5] = [
+        [0xFE, 0xED, 0xFA, 0xCE],
+        [0xFE, 0xED, 0xFA, 0xCF],
+        [0xCE, 0xFA, 0xED, 0xFE],
+        [0xCF, 0xFA, 0xED, 0xFE],
+        [0xCA, 0xFE, 0xBA, 0xBE],
+    ];
+    if bytes.starts_with(b"MZ") {
+        return ContentKind::WindowsExecutable;
+    }
+    if bytes.starts_with(b"\x7FELF") {
+        return ContentKind::Elf;
+    }
+    if MACHO.iter().any(|m| bytes.starts_with(m)) {
+        return ContentKind::MachO;
+    }
+    if bytes.starts_with(b"#!") {
+        return ContentKind::Shebang;
+    }
+    if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") {
+        return ContentKind::Zip;
+    }
+    if bytes.starts_with(b"%PDF-") {
+        return ContentKind::Pdf;
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1A\n") {
+        return ContentKind::Png;
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return ContentKind::Jpeg;
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return ContentKind::Gif;
+    }
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP".as_slice()) {
+        return ContentKind::WebP;
+    }
+    sniff_markup(bytes)
+}
+
+/// HTML or SVG text, after an optional BOM and leading whitespace.
+fn sniff_markup(bytes: &[u8]) -> ContentKind {
+    let window = bytes.get(..SNIFF_WINDOW).unwrap_or(bytes);
+    let text = window.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(window);
+    let start = text.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(text.len());
+    let head: Vec<u8> = text.get(start..).unwrap_or_default().to_ascii_lowercase();
+    const HTML_STARTS: [&[u8]; 7] =
+        [b"<!doctype html", b"<html", b"<head", b"<body", b"<script", b"<iframe", b"<meta http-equiv"];
+    if HTML_STARTS.iter().any(|p| head.starts_with(p)) {
+        return ContentKind::Html;
+    }
+    if head.starts_with(b"<svg") || (head.starts_with(b"<?xml") && contains(&head, b"<svg")) {
+        return ContentKind::Svg;
+    }
+    ContentKind::Unknown
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Why `name` with content `bytes` must not be opened directly, or `None` when it may be.
+///
+/// Checks, in order: the dangerous extension of the sanitised name (a decoy extension in front
+/// makes it [`AttachmentBlockReason::DoubleExtension`]), active content by magic bytes, and the
+/// entry names of a ZIP archive (central directory and local headers; nested archives are not
+/// decompressed).
+#[must_use]
+pub fn classify_attachment(name: &str, bytes: &[u8]) -> Option<AttachmentBlockReason> {
+    // Sanitising first removes RTLO and trailing dots that would hide the real extension.
+    let safe = SafeFileName::sanitize(name);
+    if let Some(ext) = dangerous_extension(safe.as_str()) {
+        let extension = ext.to_owned();
+        return Some(if has_decoy_extension(safe.as_str()) {
+            AttachmentBlockReason::DoubleExtension { extension }
+        } else {
+            AttachmentBlockReason::DangerousExtension { extension }
+        });
+    }
+    let kind = sniff(bytes);
+    if kind.is_active() {
+        return Some(AttachmentBlockReason::ExecutableContent);
+    }
+    if kind == ContentKind::Zip {
+        return zip_entry_names(bytes).into_iter().find_map(|entry| {
+            let entry_name = SafeFileName::sanitize(&String::from_utf8_lossy(&entry));
+            dangerous_extension(entry_name.as_str())
+                .map(|ext| AttachmentBlockReason::ArchiveContainsExecutable { entry_extension: ext.to_owned() })
+        });
+    }
+    None
+}
+
+/// [`classify_attachment`] as the error the engine returns for "open directly".
+///
+/// # Errors
+/// [`ErrorCode::DangerousAttachmentBlocked`] with the classification reason.
+pub fn ensure_safe_to_open(name: &str, bytes: &[u8]) -> Result<(), ErrorCode> {
+    match classify_attachment(name, bytes) {
+        Some(reason) => Err(ErrorCode::DangerousAttachmentBlocked { reason }),
+        None => Ok(()),
+    }
+}
+
+/// `hoa_don.pdf.exe`: a short extension sits in front of the final one.
+fn has_decoy_extension(name: &str) -> bool {
+    let Some((stem, _)) = name.rsplit_once('.') else { return false };
+    stem.rsplit_once('.').is_some_and(|(before, decoy)| {
+        !before.is_empty()
+            && !decoy.is_empty()
+            && decoy.chars().count() <= MAX_DECOY_EXTENSION_CHARS
+            && decoy.chars().all(|c| c.is_ascii_alphanumeric())
+    })
+}
+
+/// Every file name recorded in a ZIP, from central-directory and local-header records alike,
+/// found by scanning for their signatures. A scan (rather than trusting the end-of-central-
+/// directory record) also covers ZIP64, truncated archives and names that differ between the
+/// two record kinds, which is how archives hide entries from one extractor or another.
+fn zip_entry_names(bytes: &[u8]) -> Vec<Vec<u8>> {
+    const CENTRAL: &[u8] = b"PK\x01\x02";
+    const LOCAL: &[u8] = b"PK\x03\x04";
+    let mut names = Vec::new();
+    let mut i = 0usize;
+    while i + 4 <= bytes.len() && names.len() < MAX_ZIP_ENTRIES {
+        let sig = bytes.get(i..i + 4);
+        let (len_at, name_at) = if sig == Some(CENTRAL) {
+            (28, 46)
+        } else if sig == Some(LOCAL) {
+            (26, 30)
+        } else {
+            i += 1;
+            continue;
+        };
+        let name = read_u16(bytes, i + len_at)
+            .and_then(|len| bytes.get(i + name_at..i + name_at + usize::from(len)))
+            .filter(|n| !n.is_empty());
+        if let Some(name) = name {
+            names.push(name.to_vec());
+        }
+        i += 4;
+    }
+    names
+}
+
+fn read_u16(bytes: &[u8], at: usize) -> Option<u16> {
+    let b = bytes.get(at..at + 2)?;
+    Some(u16::from_le_bytes([*b.first()?, *b.get(1)?]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// A minimal stored ZIP with one entry, local header + central directory + EOCD.
+    fn zip_with(entry: &str) -> Vec<u8> {
+        let name = entry.as_bytes();
+        let n = u16::try_from(name.len()).unwrap().to_le_bytes();
+        let mut z = Vec::new();
+        z.extend_from_slice(b"PK\x03\x04\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+        z.extend_from_slice(&[0; 12]); // crc, sizes
+        z.extend_from_slice(&n);
+        z.extend_from_slice(&[0, 0]);
+        z.extend_from_slice(name);
+        let cd = z.len();
+        z.extend_from_slice(b"PK\x01\x02\x14\x00\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+        z.extend_from_slice(&[0; 12]);
+        z.extend_from_slice(&n);
+        z.extend_from_slice(&[0; 12]); // extra, comment, disk, attrs
+        z.extend_from_slice(&[0; 4]); // local header offset
+        z.extend_from_slice(name);
+        let cd_len = u32::try_from(z.len() - cd).unwrap().to_le_bytes();
+        z.extend_from_slice(b"PK\x05\x06\x00\x00\x00\x00\x01\x00\x01\x00");
+        z.extend_from_slice(&cd_len);
+        z.extend_from_slice(&u32::try_from(cd).unwrap().to_le_bytes());
+        z.extend_from_slice(&[0, 0]);
+        z
+    }
+
+    #[test]
+    fn double_extension_pdf_exe_is_blocked() {
+        let r = classify_attachment("hoa_don.pdf.exe", b"MZ\x90\x00");
+        assert_eq!(r, Some(AttachmentBlockReason::DoubleExtension { extension: "exe".into() }));
+    }
+
+    #[test]
+    fn pdf_named_file_with_mz_magic_is_blocked() {
+        let r = classify_attachment("baocao.pdf", b"MZ\x90\x00\x03\x00");
+        assert_eq!(r, Some(AttachmentBlockReason::ExecutableContent));
+        assert_eq!(
+            ensure_safe_to_open("baocao.pdf", b"MZ\x90"),
+            Err(ErrorCode::DangerousAttachmentBlocked { reason: AttachmentBlockReason::ExecutableContent })
+        );
+    }
+
+    #[test]
+    fn genuine_pdf_opens() {
+        assert_eq!(classify_attachment("baocao.pdf", b"%PDF-1.7\n"), None);
+        assert_eq!(ensure_safe_to_open("Báo cáo.pdf", b"%PDF-1.4"), Ok(()));
+    }
+
+    #[test]
+    fn every_listed_extension_is_blocked_case_insensitively() {
+        for ext in vietmail_core_types::DANGEROUS_EXTENSIONS {
+            let name = format!("file.{}", ext.to_uppercase());
+            assert_eq!(
+                classify_attachment(&name, b""),
+                Some(AttachmentBlockReason::DangerousExtension { extension: (*ext).to_owned() }),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn rtlo_and_trailing_dots_cannot_hide_the_extension() {
+        assert!(classify_attachment("invoice\u{202E}fdp.exe", b"").is_some());
+        assert!(classify_attachment("evil.exe. . ", b"").is_some());
+    }
+
+    #[test]
+    fn active_markup_and_unix_binaries_are_blocked() {
+        for content in [&b"\x7FELF\x02"[..], b"#!/bin/sh\n", b"\xEF\xBB\xBF  <!DOCTYPE html><p>", b"<?xml?><svg/>"] {
+            assert_eq!(classify_attachment("notes.txt", content), Some(AttachmentBlockReason::ExecutableContent));
+        }
+        assert_eq!(
+            classify_attachment("a.bin", &[0xCF, 0xFA, 0xED, 0xFE]),
+            Some(AttachmentBlockReason::ExecutableContent)
+        );
+    }
+
+    #[test]
+    fn zip_with_executable_entry_is_blocked() {
+        let r = classify_attachment("tailieu.zip", &zip_with("tai lieu/hop_dong.pdf.exe"));
+        assert_eq!(r, Some(AttachmentBlockReason::ArchiveContainsExecutable { entry_extension: "exe".into() }));
+        assert_eq!(classify_attachment("tailieu.zip", &zip_with("hop_dong.pdf")), None);
+    }
+
+    #[test]
+    fn sniff_recognises_images() {
+        assert_eq!(sniff(b"\x89PNG\r\n\x1A\n...."), ContentKind::Png);
+        assert_eq!(sniff(&[0xFF, 0xD8, 0xFF, 0xE0]), ContentKind::Jpeg);
+        assert_eq!(sniff(b"GIF89a"), ContentKind::Gif);
+        assert_eq!(sniff(b"RIFF\0\0\0\0WEBPVP8 "), ContentKind::WebP);
+        assert_eq!(sniff(b""), ContentKind::Unknown);
+    }
+
+    proptest! {
+        #[test]
+        fn classification_never_panics(name in any::<String>(), bytes in proptest::collection::vec(any::<u8>(), 0..512)) {
+            let _ = classify_attachment(&name, &bytes);
+        }
+
+        #[test]
+        fn truncated_zip_records_never_panic(cut in 0usize..200) {
+            let z = zip_with("a.exe");
+            let _ = classify_attachment("a.zip", z.get(..cut.min(z.len())).unwrap_or_default());
+        }
+    }
+}

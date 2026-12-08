@@ -1,5 +1,15 @@
-//! `vietmail-link` (layer L0): URL / Punycode (RFC 3492) normalisation and attachment magic-byte checks (task 2.5).
+//! `vietmail-link` (layer L0): URL / Punycode (RFC 3492) normalisation and attachment checks
+//! (task 2.5, spam-phishing-defense spec).
 //!
-//! Scaffold only: the layer boundary exists so `cargo xtask layers` guards it from day one.
-//! The implementation lands in the phase named in `openspec/changes/email-module-core/tasks.md`.
+//! - [`url_host`], [`shown_url_host`], [`domain_to_ascii`], [`domain_to_unicode`]: host names
+//!   in one canonical form, so link and sender checks compare like with like.
+//! - [`classify_attachment`]: the single decision on whether an attachment may be opened
+//!   directly, from its name (unified dangerous-extension list, double extension), its magic
+//!   bytes and, for ZIP archives, the names of the entries inside.
 #![forbid(unsafe_code)]
+
+mod attachment;
+mod host;
+
+pub use attachment::{ContentKind, classify_attachment, ensure_safe_to_open, sniff};
+pub use host::{domain_to_ascii, domain_to_unicode, same_site, shown_url_host, url_host};

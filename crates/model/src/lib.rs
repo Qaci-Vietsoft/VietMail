@@ -1,5 +1,22 @@
-//! `vietmail-model` (layer L1): Mailbox model, ThreadIndex (Union-Find), RuleAst + Sieve compiler, Authentication-Results analysis (tasks 2.2, 2.3, 2.5).
+//! `vietmail-model` (layer L1): pure domain logic, no I/O.
 //!
-//! Scaffold only: the layer boundary exists so `cargo xtask layers` guards it from day one.
-//! The implementation lands in the phase named in `openspec/changes/email-module-core/tasks.md`.
+//! - [`thread`]: `ThreadIndex`, linear Union-Find conversation grouping (task 2.2).
+//! - [`rules`]: the unified `RuleAst`, its Sieve compiler and the client-side executor (task 2.3).
+//! - [`auth_results`]: tamper-resistant `Authentication-Results` reading (task 2.5).
+//! - [`phishing`]: homograph domains, display-name addresses, link/`href` mismatches (task 2.5).
 #![forbid(unsafe_code)]
+
+pub mod auth_results;
+pub mod phishing;
+pub mod rules;
+pub mod thread;
+
+pub use auth_results::{AuthResult, AuthSummary, evaluate_authentication_results};
+pub use phishing::{KnownCorrespondents, analyze_message, check_link, check_links, check_sender};
+pub use rules::{
+    Action, ClientMessage, ClientRunOutcome, Condition, LabelTarget, MatchMode, RULE_BUDGET, RULES_SCRIPT_NAME, Rule,
+    RuleField, SieveMailbox, TextOp, compile_sieve, run_client_rules, with_rules_include,
+};
+pub use thread::{
+    MAX_MSG_ID_BYTES, MAX_REFERENCES, Thread, ThreadIndex, ThreadInput, normalize_subject, parse_msg_ids,
+};

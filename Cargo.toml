@@ -14,6 +14,9 @@ vietmail-core-types = { path = "crates/core-types" }        # L0
 vietmail-ports = { path = "crates/ports" }                  # L0
 vietmail-link = { path = "crates/link" }                    # L0
 vietmail-confusables = { path = "crates/confusables" }      # L0
+vietmail-model = { path = "crates/model" }                  # L1
+vietmail-proto-imap-smtp = { path = "crates/proto-imap-smtp" } # L2
+vietmail-proto-jmap = { path = "crates/proto-jmap" }        # L2
 
 # external (licences: MIT OR Apache-2.0 unless noted; checked by `cargo deny check`)
 serde = { version = "1", features = ["derive"] }
@@ -32,10 +35,26 @@ unicode-security = "0.1" # TR39 confusable skeletons
 unicode-normalization = "0.1" # (MIT OR Apache-2.0) AND Unicode-3.0
 url = "2"
 idna = "1"               # UTS 46 / Punycode (RFC 3492)
+base64 = "0.22"
+# network (task 3.3): TLS is rustls with the ring provider + the OS verifier; never OpenSSL/native-tls.
+tokio = { version = "1", features = ["net", "io-util", "time", "sync", "rt", "macros"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-platform-verifier = "0.7"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "stream"] }
+hickory-resolver = { version = "0.26", default-features = false, features = ["tokio", "system-config"] }
+getrandom = "0.4"
+# Windows adapters (task 3.4): raw Win32 for Credential Manager / ShellExecute (unsafe kept in
+# platform-win, each block with `// SAFETY:`), the WinRT projection for toasts (safe calls),
+# AES-256-GCM for token bundles too large for Credential Manager.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Foundation", "Data_Xml_Dom", "UI_Notifications"] }
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"] }
 
 # dev
 proptest = "1"
 tempfile = "3"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

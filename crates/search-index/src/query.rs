@@ -1,7 +1,7 @@
 //! The structured query language: `subject:"bao cao" from:ketoan@company.example has:attachment
 //! is:unread after:2026-11-01 before:2026-12-01`.
 
-use vietmail_core_types::UtcTimestamp;
+use vietmail_core_types::{CivilDateTime, UtcTimestamp};
 
 use crate::{Field, tokenize};
 
@@ -98,37 +98,11 @@ fn local_midnight(date: &str, utc_offset_minutes: i32) -> Option<UtcTimestamp> {
     let y: i64 = parts.next()?.parse().ok()?;
     let m: u32 = parts.next()?.parse().ok()?;
     let d: u32 = parts.next()?.parse().ok()?;
-    if parts.next().is_some() || !(1..=12).contains(&m) || d == 0 || d > days_in_month(y, m) || !(1..=9999).contains(&y)
-    {
+    if parts.next().is_some() {
         return None;
     }
-    let days = days_from_civil(y, m, d);
-    let millis = days * 86_400_000 - i64::from(utc_offset_minutes) * 60_000;
-    Some(UtcTimestamp::from_millis(millis))
-}
-
-const fn is_leap(y: i64) -> bool {
-    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
-}
-
-const fn days_in_month(y: i64, m: u32) -> u32 {
-    match m {
-        2 if is_leap(y) => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    }
-}
-
-/// Days since 1970-01-01 of a proleptic Gregorian date (Howard Hinnant's algorithm).
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let m = i64::from(m);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i64::from(d) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    let civil = CivilDateTime { year: y, month: m, day: d, hour: 0, minute: 0, second: 0 };
+    UtcTimestamp::from_civil(civil, utc_offset_minutes)
 }
 
 #[cfg(test)]

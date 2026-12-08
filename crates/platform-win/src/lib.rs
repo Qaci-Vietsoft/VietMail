@@ -1,5 +1,23 @@
 //! `vietmail-platform-win` (layer L5): Windows adapters implementing the `ports` traits.
 //!
-//! Scaffold only: adapters land in tasks 3.4, 5.1 and 5.2. `unsafe` is denied crate-wide; an FFI
-//! module may opt in with `#[allow(unsafe_code)]`, each block justified by a `// SAFETY:` comment.
+//! - [`credential_manager::CredentialManager`]: `SecretStore` on Windows Credential Manager.
+//! - [`token_vault::TokenVault`]: refresh tokens within the vault's size limit (AES-256-GCM
+//!   sealing under a vaulted master key when too large).
+//! - [`motw::MotwFileWriter`]: `AttachmentFileWriter` with Mark-of-the-Web.
+//! - [`browser::SystemBrowser`]: `BrowserLauncher` (http/https only).
+//! - [`notifier::ToastNotifier`]: `Notifier` as toasts.
+//!
+//! `unsafe` is denied crate-wide; only the FFI modules opt in with `#[allow(unsafe_code)]`, each
+//! block justified by a `// SAFETY:` comment.
 #![deny(unsafe_code)]
+
+pub mod token_vault;
+
+#[cfg(windows)]
+pub mod browser;
+#[cfg(windows)]
+pub mod credential_manager;
+#[cfg(windows)]
+pub mod motw;
+#[cfg(windows)]
+pub mod notifier;

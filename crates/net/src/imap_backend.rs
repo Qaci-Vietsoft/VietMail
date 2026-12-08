@@ -1,0 +1,787 @@
+//! `ports::MailBackend` over IMAP + SMTP submission (+ ManageSieve), with the Gmail extensions.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use rustls::ClientConfig;
+use tokio::sync::Mutex;
+use vietmail_core_types::{
+    AccountCapabilities, AccountId, DelayedSendCapability, EmailAddress, EntityKind, ErrorCode, GmailMsgId,
+    InputField, LabelModel, MailboxId, MailboxRole, Protocol, PushMode, RequiredCapability, ServerMailboxRef,
+    ServerMessageRef, UtcTimestamp,
+};
+use vietmail_ports::{
+    ChangeSet, ChangesOutcome, ChangesRequest, Clock, ConcurrencyGuard, MailBackend, MailboxRights, OpOutcome, Page,
+    PushSignal, RemoteIdentity, RemoteMailbox, RemoteMessage, RemoteOp, RemoteSharedAccount, SearchCriterion,
+    SearchPage, ServerSearch, SubmitError, SubmitOutcome, SubmitPhase, SubmitRequest, SyncCursor, SyncScope,
+};
+use vietmail_proto_imap_smtp::imap::{
+    Code, Fetch, ListEntry, MailboxSyncPlan, Section, StoreOp, UidSet, Untagged, flag_to_keyword, keyword_to_flag,
+    plan_mailbox_sync, rights_from_acl,
+};
+use vietmail_proto_imap_smtp::smtp::plan_hold;
+
+use crate::auth::Credentials;
+use crate::imap_client::ImapClient;
+use crate::sieve_client;
+use crate::smtp_client::SmtpClient;
+use crate::stream::Endpoint;
+
+const P: Protocol = Protocol::Imap;
+/// Messages fetched per `fetch_changes` call.
+const BATCH: usize = 500;
+/// Most UIDs expanded from one server set.
+const MAX_EXPAND: usize = 1_000_000;
+
+/// Maps local mailbox ids to IMAP names and back (backed by the store at the composition root).
+pub trait MailboxDirectory: Send + Sync {
+    fn name_of(&self, id: MailboxId) -> Option<String>;
+    fn id_of(&self, name: &str) -> Option<MailboxId>;
+}
+
+/// Everything an IMAP/SMTP account needs.
+pub struct ImapConfig {
+    pub account: AccountId,
+    pub address: EmailAddress,
+    pub imap: Endpoint,
+    pub smtp: Endpoint,
+    /// ManageSieve, when the server offers it (port 4190).
+    pub managesieve: Option<Endpoint>,
+    pub credentials: Credentials,
+    pub tls: Arc<ClientConfig>,
+    pub timeout: Duration,
+    pub mailboxes: Arc<dyn MailboxDirectory>,
+    pub clock: Arc<dyn Clock>,
+}
+
+/// One IMAP/SMTP account.
+pub struct ImapSmtpBackend {
+    cfg: ImapConfig,
+    session: Mutex<Option<Session>>,
+    idle: Mutex<Option<Session>>,
+}
+
+struct Session {
+    client: ImapClient,
+    qresync: bool,
+    list: Vec<ListEntry>,
+}
+
+/// A message located on the server.
+struct Located {
+    mailbox: String,
+    uid: u32,
+}
+
+impl ImapSmtpBackend {
+    #[must_use]
+    pub fn new(cfg: ImapConfig) -> Self {
+        Self { cfg, session: Mutex::new(None), idle: Mutex::new(None) }
+    }
+
+    async fn open(&self) -> Result<Session, ErrorCode> {
+        let mut client = ImapClient::connect(&self.cfg.imap, self.cfg.tls.clone(), self.cfg.timeout).await?;
+        client.authenticate(&self.cfg.credentials, self.cfg.account).await?;
+        let qresync = client.enable_qresync().await?;
+        Ok(Session { client, qresync, list: Vec::new() })
+    }
+
+    /// Runs `f` on the shared session, reconnecting first if needed and dropping the session
+    /// after a transport failure.
+    async fn with<T, F>(&self, f: F) -> Result<T, ErrorCode>
+    where
+        F: for<'a> FnOnce(&'a Self, &'a mut Session) -> std::pin::Pin<Box<dyn Future<Output = Result<T, ErrorCode>> + Send + 'a>>,
+    {
+        let mut guard = self.session.lock().await;
+        if guard.is_none() {
+            *guard = Some(self.open().await?);
+        }
+        let Some(s) = guard.as_mut() else { return Err(ErrorCode::NetworkUnavailable) };
+        let r = f(self, s).await;
+        if matches!(r, Err(ErrorCode::NetworkUnavailable | ErrorCode::ProtocolViolation { .. })) {
+            *guard = None;
+        }
+        r
+    }
+
+    fn name_of(&self, id: MailboxId) -> Result<String, ErrorCode> {
+        self.cfg.mailboxes.name_of(id).ok_or(ErrorCode::NotFound { entity: EntityKind::Mailbox })
+    }
+
+    fn imap_name(r: &ServerMailboxRef) -> Result<&str, ErrorCode> {
+        match r {
+            ServerMailboxRef::Imap { name, .. } => Ok(name),
+            ServerMailboxRef::Jmap { .. } => Err(ErrorCode::InvalidInput { field: InputField::Mailbox }),
+        }
+    }
+
+    async fn refresh_list(s: &mut Session) -> Result<(), ErrorCode> {
+        let special = s.client.capabilities().has("SPECIAL-USE");
+        let cmd = s.client.encoder().list_all(special);
+        let out = s.client.ok(cmd).await?;
+        s.list = out.untagged.into_iter().filter_map(|u| if let Untagged::List(e) = u { Some(e) } else { None }).collect();
+        Ok(())
+    }
+
+    /// Gmail's "All Mail" (`\All`), where every message has exactly one UID.
+    async fn all_mail(s: &mut Session) -> Result<String, ErrorCode> {
+        if s.list.is_empty() {
+            Self::refresh_list(s).await?;
+        }
+        s.list
+            .iter()
+            .find(|e| e.attributes.iter().any(|a| a.eq_ignore_ascii_case("\\All")))
+            .map(|e| e.name.clone())
+            .ok_or(ErrorCode::NotFound { entity: EntityKind::Mailbox })
+    }
+
+    /// Finds a message; `None` when it no longer exists (or its UID epoch is gone).
+    async fn locate(s: &mut Session, me: &Self, target: &ServerMessageRef) -> Result<Option<Located>, ErrorCode> {
+        let (mailbox, uid) = match target {
+            ServerMessageRef::Imap { mailbox, uidvalidity, uid } => {
+                let name = me.name_of(*mailbox)?;
+                let info = s.client.select(&name).await?;
+                if info.uidvalidity != Some(*uidvalidity) {
+                    return Ok(None);
+                }
+                let set = UidSet::from_uids(&[*uid]);
+                let cmd = s.client.encoder().uid_fetch(&set, "(UID)", None, false);
+                let out = s.client.ok(cmd).await?;
+                let exists = out.untagged.iter().any(|u| matches!(u, Untagged::Fetch(f) if f.uid == Some(*uid)));
+                if !exists {
+                    return Ok(None);
+                }
+                (name, *uid)
+            }
+            ServerMessageRef::Gmail { msgid } => {
+                let name = Self::all_mail(s).await?;
+                s.client.select(&name).await?;
+                let cmd = s.client.encoder().uid_search_gmail_msgid(msgid.0);
+                let out = s.client.ok(cmd).await?;
+                let Some(uid) = search_ids(&out.untagged).into_iter().next() else { return Ok(None) };
+                (name, uid)
+            }
+            ServerMessageRef::Jmap { .. } => return Err(ErrorCode::InvalidInput { field: InputField::MessageBytes }),
+        };
+        Ok(Some(Located { mailbox, uid }))
+    }
+
+    fn metadata_items(gmail: bool, condstore: bool, with_header: bool) -> String {
+        let mut items = vec!["UID", "FLAGS", "RFC822.SIZE", "INTERNALDATE"];
+        if condstore {
+            items.push("MODSEQ");
+        }
+        if gmail {
+            items.extend(["X-GM-MSGID", "X-GM-THRID", "X-GM-LABELS"]);
+        }
+        if with_header {
+            items.push("BODY.PEEK[HEADER]");
+        }
+        format!("({})", items.join(" "))
+    }
+
+    async fn fetch_meta(
+        &self,
+        s: &mut Session,
+        set: &UidSet,
+        scope: (MailboxId, &str, u32),
+        with_header: bool,
+        changed_since: Option<(u64, bool)>,
+    ) -> Result<(Vec<RemoteMessage>, Vec<ServerMessageRef>), ErrorCode> {
+        if set.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let gmail = s.client.capabilities().gmail();
+        let condstore = s.client.capabilities().condstore();
+        let items = Self::metadata_items(gmail, condstore, with_header);
+        let cmd = s.client.encoder().uid_fetch(set, &items, changed_since.map(|(m, _)| m), changed_since.is_some_and(|(_, v)| v));
+        let out = s.client.ok(cmd).await?;
+        let (mailbox_id, name, uidvalidity) = scope;
+        let mut msgs = Vec::new();
+        let mut vanished = Vec::new();
+        for u in out.untagged {
+            match u {
+                Untagged::Fetch(f) => {
+                    if let Some(m) = self.to_remote(&f, s, mailbox_id, name, uidvalidity) {
+                        msgs.push(m);
+                    }
+                }
+                Untagged::Vanished { uids, .. } => {
+                    for uid in uids.expand(MAX_EXPAND).unwrap_or_default() {
+                        vanished.push(ServerMessageRef::Imap { mailbox: mailbox_id, uidvalidity, uid });
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok((msgs, vanished))
+    }
+
+    fn to_remote(&self, f: &Fetch, s: &Session, mailbox: MailboxId, name: &str, uidvalidity: u32) -> Option<RemoteMessage> {
+        let uid = f.uid?;
+        let server = match f.gm_msgid {
+            Some(id) => ServerMessageRef::Gmail { msgid: GmailMsgId(id) },
+            None => ServerMessageRef::Imap { mailbox, uidvalidity, uid },
+        };
+        let delimiter = s.list.iter().find(|e| e.name == name).and_then(|e| e.delimiter);
+        let mailboxes = match &f.gm_labels {
+            Some(labels) => labels
+                .iter()
+                .filter_map(|l| gmail_label_to_mailbox(l, &s.list))
+                .map(|n| ServerMailboxRef::Imap { delimiter: s.list.iter().find(|e| e.name == n).and_then(|e| e.delimiter), name: n })
+                .collect(),
+            None => vec![ServerMailboxRef::Imap { name: name.to_owned(), delimiter }],
+        };
+        Some(RemoteMessage {
+            server,
+            mailboxes,
+            keywords: f.flags.iter().flatten().filter_map(|fl| flag_to_keyword(fl)).collect(),
+            server_thread_id: f.gm_thrid.map(|t| t.to_string()),
+            received_at: f.internal_date.unwrap_or(UtcTimestamp::from_millis(0)),
+            size: f.size.unwrap_or(0),
+            headers: f.body.as_ref().filter(|(sec, _)| *sec == Section::Header).map(|(_, b)| b.clone()),
+        })
+    }
+
+    async fn search_uids(s: &mut Session, criteria: &[SearchCriterion]) -> Result<Vec<u32>, ErrorCode> {
+        let cmd = s.client.encoder().uid_search(criteria);
+        let out = s.client.ok(cmd).await?;
+        let mut ids = search_ids(&out.untagged);
+        ids.sort_unstable();
+        Ok(ids)
+    }
+
+    async fn sync_mailbox(&self, s: &mut Session, req: &ChangesRequest, id: MailboxId) -> Result<ChangesOutcome, ErrorCode> {
+        let name = self.name_of(id)?;
+        if s.list.is_empty() {
+            Self::refresh_list(s).await?;
+        }
+        let info = s.client.select(&name).await?;
+        let uidvalidity = info.uidvalidity.ok_or(ErrorCode::ProtocolViolation { protocol: P })?;
+        let scope = (id, name.as_str(), uidvalidity);
+        let window: Vec<SearchCriterion> = req.window_start.map(SearchCriterion::After).into_iter().collect();
+        let gmail = s.client.capabilities().gmail();
+        let changes = match plan_mailbox_sync(req.since.as_ref(), &info)? {
+            MailboxSyncPlan::ResyncRequired => return Ok(ChangesOutcome::ResyncRequired),
+            MailboxSyncPlan::UpToDate => {
+                ChangeSet { upserted: Vec::new(), destroyed: Vec::new(), cursor: info.cursor()?, has_more: false, present: None }
+            }
+            MailboxSyncPlan::Full => {
+                let uids = Self::search_uids(s, &window).await?;
+                let (batch, more) = split_batch(&uids);
+                let (upserted, _) = self.fetch_meta(s, &UidSet::from_uids(batch), scope, true, None).await?;
+                let cursor = match (more, batch.last()) {
+                    (true, Some(last)) => SyncCursor::Imap {
+                        uidvalidity,
+                        uid_next: last.saturating_add(1),
+                        highest_modseq: info.highest_modseq,
+                    },
+                    _ => info.cursor()?,
+                };
+                ChangeSet { upserted, destroyed: Vec::new(), cursor, has_more: more, present: None }
+            }
+            MailboxSyncPlan::Incremental { new_from, changed_since } => {
+                let set = UidSet::from_onwards(new_from);
+                let cmd = s.client.encoder().uid_fetch(&set, "(UID)", None, false);
+                let out = s.client.ok(cmd).await?;
+                let mut fresh: Vec<u32> = out
+                    .untagged
+                    .iter()
+                    .filter_map(|u| if let Untagged::Fetch(f) = u { f.uid } else { None })
+                    .filter(|&u| u >= new_from)
+                    .collect();
+                fresh.sort_unstable();
+                let (batch, more) = split_batch(&fresh);
+                let (mut upserted, _) = self.fetch_meta(s, &UidSet::from_uids(batch), scope, true, None).await?;
+                if more {
+                    let last = batch.last().copied().unwrap_or(new_from);
+                    let cursor = SyncCursor::Imap { uidvalidity, uid_next: last.saturating_add(1), highest_modseq: changed_since };
+                    return Ok(ChangesOutcome::Changes {
+                        changes: ChangeSet { upserted, destroyed: Vec::new(), cursor, has_more: true, present: None },
+                    });
+                }
+                let mut destroyed = Vec::new();
+                let mut present = None;
+                if new_from > 1 {
+                    let known = UidSet::range(1, new_from - 1);
+                    // Flag changes of known messages: only those modified since the cursor with
+                    // CONDSTORE (and their expunges with QRESYNC), else every one in the window.
+                    let (set, since) = match changed_since {
+                        Some(m) => (known, Some((m, s.qresync))),
+                        None => {
+                            let old: Vec<u32> = Self::search_uids(s, &window).await?.into_iter().filter(|&u| u < new_from).collect();
+                            (UidSet::from_uids(&old), None)
+                        }
+                    };
+                    let (flags, vanished) = self.fetch_meta(s, &set, scope, false, since).await?;
+                    upserted.extend(flags);
+                    destroyed = vanished;
+                    if !s.qresync {
+                        present = Some(Self::present_refs(s, id, uidvalidity, gmail).await?);
+                    }
+                }
+                ChangeSet { upserted, destroyed, cursor: info.cursor()?, has_more: false, present }
+            }
+        };
+        Ok(ChangesOutcome::Changes { changes })
+    }
+
+    /// Every message of the selected mailbox (expunge detection without QRESYNC).
+    async fn present_refs(s: &mut Session, id: MailboxId, uidvalidity: u32, gmail: bool) -> Result<Vec<ServerMessageRef>, ErrorCode> {
+        if gmail {
+            let cmd = s.client.encoder().uid_fetch(&UidSet::from_onwards(1), "(UID X-GM-MSGID)", None, false);
+            let out = s.client.ok(cmd).await?;
+            return Ok(out
+                .untagged
+                .iter()
+                .filter_map(|u| if let Untagged::Fetch(f) = u { f.gm_msgid } else { None })
+                .map(|m| ServerMessageRef::Gmail { msgid: GmailMsgId(m) })
+                .collect());
+        }
+        let all = Self::search_uids(s, &[]).await?;
+        Ok(all.into_iter().map(|uid| ServerMessageRef::Imap { mailbox: id, uidvalidity, uid }).collect())
+    }
+
+    async fn delete_located(s: &mut Session, loc: &Located) -> Result<(), ErrorCode> {
+        let set = UidSet::from_uids(&[loc.uid]);
+        let cmd = s.client.encoder().uid_store_flags(&set, StoreOp::Add, &["\\Deleted".into()], None);
+        s.client.ok(cmd).await?;
+        // Without UIDPLUS, plain EXPUNGE also removes any other message already flagged
+        // \Deleted in this mailbox: standard IMAP deletion semantics.
+        let cmd = if s.client.capabilities().has("UIDPLUS") {
+            s.client.encoder().uid_expunge(&set)
+        } else {
+            s.client.encoder().simple("EXPUNGE")
+        };
+        s.client.ok(cmd).await?;
+        Ok(())
+    }
+
+    fn copied_ref(&self, out_codes: &[&Code], dest: &str) -> Option<ServerMessageRef> {
+        out_codes.iter().find_map(|c| match c {
+            Code::CopyUid { uidvalidity, destination, .. } => {
+                let uid = destination.expand(1)?.into_iter().next()?;
+                Some(ServerMessageRef::Imap { mailbox: self.cfg.mailboxes.id_of(dest)?, uidvalidity: *uidvalidity, uid })
+            }
+            Code::AppendUid { uidvalidity, uid } => {
+                Some(ServerMessageRef::Imap { mailbox: self.cfg.mailboxes.id_of(dest)?, uidvalidity: *uidvalidity, uid: *uid })
+            }
+            _ => None,
+        })
+    }
+
+    async fn apply(&self, s: &mut Session, op: &RemoteOp) -> Result<OpOutcome, ErrorCode> {
+        let applied = OpOutcome::Applied { created: None };
+        match op {
+            RemoteOp::SetKeyword { target, keyword } | RemoteOp::UnsetKeyword { target, keyword } => {
+                let Some(loc) = Self::locate(s, self, target).await? else { return Ok(OpOutcome::TargetGone) };
+                let op_kind = if matches!(op, RemoteOp::SetKeyword { .. }) { StoreOp::Add } else { StoreOp::Remove };
+                let cmd = s.client.encoder().uid_store_flags(&UidSet::from_uids(&[loc.uid]), op_kind, &[keyword_to_flag(keyword)], None);
+                s.client.ok(cmd).await?;
+                Ok(applied)
+            }
+            RemoteOp::PatchKeywords { target, set, unset, guard } => {
+                let Some(loc) = Self::locate(s, self, target).await? else { return Ok(OpOutcome::TargetGone) };
+                let mut modseq = match guard {
+                    Some(ConcurrencyGuard::ImapModseq { modseq }) => {
+                        if !s.client.capabilities().condstore() {
+                            return Err(ErrorCode::CapabilityMissing { capability: RequiredCapability::ConditionalStore });
+                        }
+                        Some(*modseq)
+                    }
+                    Some(ConcurrencyGuard::JmapState { .. }) => return Err(ErrorCode::InvalidInput { field: InputField::PendingOp }),
+                    None => None,
+                };
+                let uidset = UidSet::from_uids(&[loc.uid]);
+                for (kind, list) in [(StoreOp::Remove, unset), (StoreOp::Add, set)] {
+                    if list.is_empty() {
+                        continue;
+                    }
+                    let flags: Vec<String> = list.iter().map(keyword_to_flag).collect();
+                    let cmd = s.client.encoder().uid_store_flags(&uidset, kind, &flags, modseq);
+                    let out = s.client.ok(cmd).await?;
+                    if matches!(out.code, Some(Code::Modified(_))) {
+                        return Ok(OpOutcome::Conflict);
+                    }
+                    if modseq.is_some() {
+                        let cmd = s.client.encoder().uid_fetch(&uidset, "(UID MODSEQ)", None, false);
+                        let out = s.client.ok(cmd).await?;
+                        modseq = out.untagged.iter().find_map(|u| if let Untagged::Fetch(f) = u { f.modseq } else { None }).or(modseq);
+                    }
+                }
+                Ok(applied)
+            }
+            RemoteOp::PatchMailboxes { target, add, remove } => {
+                let Some(loc) = Self::locate(s, self, target).await? else { return Ok(OpOutcome::TargetGone) };
+                let set = UidSet::from_uids(&[loc.uid]);
+                if s.client.capabilities().gmail() {
+                    for (kind, list) in [(StoreOp::Remove, remove), (StoreOp::Add, add)] {
+                        let labels: Vec<String> =
+                            list.iter().map(Self::imap_name).collect::<Result<Vec<_>, _>>()?.into_iter().map(|n| mailbox_to_gmail_label(n, &s.list)).collect();
+                        if !labels.is_empty() {
+                            let cmd = s.client.encoder().uid_store_gmail_labels(&set, kind, &labels);
+                            s.client.ok(cmd).await?;
+                        }
+                    }
+                    return Ok(applied);
+                }
+                let leaves = remove.iter().filter_map(|r| Self::imap_name(r).ok()).any(|n| n == loc.mailbox);
+                let dests: Vec<&str> = add.iter().map(Self::imap_name).collect::<Result<_, _>>()?;
+                match (dests.as_slice(), leaves) {
+                    ([dest], true) if s.client.capabilities().has("MOVE") => {
+                        let cmd = s.client.encoder().uid_move(&set, dest);
+                        let out = s.client.ok(cmd).await?;
+                        let mut codes: Vec<&Code> = out.untagged.iter().filter_map(|u| if let Untagged::Status { code: Some(c), .. } = u { Some(c) } else { None }).collect();
+                        codes.extend(out.code.iter());
+                        Ok(OpOutcome::Applied { created: self.copied_ref(&codes, dest) })
+                    }
+                    (dests, leaves) => {
+                        let mut created = None;
+                        for dest in dests {
+                            let cmd = s.client.encoder().uid_copy(&set, dest);
+                            let out = s.client.ok(cmd).await?;
+                            created = created.or_else(|| self.copied_ref(&out.code.iter().collect::<Vec<_>>(), dest));
+                        }
+                        if leaves {
+                            Self::delete_located(s, &loc).await?;
+                        }
+                        Ok(OpOutcome::Applied { created })
+                    }
+                }
+            }
+            RemoteOp::Delete { target } => {
+                let Some(loc) = Self::locate(s, self, target).await? else { return Ok(OpOutcome::TargetGone) };
+                Self::delete_located(s, &loc).await?;
+                Ok(applied)
+            }
+            RemoteOp::UpsertDraft { replaces, mailbox, raw } => {
+                let name = Self::imap_name(mailbox)?;
+                let cmd = s.client.encoder().append(name, &["\\Draft".into(), "\\Seen".into()], raw);
+                let out = s.client.ok(cmd).await?;
+                let created = self.copied_ref(&out.code.iter().collect::<Vec<_>>(), name);
+                if let Some(old) = replaces
+                    && let Some(loc) = Self::locate(s, self, old).await?
+                {
+                    Self::delete_located(s, &loc).await?;
+                }
+                Ok(OpOutcome::Applied { created })
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl MailBackend for ImapSmtpBackend {
+    async fn capabilities(&self) -> Result<AccountCapabilities, ErrorCode> {
+        let caps = self.with(|_, s| Box::pin(async move { Ok(s.client.capabilities().clone()) })).await?;
+        let delayed_send = match SmtpClient::connect(&self.cfg.smtp, self.cfg.tls.clone(), self.cfg.timeout).await {
+            Ok(smtp) => {
+                let fr = smtp.capabilities().future_release;
+                smtp.quit().await;
+                fr.map(|f| DelayedSendCapability { max_seconds: f.max_interval_secs })
+            }
+            Err(_) => None,
+        };
+        let gmail = caps.gmail();
+        Ok(AccountCapabilities {
+            sieve: self.cfg.managesieve.is_some(),
+            delayed_send,
+            sharing: caps.has("ACL"),
+            label_model: if gmail { LabelModel::GmailLabels } else { LabelModel::ImapKeywords },
+            server_threading: gmail,
+            push_mode: if caps.has("IDLE") { PushMode::ImapIdle } else { PushMode::None },
+        })
+    }
+
+    async fn list_mailboxes(&self) -> Result<Vec<RemoteMailbox>, ErrorCode> {
+        self.with(|_, s| {
+            Box::pin(async move {
+                Self::refresh_list(s).await?;
+                let acl = s.client.capabilities().has("ACL");
+                let entries: Vec<ListEntry> = s.list.iter().filter(|e| e.selectable()).cloned().collect();
+                let mut out = Vec::with_capacity(entries.len());
+                for e in entries {
+                    let rights = if acl {
+                        let cmd = s.client.encoder().myrights(&e.name);
+                        match s.client.ok(cmd).await {
+                            Ok(o) => o
+                                .untagged
+                                .iter()
+                                .find_map(|u| if let Untagged::MyRights { rights, .. } = u { Some(rights_from_acl(rights)) } else { None })
+                                .unwrap_or(MailboxRights::OWNER),
+                            Err(ErrorCode::ServerRejected { .. }) => MailboxRights::OWNER,
+                            Err(err) => return Err(err),
+                        }
+                    } else {
+                        MailboxRights::OWNER
+                    };
+                    let parent = e.delimiter.and_then(|d| e.name.rsplit_once(d)).map(|(p, _)| p.to_owned());
+                    let parent = parent
+                        .filter(|p| s.list.iter().any(|x| &x.name == p))
+                        .map(|p| ServerMailboxRef::Imap { name: p, delimiter: e.delimiter });
+                    out.push(RemoteMailbox {
+                        server: ServerMailboxRef::Imap { name: e.name.clone(), delimiter: e.delimiter },
+                        name: e.delimiter.and_then(|d| e.name.rsplit(d).next()).unwrap_or(&e.name).to_owned(),
+                        parent,
+                        role: e.role(),
+                        rights,
+                    });
+                }
+                Ok(out)
+            })
+        })
+        .await
+    }
+
+    async fn fetch_changes(&self, request: &ChangesRequest) -> Result<ChangesOutcome, ErrorCode> {
+        let SyncScope::Mailbox { id } = request.scope else {
+            return Err(ErrorCode::InvalidInput { field: InputField::Mailbox });
+        };
+        let request = request.clone();
+        self.with(move |me, s| Box::pin(async move { me.sync_mailbox(s, &request, id).await })).await
+    }
+
+    async fn fetch_raw(&self, message: &ServerMessageRef) -> Result<Vec<u8>, ErrorCode> {
+        let message = message.clone();
+        self.with(move |me, s| {
+            Box::pin(async move {
+                let loc = Self::locate(s, me, &message).await?.ok_or(ErrorCode::NotFound { entity: EntityKind::Message })?;
+                let cmd = s.client.encoder().uid_fetch(&UidSet::from_uids(&[loc.uid]), "(UID BODY.PEEK[])", None, false);
+                let out = s.client.ok(cmd).await?;
+                out.untagged
+                    .into_iter()
+                    .find_map(|u| match u {
+                        Untagged::Fetch(Fetch { uid: Some(uid), body: Some((Section::Full, b)), .. }) if uid == loc.uid => Some(b),
+                        _ => None,
+                    })
+                    .ok_or(ErrorCode::NotFound { entity: EntityKind::Message })
+            })
+        })
+        .await
+    }
+
+    async fn apply_op(&self, op: &RemoteOp) -> Result<OpOutcome, ErrorCode> {
+        let op = op.clone();
+        self.with(move |me, s| Box::pin(async move { me.apply(s, &op).await })).await
+    }
+
+    async fn submit(&self, request: &SubmitRequest) -> Result<SubmitOutcome, SubmitError> {
+        let before = |code| SubmitError { code, phase: SubmitPhase::BeforeCommit };
+        let mut smtp = SmtpClient::connect(&self.cfg.smtp, self.cfg.tls.clone(), self.cfg.timeout).await.map_err(before)?;
+        smtp.authenticate(&self.cfg.credentials, self.cfg.account).await.map_err(before)?;
+        let hold = plan_hold(self.cfg.clock.now_utc(), request.send_at, smtp.capabilities()).map_err(before)?;
+        smtp.submit(&request.envelope_from, &request.recipients, &request.raw, hold).await?;
+        smtp.quit().await;
+        Ok(SubmitOutcome { scheduled_on_server: hold.is_some(), submission_id: None })
+    }
+
+    async fn cancel_submission(&self, _submission_id: &str) -> Result<(), ErrorCode> {
+        // SMTP FUTURERELEASE has no cancel: the outbox only schedules locally where it must cancel.
+        Err(ErrorCode::CapabilityMissing { capability: RequiredCapability::CancelSubmission })
+    }
+
+    async fn search(&self, query: &ServerSearch, page: Page) -> Result<SearchPage, ErrorCode> {
+        let query = query.clone();
+        self.with(move |me, s| {
+            Box::pin(async move {
+                let name = match &query.mailbox {
+                    Some(m) => Self::imap_name(m)?.to_owned(),
+                    None => "INBOX".to_owned(),
+                };
+                let id = me.cfg.mailboxes.id_of(&name).ok_or(ErrorCode::NotFound { entity: EntityKind::Mailbox })?;
+                let info = s.client.select(&name).await?;
+                let uidvalidity = info.uidvalidity.ok_or(ErrorCode::ProtocolViolation { protocol: P })?;
+                let mut uids = Self::search_uids(s, &query.criteria).await?;
+                uids.reverse(); // newest first
+                let total = uids.len() as u64;
+                let slice: Vec<u32> = uids.into_iter().skip(page.offset).take(page.limit).collect();
+                let (mut hits, _) = me.fetch_meta(s, &UidSet::from_uids(&slice), (id, &name, uidvalidity), true, None).await?;
+                hits.sort_by_key(|m| std::cmp::Reverse(m.received_at));
+                Ok(SearchPage { hits, total: Some(total) })
+            })
+        })
+        .await
+    }
+
+    async fn create_mailbox(&self, name: &str, parent: Option<&ServerMailboxRef>) -> Result<ServerMailboxRef, ErrorCode> {
+        let parent = parent.cloned();
+        let name = name.to_owned();
+        self.with(move |_, s| {
+            Box::pin(async move {
+                if s.list.is_empty() {
+                    Self::refresh_list(s).await?;
+                }
+                let delimiter = match &parent {
+                    Some(ServerMailboxRef::Imap { delimiter, .. }) => *delimiter,
+                    _ => s.list.iter().find_map(|e| e.delimiter),
+                };
+                if name.trim().is_empty() || delimiter.is_some_and(|d| name.contains(d)) {
+                    return Err(ErrorCode::InvalidInput { field: InputField::Mailbox });
+                }
+                let full = match (&parent, delimiter) {
+                    (Some(p), Some(d)) => format!("{}{d}{name}", Self::imap_name(p)?),
+                    _ => name.clone(),
+                };
+                let cmd = s.client.encoder().create(&full);
+                s.client.ok(cmd).await?;
+                Self::refresh_list(s).await?;
+                Ok(ServerMailboxRef::Imap { name: full, delimiter })
+            })
+        })
+        .await
+    }
+
+    async fn rename_mailbox(&self, target: &ServerMailboxRef, new_name: &str) -> Result<ServerMailboxRef, ErrorCode> {
+        let target = target.clone();
+        let new_name = new_name.to_owned();
+        self.with(move |_, s| {
+            Box::pin(async move {
+                let ServerMailboxRef::Imap { name, delimiter } = &target else {
+                    return Err(ErrorCode::InvalidInput { field: InputField::Mailbox });
+                };
+                if name.eq_ignore_ascii_case("INBOX") {
+                    return Err(ErrorCode::SystemFolderProtected { role: MailboxRole::Inbox });
+                }
+                if new_name.trim().is_empty() || delimiter.is_some_and(|d| new_name.contains(d)) {
+                    return Err(ErrorCode::InvalidInput { field: InputField::Mailbox });
+                }
+                let full = match delimiter.and_then(|d| name.rsplit_once(d).map(|(p, _)| (p, d))) {
+                    Some((prefix, d)) => format!("{prefix}{d}{new_name}"),
+                    None => new_name.clone(),
+                };
+                let cmd = s.client.encoder().rename(name, &full);
+                s.client.ok(cmd).await?;
+                Self::refresh_list(s).await?;
+                Ok(ServerMailboxRef::Imap { name: full, delimiter: *delimiter })
+            })
+        })
+        .await
+    }
+
+    async fn delete_mailbox(&self, target: &ServerMailboxRef) -> Result<(), ErrorCode> {
+        let name = Self::imap_name(target)?.to_owned();
+        if name.eq_ignore_ascii_case("INBOX") {
+            return Err(ErrorCode::SystemFolderProtected { role: MailboxRole::Inbox });
+        }
+        self.with(move |_, s| {
+            Box::pin(async move {
+                let cmd = s.client.encoder().delete(&name);
+                s.client.ok(cmd).await?;
+                Self::refresh_list(s).await
+            })
+        })
+        .await
+    }
+
+    async fn identities(&self) -> Result<Vec<RemoteIdentity>, ErrorCode> {
+        Ok(vec![RemoteIdentity {
+            id: "self".into(),
+            name: self.cfg.address.name.clone().unwrap_or_default(),
+            email: self.cfg.address.clone(),
+            text_signature: String::new(),
+            html_signature: String::new(),
+        }])
+    }
+
+    async fn set_signature(&self, _identity_id: &str, _text: &str, _html: &str) -> Result<(), ErrorCode> {
+        Err(ErrorCode::CapabilityMissing { capability: RequiredCapability::Identities })
+    }
+
+    async fn install_rules(&self, script: &str) -> Result<(), ErrorCode> {
+        let endpoint = self.cfg.managesieve.as_ref().ok_or(ErrorCode::CapabilityMissing { capability: RequiredCapability::Sieve })?;
+        sieve_client::install_rules(endpoint, self.cfg.tls.clone(), self.cfg.timeout, &self.cfg.credentials, self.cfg.account, script)
+            .await
+    }
+
+    async fn shared_accounts(&self) -> Result<Vec<RemoteSharedAccount>, ErrorCode> {
+        // IMAP ACL shares appear as mailboxes (with their rights) in `list_mailboxes`.
+        Ok(Vec::new())
+    }
+
+    async fn wait_for_change(&self, timeout: Duration) -> Result<PushSignal, ErrorCode> {
+        let mut guard = self.idle.lock().await;
+        if guard.is_none() {
+            let mut s = self.open().await?;
+            s.client.select("INBOX").await?;
+            *guard = Some(s);
+        }
+        let Some(s) = guard.as_mut() else { return Err(ErrorCode::NetworkUnavailable) };
+        match s.client.idle(timeout).await {
+            Err(ErrorCode::CapabilityMissing { .. }) => {
+                tokio::time::sleep(timeout).await;
+                Ok(PushSignal::Idle)
+            }
+            Err(e) => {
+                *guard = None;
+                Err(e)
+            }
+            ok => ok,
+        }
+    }
+}
+
+fn search_ids(untagged: &[Untagged]) -> Vec<u32> {
+    untagged.iter().filter_map(|u| if let Untagged::Search { ids, .. } = u { Some(ids.clone()) } else { None }).flatten().collect()
+}
+
+fn split_batch(uids: &[u32]) -> (&[u32], bool) {
+    if uids.len() > BATCH { (uids.get(..BATCH).unwrap_or(uids), true) } else { (uids, false) }
+}
+
+/// Gmail label → mailbox name (`\Inbox` → `INBOX`, system labels via SPECIAL-USE).
+fn gmail_label_to_mailbox(label: &str, list: &[ListEntry]) -> Option<String> {
+    let attr = match label.to_ascii_lowercase().as_str() {
+        "\\inbox" => return Some("INBOX".into()),
+        "\\sent" => "\\Sent",
+        "\\draft" => "\\Drafts",
+        "\\trash" => "\\Trash",
+        "\\spam" => "\\Junk",
+        l if l.starts_with('\\') => return None, // \Important, \Starred: not mailboxes
+        _ => return Some(label.to_owned()),
+    };
+    list.iter().find(|e| e.attributes.iter().any(|a| a.eq_ignore_ascii_case(attr))).map(|e| e.name.clone())
+}
+
+/// Mailbox name → Gmail label (inverse of [`gmail_label_to_mailbox`]).
+fn mailbox_to_gmail_label(name: &str, list: &[ListEntry]) -> String {
+    if name.eq_ignore_ascii_case("INBOX") {
+        return "\\Inbox".into();
+    }
+    let attrs = list.iter().find(|e| e.name == name).map(|e| e.attributes.clone()).unwrap_or_default();
+    for (attr, label) in [("\\Sent", "\\Sent"), ("\\Drafts", "\\Draft"), ("\\Trash", "\\Trash"), ("\\Junk", "\\Spam")] {
+        if attrs.iter().any(|a| a.eq_ignore_ascii_case(attr)) {
+            return label.into();
+        }
+    }
+    name.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(name: &str, attrs: &[&str]) -> ListEntry {
+        ListEntry { attributes: attrs.iter().map(|a| (*a).to_owned()).collect(), delimiter: Some('/'), name: name.into() }
+    }
+
+    /// email-messaging › Gmail: move = change source/destination labels.
+    #[test]
+    fn gmail_labels_map_to_mailboxes_both_ways() {
+        let list = [entry("INBOX", &[]), entry("[Gmail]/Sent Mail", &["\\Sent"]), entry("[Gmail]/Spam", &["\\Junk"]), entry("Đọc sau", &[])];
+        assert_eq!(gmail_label_to_mailbox("\\Inbox", &list).as_deref(), Some("INBOX"));
+        assert_eq!(gmail_label_to_mailbox("\\Sent", &list).as_deref(), Some("[Gmail]/Sent Mail"));
+        assert_eq!(gmail_label_to_mailbox("\\Important", &list), None);
+        assert_eq!(gmail_label_to_mailbox("Đọc sau", &list).as_deref(), Some("Đọc sau"));
+        assert_eq!(mailbox_to_gmail_label("INBOX", &list), "\\Inbox");
+        assert_eq!(mailbox_to_gmail_label("[Gmail]/Spam", &list), "\\Spam");
+        assert_eq!(mailbox_to_gmail_label("Đọc sau", &list), "Đọc sau");
+    }
+
+    #[test]
+    fn batches_are_bounded() {
+        let many: Vec<u32> = (1..=1200).collect();
+        let (b, more) = split_batch(&many);
+        assert_eq!((b.len(), more), (BATCH, true));
+    }
+}

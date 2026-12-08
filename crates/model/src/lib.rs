@@ -7,11 +7,13 @@
 #![forbid(unsafe_code)]
 
 pub mod auth_results;
+pub mod labels;
 pub mod phishing;
 pub mod rules;
 pub mod thread;
 
 pub use auth_results::{AuthResult, AuthSummary, evaluate_authentication_results};
+pub use labels::{LABEL_PREFIX, label_keyword};
 pub use phishing::{KnownCorrespondents, analyze_message, check_link, check_links, check_sender};
 pub use rules::{
     Action, ClientMessage, ClientRunOutcome, Condition, LabelTarget, MatchMode, RULE_BUDGET, RULES_SCRIPT_NAME, Rule,

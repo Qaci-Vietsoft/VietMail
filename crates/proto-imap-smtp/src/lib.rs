@@ -1,5 +1,12 @@
-//! `vietmail-proto-imap-smtp` (layer L2): Sans-IO IMAP4rev1, ManageSieve and SMTP codecs and state machines (task 3.2).
+//! `vietmail-proto-imap-smtp` (layer L2): sans-IO codecs and state machines for IMAP4rev1,
+//! SMTP submission and ManageSieve (task 3.2).
 //!
-//! Scaffold only: the layer boundary exists so `cargo xtask layers` guards it from day one.
-//! The implementation lands in the phase named in `openspec/changes/email-module-core/tasks.md`.
+//! No sockets, no clocks, no async: callers (`net`) push received bytes in and write the bytes
+//! these types produce. Every parser is bounded and returns an `ErrorCode` instead of panicking on
+//! hostile server input.
 #![forbid(unsafe_code)]
+
+pub mod imap;
+pub mod managesieve;
+pub mod sasl;
+pub mod smtp;

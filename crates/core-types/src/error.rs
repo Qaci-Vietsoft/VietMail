@@ -44,6 +44,27 @@ pub enum ErrorCode {
     /// The network is unreachable or the server did not answer in time.
     #[error("network_unavailable")]
     NetworkUnavailable,
+    /// OAuth sign-in failed before any token was issued.
+    #[error("oauth_failed")]
+    OAuthFailed { reason: OAuthFailure },
+
+    // ---- protocol -----------------------------------------------------------------------
+    /// The server sent data violating its protocol or a hostile-input bound of the codec.
+    #[error("protocol_violation")]
+    ProtocolViolation { protocol: Protocol },
+    /// The server refused the request (IMAP `NO`/`BAD`, SMTP 5xx, JMAP method error) and no
+    /// more specific code applies.
+    #[error("server_rejected")]
+    ServerRejected { protocol: Protocol },
+    /// A temporary server failure (SMTP 4xx, HTTP 503, IMAP `[UNAVAILABLE]`): retry later.
+    #[error("server_temporarily_unavailable")]
+    ServerTemporarilyUnavailable { protocol: Protocol },
+    /// The account's server lacks a capability the operation needs.
+    #[error("capability_missing")]
+    CapabilityMissing { capability: RequiredCapability },
+    /// An operating-system service failed (credential vault, browser, notifications, MotW).
+    #[error("platform_failure")]
+    PlatformFailure { service: PlatformService },
 
     // ---- permissions / policy -----------------------------------------------------------
     /// The server granted no right for this operation on that mailbox.
@@ -115,6 +136,63 @@ pub enum TlsFailureKind {
     ProtocolDowngradeRefused,
 }
 
+/// A wire protocol, for protocol-level error codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Protocol {
+    Imap,
+    Smtp,
+    Jmap,
+    ManageSieve,
+    Http,
+    OAuth,
+    Dns,
+}
+
+/// A server capability an operation depends on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequiredCapability {
+    Sieve,
+    DelayedSend,
+    /// Cancelling a server-held submission (JMAP `undoStatus`; SMTP has no cancel).
+    CancelSubmission,
+    Sharing,
+    Identities,
+    /// Conditional store (IMAP CONDSTORE `UNCHANGEDSINCE`).
+    ConditionalStore,
+    Push,
+    Starttls,
+    /// A SASL mechanism the credentials need (`PLAIN`, `XOAUTH2`).
+    AuthMechanism,
+}
+
+/// Why an OAuth sign-in failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuthFailure {
+    /// The redirect's `state` did not match: a possible CSRF / mix-up attack.
+    StateMismatch,
+    /// The user or the provider refused consent.
+    AccessDenied,
+    /// The redirect or token response was malformed.
+    InvalidResponse,
+    /// No redirect arrived in time.
+    TimedOut,
+}
+
+/// An operating-system service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlatformService {
+    CredentialStore,
+    Browser,
+    Notifications,
+    /// Writing the `Zone.Identifier` stream (Mark-of-the-Web).
+    MarkOfTheWeb,
+    RandomNumbers,
+}
+
 /// Why an attachment is blocked.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -150,6 +228,10 @@ pub enum LimitKind {
     ImageDimensions,
     RecordSize,
     RuleTimeBudget,
+    /// A server response line, literal or document exceeded the codec's bound.
+    ServerResponse,
+    /// A secret larger than the OS vault accepts (seal it under a master key instead).
+    SecretSize,
 }
 
 /// The kind of entity that was not found.
@@ -177,6 +259,8 @@ pub enum InputField {
     PendingOp,
     /// A filter rule (condition value, mailbox reference).
     Rule,
+    /// A URL to open (only `http`/`https` without embedded credentials).
+    Url,
 }
 
 #[cfg(test)]

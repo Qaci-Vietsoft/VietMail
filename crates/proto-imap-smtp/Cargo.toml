@@ -7,6 +7,13 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+vietmail-core-types.workspace = true
+vietmail-ports.workspace = true
+base64.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
 
 [lints]
 workspace = true

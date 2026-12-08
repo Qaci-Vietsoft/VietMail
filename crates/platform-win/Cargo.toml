@@ -7,6 +7,19 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+vietmail-core-types.workspace = true
+vietmail-ports.workspace = true
+zeroize.workspace = true
+getrandom.workspace = true
+aes-gcm.workspace = true
+url.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+windows.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 # The only crate allowed `unsafe`: `deny` (not `forbid`) so that an FFI module can opt in with
 # `#[allow(unsafe_code)]`, and every block there carries a `// SAFETY:` comment.

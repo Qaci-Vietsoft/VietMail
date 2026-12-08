@@ -1,5 +1,17 @@
-//! `vietmail-net` (layer L3): tokio + rustls transport, DNS SRV, OAuth PKCE loopback; ports::MailBackend for JMAP and IMAP/SMTP (task 3.3).
+//! `vietmail-net` (layer L3): network adapters — TLS transport, IMAP/SMTP/ManageSieve clients,
+//! the JMAP and IMAP/SMTP [`vietmail_ports::MailBackend`]s, OAuth 2.0 PKCE and DNS SRV discovery.
 //!
-//! Scaffold only: the layer boundary exists so `cargo xtask layers` guards it from day one.
-//! The implementation lands in the phase named in `openspec/changes/email-module-core/tasks.md`.
+//! TLS is always rustls (ring) with the platform verifier; nothing is ever sent in clear text.
 #![forbid(unsafe_code)]
+
+pub mod auth;
+pub mod http;
+pub mod imap_backend;
+pub mod imap_client;
+pub mod jmap_backend;
+pub mod oauth;
+pub mod sieve_client;
+pub mod smtp_client;
+pub mod srv;
+pub mod stream;
+pub mod tls;

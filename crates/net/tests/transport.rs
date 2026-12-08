@@ -1,0 +1,322 @@
+//! Encrypted transport, STARTTLS, SMTP submission and IMAP sync against in-process servers.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
+mod support;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use support::{Pki, Transcript, listen, read_line, rule, serve_imap, write};
+use tokio::io::{AsyncRead, AsyncWrite};
+use vietmail_core_types::{AccountId, EmailAddress, ErrorCode, MailboxId, TlsFailureKind};
+use vietmail_net::auth::{Credentials, TokenSource};
+use vietmail_net::http::{Auth, HttpClient};
+use vietmail_net::imap_backend::{ImapConfig, ImapSmtpBackend, MailboxDirectory};
+use vietmail_net::imap_client::ImapClient;
+use vietmail_net::smtp_client::SmtpClient;
+use vietmail_net::stream::{Endpoint, Security};
+use vietmail_net::tls::client_config;
+use vietmail_ports::{ChangesOutcome, ChangesRequest, MailBackend, SubmitPhase, SyncCursor, SyncScope, SystemClock};
+use zeroize::Zeroizing;
+
+const T: Duration = Duration::from_secs(10);
+const PASSWORD: &str = "s3cret-pass";
+
+fn password() -> Credentials {
+    Credentials::Password { user: "me@company.example".into(), password: Zeroizing::new(PASSWORD.into()) }
+}
+
+fn ep(port: u16, security: Security) -> Endpoint {
+    Endpoint { host: "localhost".into(), port, security }
+}
+
+/// email-messaging › Máy chủ không hỗ trợ hoặc lỗi bắt tay TLS (invalid certificate).
+#[tokio::test]
+async fn invalid_certificate_aborts_with_a_structured_tls_error() {
+    let server_pki = Pki::new();
+    let other = Pki::new();
+    let (listener, port) = listen().await;
+    let acceptor = server_pki.acceptor(&[]);
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let _ = acceptor.accept(tcp).await;
+        }
+    });
+    let tls = client_config(&other.trust(), &[]).unwrap();
+    let err = ImapClient::connect(&ep(port, Security::ImplicitTls), tls.clone(), T).await.unwrap_err();
+    assert_eq!(err, ErrorCode::TlsHandshakeFailed { kind: TlsFailureKind::InvalidCertificate });
+    let err = SmtpClient::connect(&ep(port, Security::ImplicitTls), tls, T).await.unwrap_err();
+    assert_eq!(err, ErrorCode::TlsHandshakeFailed { kind: TlsFailureKind::InvalidCertificate });
+
+    // JMAP/OAuth over HTTPS report the same structured error.
+    let http = HttpClient::new(&other.trust(), T).unwrap();
+    let err = http.get(&format!("https://localhost:{port}/.well-known/jmap"), &Auth::None, 1024).await.unwrap_err();
+    assert_eq!(err, ErrorCode::TlsHandshakeFailed { kind: TlsFailureKind::InvalidCertificate });
+}
+
+#[tokio::test]
+async fn http_refuses_plain_http_urls() {
+    let http = HttpClient::new(&Pki::new().trust(), T).unwrap();
+    assert!(http.get("http://localhost:1/", &Auth::None, 1024).await.is_err());
+}
+
+/// email-messaging › Máy chủ không hỗ trợ hoặc lỗi bắt tay TLS (STARTTLS refused): IMAP.
+#[tokio::test]
+async fn imap_without_starttls_is_refused_before_any_credential() {
+    for capability in ["* CAPABILITY IMAP4rev1 AUTH=PLAIN\r\n", "* CAPABILITY IMAP4rev1 STARTTLS AUTH=PLAIN\r\n"] {
+        let (listener, port) = listen().await;
+        let transcript = Transcript::default();
+        let t = transcript.clone();
+        let server = tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            write(&mut tcp, "* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN] ready\r\n").await;
+            // Advertises STARTTLS in the second round but then refuses it.
+            serve_imap(&mut tcp, &[rule("CAPABILITY", capability, "OK done"), rule("STARTTLS", "", "NO not today")], &t).await;
+        });
+        let tls = client_config(&Pki::new().trust(), &[]).unwrap();
+        let err = ImapClient::connect(&ep(port, Security::StartTls), tls, T).await.unwrap_err();
+        assert_eq!(err, ErrorCode::StarttlsRefused);
+        server.abort();
+        let seen = transcript.text();
+        assert!(!seen.contains(PASSWORD) && !seen.contains("AUTHENTICATE") && !seen.contains("LOGIN"), "{seen}");
+    }
+}
+
+/// email-messaging › Máy chủ không hỗ trợ hoặc lỗi bắt tay TLS (STARTTLS refused): SMTP.
+#[tokio::test]
+async fn smtp_without_starttls_is_refused_before_any_credential() {
+    let (listener, port) = listen().await;
+    let transcript = Transcript::default();
+    let t = transcript.clone();
+    tokio::spawn(async move {
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        write(&mut tcp, "220 mail.company.example ESMTP\r\n").await;
+        while let Some(line) = read_line(&mut tcp, &t).await {
+            if line.starts_with("EHLO") {
+                write(&mut tcp, "250-mail.company.example\r\n250 AUTH PLAIN LOGIN\r\n").await;
+            }
+        }
+    });
+    let tls = client_config(&Pki::new().trust(), &[]).unwrap();
+    let err = SmtpClient::connect(&ep(port, Security::StartTls), tls, T).await.unwrap_err();
+    assert_eq!(err, ErrorCode::StarttlsRefused);
+    let seen = transcript.text();
+    assert!(!seen.contains("AUTH") && !seen.contains("MAIL FROM"), "{seen}");
+}
+
+/// Serves SMTP commands on an established stream until `QUIT`.
+async fn serve_smtp<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, ehlo: &str, auth_reply: &str, t: &Transcript) -> Option<()> {
+    loop {
+        let line = read_line(s, t).await?;
+        let upper = line.to_ascii_uppercase();
+        let reply = if upper.starts_with("EHLO") {
+            ehlo.to_owned()
+        } else if upper.starts_with("AUTH") {
+            auth_reply.to_owned()
+        } else if upper.starts_with("MAIL FROM") || upper.starts_with("RCPT TO") || upper.starts_with("RSET") {
+            "250 OK\r\n".to_owned()
+        } else if upper == "DATA" {
+            write(s, "354 go ahead\r\n").await;
+            while read_line(s, t).await? != "." {}
+            "250 2.0.0 queued as 42\r\n".to_owned()
+        } else if upper == "QUIT" {
+            write(s, "221 bye\r\n").await;
+            return Some(());
+        } else if upper == "STARTTLS" {
+            write(s, "220 ready\r\n").await;
+            return Some(());
+        } else {
+            "500 what\r\n".to_owned()
+        };
+        write(s, &reply).await;
+    }
+}
+
+/// STARTTLS done right: credentials and the message travel only after the upgrade.
+#[tokio::test]
+async fn smtp_starttls_upgrades_before_auth_and_submission() {
+    let pki = Pki::new();
+    let acceptor = pki.acceptor(&[]);
+    let (listener, port) = listen().await;
+    let plain = Transcript::default();
+    let secure = Transcript::default();
+    let (p, s) = (plain.clone(), secure.clone());
+    let server = tokio::spawn(async move {
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        write(&mut tcp, "220 mail.company.example ESMTP\r\n").await;
+        serve_smtp(&mut tcp, "250-mail.company.example\r\n250 STARTTLS\r\n", "530 no\r\n", &p).await.unwrap();
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        serve_smtp(&mut tls, "250-mail.company.example\r\n250-AUTH PLAIN\r\n250 SIZE 1000000\r\n", "235 2.7.0 ok\r\n", &s).await;
+    });
+    let tls = client_config(&pki.trust(), &[]).unwrap();
+    let mut smtp = SmtpClient::connect(&ep(port, Security::StartTls), tls, T).await.unwrap();
+    smtp.authenticate(&password(), AccountId::new()).await.unwrap();
+    let from = EmailAddress { name: None, addr: "me@company.example".into() };
+    let to = [EmailAddress { name: None, addr: "you@company.example".into() }];
+    smtp.submit(&from, &to, b"Subject: hi\r\n\r\n.leading dot\r\n", None).await.unwrap();
+    smtp.quit().await;
+    server.await.unwrap();
+    let (plain, secure) = (plain.text(), secure.text());
+    assert!(!plain.contains("AUTH") && !plain.contains("MAIL FROM") && !plain.contains("Subject"), "{plain}");
+    assert!(secure.contains("AUTH PLAIN") && secure.contains("..leading dot"), "{secure}");
+}
+
+struct StaticToken;
+
+#[async_trait]
+impl TokenSource for StaticToken {
+    async fn access_token(&self) -> Result<Zeroizing<String>, ErrorCode> {
+        Ok(Zeroizing::new("ya29.token".into()))
+    }
+}
+
+/// multi-account › Tenant Microsoft 365 tắt SMTP AUTH (`5.7.139` → `SmtpAuthDisabledByTenant`).
+#[tokio::test]
+async fn m365_tenant_with_smtp_auth_disabled_yields_a_structured_error() {
+    let pki = Pki::new();
+    let acceptor = pki.acceptor(&[]);
+    let (listener, port) = listen().await;
+    let t = Transcript::default();
+    tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        write(&mut tls, "220 outlook.office365.com\r\n").await;
+        let reply = "535 5.7.139 Authentication unsuccessful, SmtpClientAuthentication is disabled for the Tenant.\r\n";
+        serve_smtp(&mut tls, "250-outlook.office365.com\r\n250 AUTH LOGIN XOAUTH2\r\n", reply, &t).await;
+    });
+    let tls = client_config(&pki.trust(), &[]).unwrap();
+    let mut smtp = SmtpClient::connect(&ep(port, Security::ImplicitTls), tls, T).await.unwrap();
+    let creds = Credentials::OAuth { user: "me@contoso.example".into(), tokens: Arc::new(StaticToken) };
+    assert_eq!(smtp.authenticate(&creds, AccountId::new()).await, Err(ErrorCode::SmtpAuthDisabledByTenant));
+}
+
+/// A rejected submission happened before commit: the outbox may retry it safely.
+#[tokio::test]
+async fn rejected_recipient_is_a_before_commit_failure() {
+    let pki = Pki::new();
+    let acceptor = pki.acceptor(&[]);
+    let (listener, port) = listen().await;
+    tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        let t = Transcript::default();
+        write(&mut tls, "220 hi\r\n").await;
+        while let Some(line) = read_line(&mut tls, &t).await {
+            let reply = match line.split(' ').next().unwrap_or_default() {
+                "EHLO" => "250-hi\r\n250 AUTH PLAIN\r\n",
+                "RCPT" => "550 5.1.1 no such user\r\n",
+                _ => "250 OK\r\n",
+            };
+            write(&mut tls, reply).await;
+        }
+    });
+    let tls = client_config(&pki.trust(), &[]).unwrap();
+    let mut smtp = SmtpClient::connect(&ep(port, Security::ImplicitTls), tls, T).await.unwrap();
+    let from = EmailAddress { name: None, addr: "me@company.example".into() };
+    let to = [EmailAddress { name: None, addr: "ghost@company.example".into() }];
+    let err = smtp.submit(&from, &to, b"Subject: x\r\n\r\nbody\r\n", None).await.unwrap_err();
+    assert_eq!(err.phase, SubmitPhase::BeforeCommit);
+}
+
+struct OneInbox(MailboxId);
+
+impl MailboxDirectory for OneInbox {
+    fn name_of(&self, id: MailboxId) -> Option<String> {
+        (id == self.0).then(|| "INBOX".to_owned())
+    }
+    fn id_of(&self, name: &str) -> Option<MailboxId> {
+        name.eq_ignore_ascii_case("INBOX").then_some(self.0)
+    }
+}
+
+/// An implicit-TLS IMAP stand-in answering one session with `select` and `extra` rules.
+async fn imap_server(pki: &Pki, select: &str, extra: Vec<support::ImapRule>) -> u16 {
+    let acceptor = pki.acceptor(&[]);
+    let (listener, port) = listen().await;
+    let mut rules = vec![
+        rule("CAPABILITY", "* CAPABILITY IMAP4rev1 AUTH=PLAIN UIDPLUS\r\n", "OK done"),
+        rule("AUTHENTICATE PLAIN", "", "OK signed in"),
+        rule("LIST", "* LIST (\\HasNoChildren) \"/\" INBOX\r\n", "OK listed"),
+        rule("SELECT", select, "OK [READ-WRITE] selected"),
+        rule("LOGOUT", "* BYE\r\n", "OK bye"),
+    ];
+    rules.extend(extra);
+    tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        write(&mut tls, "* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN] ready\r\n").await;
+        serve_imap(&mut tls, &rules, &Transcript::default()).await;
+    });
+    port
+}
+
+fn backend(pki: &Pki, port: u16, inbox: MailboxId) -> ImapSmtpBackend {
+    ImapSmtpBackend::new(ImapConfig {
+        account: AccountId::new(),
+        address: EmailAddress { name: None, addr: "me@company.example".into() },
+        imap: ep(port, Security::ImplicitTls),
+        smtp: ep(1, Security::ImplicitTls),
+        managesieve: None,
+        credentials: password(),
+        tls: client_config(&pki.trust(), &[]).unwrap(),
+        timeout: T,
+        mailboxes: Arc::new(OneInbox(inbox)),
+        clock: Arc::new(SystemClock::new()),
+    })
+}
+
+/// email-messaging › UIDVALIDITY reset: the mailbox mapping must be rebuilt.
+#[tokio::test]
+async fn uidvalidity_change_demands_a_resync_over_the_wire() {
+    let pki = Pki::new();
+    let port = imap_server(&pki, "* 3 EXISTS\r\n* OK [UIDVALIDITY 2] v\r\n* OK [UIDNEXT 4] n\r\n", vec![]).await;
+    let inbox = MailboxId::new();
+    let b = backend(&pki, port, inbox);
+    let req = ChangesRequest {
+        scope: SyncScope::Mailbox { id: inbox },
+        since: Some(SyncCursor::Imap { uidvalidity: 1, uid_next: 4, highest_modseq: None }),
+        window_start: None,
+    };
+    assert_eq!(b.fetch_changes(&req).await.unwrap(), ChangesOutcome::ResyncRequired);
+}
+
+#[tokio::test]
+async fn first_sync_fetches_metadata_and_headers() {
+    let pki = Pki::new();
+    let h1 = "Subject: Xin chao\r\nFrom: a@b.example\r\n\r\n";
+    let h2 = "Subject: Two\r\n\r\n";
+    let fetch = format!(
+        "* 1 FETCH (UID 1 FLAGS (\\Seen) RFC822.SIZE 120 INTERNALDATE \"17-Jul-2026 02:44:25 +0700\" BODY[HEADER] {{{}}}\r\n{h1})\r\n\
+         * 2 FETCH (UID 2 FLAGS () RFC822.SIZE 80 INTERNALDATE \"18-Jul-2026 02:44:25 +0700\" BODY[HEADER] {{{}}}\r\n{h2})\r\n",
+        h1.len(),
+        h2.len()
+    );
+    let port = imap_server(
+        &pki,
+        "* 2 EXISTS\r\n* OK [UIDVALIDITY 7] v\r\n* OK [UIDNEXT 3] n\r\n",
+        vec![rule("UID SEARCH", "* SEARCH 1 2\r\n", "OK searched"), ImapRuleOwned::fetch(fetch)],
+    )
+    .await;
+    let inbox = MailboxId::new();
+    let b = backend(&pki, port, inbox);
+    let req = ChangesRequest { scope: SyncScope::Mailbox { id: inbox }, since: None, window_start: None };
+    let ChangesOutcome::Changes { changes } = b.fetch_changes(&req).await.unwrap() else { panic!("expected changes") };
+    assert_eq!(changes.upserted.len(), 2);
+    assert_eq!(changes.cursor, SyncCursor::Imap { uidvalidity: 7, uid_next: 3, highest_modseq: None });
+    assert!(!changes.has_more);
+    let first = &changes.upserted[0];
+    assert_eq!(first.keywords.iter().map(|k| k.as_str()).collect::<Vec<_>>(), vec!["$seen"]);
+    assert_eq!(first.headers.as_deref(), Some(h1.as_bytes()));
+    assert_eq!(first.size, 120);
+}
+
+/// Owned-string variant of [`rule`] for generated responses.
+struct ImapRuleOwned;
+
+impl ImapRuleOwned {
+    fn fetch(untagged: String) -> support::ImapRule {
+        support::ImapRule { prefix: "UID FETCH", untagged, tagged: "OK fetched" }
+    }
+}
+

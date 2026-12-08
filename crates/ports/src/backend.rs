@@ -1,6 +1,8 @@
 //! The mail server port: one implementation per protocol family (JMAP; IMAP/SMTP), and later
 //! Microsoft Graph behind the same trait (resolved decision OQ1).
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use vietmail_core_types::{
@@ -70,6 +72,10 @@ pub struct ChangeSet {
     pub destroyed: Vec<ServerMessageRef>,
     pub cursor: SyncCursor,
     pub has_more: bool,
+    /// Servers that cannot report expunges (IMAP without QRESYNC) list every message still in
+    /// the scope instead: each locally mapped ref of the scope missing here was expunged.
+    #[serde(default)]
+    pub present: Option<Vec<ServerMessageRef>>,
 }
 
 /// Either changes, or a demand to drop the scope's mapping and resync within the window
@@ -90,6 +96,48 @@ pub enum RemoteOp {
     PatchMailboxes { target: ServerMessageRef, add: Vec<ServerMailboxRef>, remove: Vec<ServerMailboxRef> },
     Delete { target: ServerMessageRef },
     UpsertDraft { replaces: Option<ServerMessageRef>, mailbox: ServerMailboxRef, raw: Vec<u8> },
+    /// Sets and clears keywords in one atomic patch (shared-mailbox workflow), optionally only
+    /// if nobody changed the message since `guard` ([`OpOutcome::Conflict`] otherwise; JMAP
+    /// retries silently when only *other* messages changed).
+    PatchKeywords { target: ServerMessageRef, set: Vec<Keyword>, unset: Vec<Keyword>, guard: Option<ConcurrencyGuard> },
+}
+
+/// What the client last saw, for optimistic concurrency.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ConcurrencyGuard {
+    /// JMAP `Email` state (`ifInState`).
+    JmapState { state: String },
+    /// IMAP CONDSTORE mod-sequence of the message (`UNCHANGEDSINCE`).
+    ImapModseq { modseq: u64 },
+}
+
+/// A sending identity (JMAP `Identity`; IMAP accounts expose their own address only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteIdentity {
+    pub id: String,
+    pub name: String,
+    pub email: EmailAddress,
+    pub text_signature: String,
+    pub html_signature: String,
+}
+
+/// Another principal's account this user may open (JMAP Sharing).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteSharedAccount {
+    pub account_id: String,
+    pub name: String,
+    pub read_only: bool,
+}
+
+/// Why [`MailBackend::wait_for_change`] returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PushSignal {
+    /// The server announced a change: sync now.
+    Changed,
+    /// Nothing happened within the timeout.
+    Idle,
 }
 
 /// What became of a remote operation.
@@ -185,4 +233,22 @@ pub trait MailBackend: Send + Sync {
     /// Cancels a server-held scheduled submission (JMAP `undoStatus = canceled`).
     async fn cancel_submission(&self, submission_id: &str) -> Result<(), ErrorCode>;
     async fn search(&self, query: &ServerSearch, page: Page) -> Result<SearchPage, ErrorCode>;
+
+    async fn create_mailbox(&self, name: &str, parent: Option<&ServerMailboxRef>) -> Result<ServerMailboxRef, ErrorCode>;
+    /// Renames in place; returns the mailbox's (possibly new) reference.
+    async fn rename_mailbox(&self, target: &ServerMailboxRef, new_name: &str) -> Result<ServerMailboxRef, ErrorCode>;
+    /// Deletes an empty mailbox. System folders must be refused by the caller beforehand.
+    async fn delete_mailbox(&self, target: &ServerMailboxRef) -> Result<(), ErrorCode>;
+
+    async fn identities(&self) -> Result<Vec<RemoteIdentity>, ErrorCode>;
+    /// Pushes the default signature pair (`Identity/set`); `capability_missing { identities }`
+    /// where the server has no identities.
+    async fn set_signature(&self, identity_id: &str, text: &str, html: &str) -> Result<(), ErrorCode>;
+    /// Installs compiled Sieve rules as their own script, included from the active one without
+    /// replacing it; `capability_missing { sieve }` where unsupported.
+    async fn install_rules(&self, script: &str) -> Result<(), ErrorCode>;
+    /// Shared accounts the user may mount.
+    async fn shared_accounts(&self) -> Result<Vec<RemoteSharedAccount>, ErrorCode>;
+    /// Blocks until the server pushes a change (IMAP IDLE / JMAP EventSource) or `timeout`.
+    async fn wait_for_change(&self, timeout: Duration) -> Result<PushSignal, ErrorCode>;
 }

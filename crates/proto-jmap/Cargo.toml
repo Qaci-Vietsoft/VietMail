@@ -7,6 +7,10 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+vietmail-core-types.workspace = true
+vietmail-ports.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

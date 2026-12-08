@@ -12,6 +12,7 @@ vietmail-ports.workspace = true
 vietmail-link.workspace = true
 vietmail-confusables.workspace = true
 serde.workspace = true
+unicode-normalization.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

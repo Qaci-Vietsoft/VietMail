@@ -16,8 +16,9 @@ mod store;
 mod system;
 
 pub use backend::{
-    ChangeSet, ChangesOutcome, ChangesRequest, MailBackend, MailboxRights, OpOutcome, RemoteMailbox, RemoteMessage,
-    RemoteOp, SearchCriterion, SearchPage, ServerSearch, SubmitError, SubmitOutcome, SubmitPhase, SubmitRequest,
+    ChangeSet, ChangesOutcome, ChangesRequest, ConcurrencyGuard, MailBackend, MailboxRights, OpOutcome, PushSignal,
+    RemoteIdentity, RemoteMailbox, RemoteMessage, RemoteOp, RemoteSharedAccount, SearchCriterion, SearchPage,
+    ServerSearch, SubmitError, SubmitOutcome, SubmitPhase, SubmitRequest,
 };
 pub use crypto::{
     CertChainVerifier, CertMetadata, ChainFailure, ChainVerdict, KeyEncryptionAlgorithm, KeyHandle, KeyInfo,

@@ -12,6 +12,7 @@ publish = false
 # internal: declared here once a crate depends on it. Layers are enforced by `cargo xtask layers`.
 vietmail-core-types = { path = "crates/core-types" }        # L0
 vietmail-ports = { path = "crates/ports" }                  # L0
+vietmail-attachment-text = { path = "crates/attachment-text" } # L1
 vietmail-link = { path = "crates/link" }                    # L0
 vietmail-confusables = { path = "crates/confusables" }      # L0
 vietmail-model = { path = "crates/model" }                  # L1
@@ -44,6 +45,7 @@ imagesize = "0.15"       # MIT: image header sniffing (type + dimensions) withou
 unicode-security = "0.1" # TR39 confusable skeletons
 unicode-normalization = "0.1" # (MIT OR Apache-2.0) AND Unicode-3.0
 url = "2"
+miniz_oxide = "0.8"    # MIT OR Zlib OR Apache-2.0: inflate with an output limit
 roxmltree = "0.21"      # MIT OR Apache-2.0: read-only XML tree; refuses any DTD by default (no XXE)
 idna = "1"               # UTS 46 / Punycode (RFC 3492)
 base64 = "0.22"

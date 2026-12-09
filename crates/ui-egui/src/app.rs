@@ -42,7 +42,7 @@ pub enum Tag {
     Threads(AccountId, MailboxId),
     Records(AccountId, MailboxId),
     Read(MessageId),
-    Search,
+    Search(u64),
     Outbox(AccountId),
     Drafts(AccountId),
     Templates,
@@ -73,12 +73,13 @@ pub enum Tag {
     LabelNames(AccountId),
     /// The account's own templates (`Templates` folder).
     UserTemplates(AccountId),
-    ServerHits,
+    ServerHits(u64),
     /// A server hit downloaded: open it.
     ServerOpened,
     FolderMade,
     Swept,
     Invoices(MessageId),
+    Matches(MessageId, u64),
     InvoiceReport { path: std::path::PathBuf },
     Snoozed(AccountId),
     Forwarding(AccountId),
@@ -139,8 +140,11 @@ pub struct DesktopApp {
     views: HashMap<MessageId, Result<MessageView, String>>,
     files: HashMap<MessageId, Vec<AttachmentView>>,
     invoices: HashMap<MessageId, Vec<vietmail_engine::EInvoiceView>>,
+    matched_files: HashMap<MessageId, Vec<String>>,
     selected_thread: Option<vietmail_core_types::ThreadId>,
     search: String,
+    submitted_search: String,
+    search_revision: u64,
     hits: Option<Vec<MessageRecord>>,
     sort: ThreadSort,
     pinned_first: bool,
@@ -191,8 +195,11 @@ impl DesktopApp {
             views: HashMap::new(),
             files: HashMap::new(),
             invoices: HashMap::new(),
+            matched_files: HashMap::new(),
             selected_thread: None,
             search: String::new(),
+            submitted_search: String::new(),
+            search_revision: 0,
             hits: None,
             sort: ThreadSort::DateDesc,
             pinned_first: true,
@@ -286,7 +293,7 @@ impl DesktopApp {
             self.threads.clear();
             self.records.clear();
             self.open.clear();
-            self.hits = None;
+            self.clear_search_results();
             self.snoozed.clear();
             self.alerts.clear();
         }
@@ -297,7 +304,7 @@ impl DesktopApp {
         self.mailbox = Some(mailbox);
         self.open.clear();
         self.selected_thread = None;
-        self.hits = None;
+        self.clear_search_results();
         self.search.clear();
         if let Some(account) = self.account {
             self.load_mailbox(account, mailbox);
@@ -375,7 +382,7 @@ impl DesktopApp {
             {
                 self.records.extend(messages.into_iter().map(|m| (m.id, m)));
             }
-            (Tag::Search, Done::Query(QueryResult::Messages { messages })) => {
+            (Tag::Search(revision), Done::Query(QueryResult::Messages { messages })) if revision == self.search_revision => {
                 self.records.extend(messages.iter().map(|m| (m.id, m.clone())));
                 self.hits = Some(messages);
             }
@@ -385,10 +392,17 @@ impl DesktopApp {
                 if let Some(account) = self.account {
                     self.query(Tag::Files(id), Query::Attachments { account, message: id });
                     self.query(Tag::Invoices(id), Query::EInvoices { account, message: id });
+                    if self.hits.is_some() && self.open.contains(&id) {
+                        let query = self.submitted_search.clone();
+                        self.query(Tag::Matches(id, self.search_revision), Query::AttachmentMatches { account, message: id, query });
+                    }
                 }
             }
             (Tag::Invoices(id), Done::Query(QueryResult::EInvoices { invoices })) => {
                 self.invoices.insert(id, invoices);
+            }
+            (Tag::Matches(id, revision), Done::Query(QueryResult::AttachmentMatches { names })) if revision == self.search_revision => {
+                self.matched_files.insert(id, names.iter().map(|n| n.as_str().to_owned()).collect());
             }
             (Tag::InvoiceReport { path }, Done::Query(QueryResult::EInvoiceReport { text })) => match std::fs::write(&path, text) {
                 Ok(()) => self.toast(format!("Đã lưu bảng kê: {}", path.display()), false),
@@ -528,7 +542,9 @@ impl DesktopApp {
             (Tag::UserTemplates(account), Done::Query(QueryResult::Messages { messages })) if Some(account) == self.account => {
                 self.user_templates = messages;
             }
-            (Tag::ServerHits, Done::Query(QueryResult::ServerHits { hits, .. })) => self.server_hits = Some(hits),
+            (Tag::ServerHits(revision), Done::Query(QueryResult::ServerHits { hits, .. })) if revision == self.search_revision => {
+                self.server_hits = Some(hits);
+            }
             (Tag::ServerOpened, Done::Command(CommandResult::Message { message })) => {
                 if let Some(hits) = &mut self.server_hits {
                     hits.clear();
@@ -904,6 +920,7 @@ impl DesktopApp {
             shared,
             quick_steps: self.quick_steps.iter().map(|s| s.name.clone()).collect(),
             invoices: self.invoices.get(&record.id).cloned().unwrap_or_default(),
+            matched_files: if self.hits.is_some() { self.matched_files.get(&record.id).cloned().unwrap_or_default() } else { Vec::new() },
         }
     }
 
@@ -1097,24 +1114,27 @@ impl DesktopApp {
                 self.run_search();
             }
             if self.hits.is_some() && ui.small_button("✕ Bỏ tìm").clicked() {
-                self.hits = None;
-                self.server_hits = None;
+                self.clear_search_results();
                 self.search.clear();
             }
         });
     }
 
+    fn clear_search_results(&mut self) {
+        self.search_revision += 1;
+        self.submitted_search.clear();
+        self.hits = None;
+        self.server_hits = None;
+        self.matched_files.clear();
+    }
+
     fn run_search(&mut self) {
+        self.clear_search_results();
         let query = self.search.trim().to_owned();
-        match self.account {
-            Some(account) if !query.is_empty() => {
-                self.open.clear();
-                self.query(Tag::Search, Query::Search { account, query, mailbox: None });
-            }
-            _ => {
-                self.hits = None;
-                self.server_hits = None;
-            }
+        if let Some(account) = self.account && !query.is_empty() {
+            self.open.clear();
+            self.submitted_search.clone_from(&query);
+            self.query(Tag::Search(self.search_revision), Query::Search { account, query, mailbox: None });
         }
     }
 
@@ -1214,7 +1234,7 @@ impl DesktopApp {
         }
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             if let Some(hits) = &self.hits {
-                ui.label(RichText::new(format!("{} kết quả cho \"{}\"", hits.len(), self.search)).weak());
+                ui.label(RichText::new(format!("{} kết quả cho \"{}\"", hits.len(), self.submitted_search)).weak());
                 for m in hits {
                     let s = MessageSummary::of(m);
                     let selected = self.open == [m.id];
@@ -1270,8 +1290,8 @@ impl DesktopApp {
                 self.read(account, vec![id]);
             }
             if search_server {
-                let query = self.search.trim().to_owned();
-                self.query(Tag::ServerHits, Query::SearchServer { account, query, mailbox: None, page: PAGE });
+                let query = self.submitted_search.clone();
+                self.query(Tag::ServerHits(self.search_revision), Query::SearchServer { account, query, mailbox: None, page: PAGE });
             }
             if let Some(hit) = fetch_hit {
                 self.command(Tag::ServerOpened, Command::OpenServerHit { account, hit });

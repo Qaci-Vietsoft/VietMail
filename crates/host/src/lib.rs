@@ -139,6 +139,7 @@ impl Host {
                 calendar_bridge: None,
                 suite_launcher: Some(suite_launcher),
                 attachment_writer,
+                attachment_text: Some(Arc::new(vietmail_attachment_text::Extractor)),
             },
             EngineConfig { background, attachment_open_dir: Some(open_dir), ..EngineConfig::default() },
         )?;

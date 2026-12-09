@@ -456,6 +456,9 @@ pub enum Query {
     Attachments { account: AccountId, message: MessageId },
     /// The XML e-invoices attached to a message (stored, unencrypted messages only).
     EInvoices { account: AccountId, message: MessageId },
+    /// The attachments of a message whose name or text holds every word of a search `query`
+    /// (stored, unencrypted messages only).
+    AttachmentMatches { account: AccountId, message: MessageId, query: String },
     /// The summary table (bảng kê) of the invoices attached to `messages`.
     EInvoiceReport { account: AccountId, messages: Vec<MessageId>, format: ReportFormat },
     /// The account's filter rules as last saved ([`Command::SaveRules`]).
@@ -569,6 +572,7 @@ pub enum QueryResult {
     MessageText { text: Option<String> },
     Attachments { attachments: Vec<AttachmentView> },
     EInvoices { invoices: Vec<EInvoiceView> },
+    AttachmentMatches { names: Vec<SafeFileName> },
     EInvoiceReport { text: String },
     Rules { rules: Vec<Rule> },
     Snoozed { items: Vec<SnoozedView> },

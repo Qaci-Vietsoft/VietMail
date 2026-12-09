@@ -22,6 +22,7 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [dev-dependencies]
+vietmail-attachment-text.workspace = true
 pgp.workspace = true
 rsa.workspace = true
 sha2 = { workspace = true, features = ["oid"] }

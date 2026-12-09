@@ -876,6 +876,7 @@ pub struct Adapters {
     pub calendar_bridge: Option<Arc<dyn CalendarBridge>>,
     pub suite_launcher: Option<Arc<dyn SuiteAppLauncher>>,
     pub attachment_writer: Option<Arc<dyn AttachmentFileWriter>>,
+    pub attachment_text: Option<Arc<dyn vietmail_ports::AttachmentTextExtractor>>,
 }
 
 impl Harness {
@@ -939,6 +940,7 @@ impl Harness {
                 calendar_bridge: adapters.calendar_bridge.clone(),
                 suite_launcher: adapters.suite_launcher.clone(),
                 attachment_writer: adapters.attachment_writer.clone(),
+                attachment_text: adapters.attachment_text.clone(),
             },
             config,
         )

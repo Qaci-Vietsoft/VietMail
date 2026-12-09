@@ -95,7 +95,7 @@ Quy tắc Frontend phải tôn trọng:
 | `e_invoices {account, message}` | `e_invoices {invoices: [{index, name, summary?, error?}]}` | Tệp `.xml` đính kèm đọc như hóa đơn điện tử (TT78/NĐ123); thư mã hóa hoặc chưa tải thân: rỗng |
 | `e_invoice_report {account, messages, format: csv\|json}` | `e_invoice_report {text}` | Bảng kê các hóa đơn đọc được; CSV có BOM UTF-8, ô bắt đầu bằng `= + - @` được vô hiệu hóa công thức |
 | `message`, `draft`, `drafts`, `outbox`, `signatures`, `templates`, `label_names` | tương ứng | |
-| `search {account, query, mailbox}` | `messages` | Offline, không dấu (`bao cao` khớp `báo cáo`); toán tử `from:` `to:` `subject:` `has:attachment` `is:unread` `after:` `before:` |
+| `search {account, query, mailbox}` | `messages` | Offline, không dấu (`bao cao` khớp `báo cáo`), gồm nội dung tệp đính kèm TXT/PDF/DOCX/XLSX đã tải; toán tử `from:` `to:` `subject:` `filename:` `has:attachment` `is:unread` `after:` `before:` |
 | `search_server {…, page}` | `server_hits` | Phần server tìm thêm, trừ kết quả đã có cục bộ |
 | `security_policy {account}` | `security_policy` | |
 | `student_templates` | `student_templates` | 4 mẫu thư sinh viên dựng sẵn |
@@ -107,6 +107,7 @@ Quy tắc Frontend phải tôn trọng:
 | `auto_reply {account}` | `auto_reply {reply, available}` | `reply` là bản đã lưu lần cuối; `available` theo `vacation_sieve` |
 | `forwarding_alerts {account}` | `forwarding_alerts {alerts: [{target_address, source, detected_at}]}` | Các chuyển tiếp ra ngoài chưa được xác nhận |
 | `attachments {account, message}` | `attachments` (`AttachmentView`: `index`, `name`, `size`, `content_type`, `blocked`, `suite_app`) | Rỗng khi chưa tải thân thư hoặc thư mã hóa. `suite_app` chỉ có khi tệp an toàn và đúng định dạng |
+| `attachment_matches {account, message, query}` | `attachment_matches {names: [SafeFileName]}` | Tên tệp khớp để hiển thị cạnh kết quả tìm kiếm. Mỗi tệp phải khớp mọi từ khóa tự do và điều kiện `filename:`; rỗng khi chưa tải thân thư, thư mã hóa hoặc truy vấn chỉ có bộ lọc thư |
 
 ## 5. DomainEvent
 
@@ -187,5 +188,9 @@ Hàng rào an toàn (kiểm thử trong `apps/vietmail-mcp/src/tests.rs`):
 ## 10. Composition root (`crates/host`)
 
 `Host::open(HostOptions)` mở kho, dựng engine, nối mọi tài khoản trong `servers.json`; `add_account` lưu mật khẩu vào `SecretStore`, ghi cấu hình rồi kết nối (lỗi thì không giữ lại gì); `remove_account` xóa bí mật và cấu hình. `HostOptions::windows(data_dir, background)` chọn Credential Manager, CNG/CryptoAPI và `gpg-agent` (nếu Gpg4win đang chạy). Frontend desktop nên dùng cùng `Host` để không lặp phần nối.
+
+Tìm kiếm trong tệp đính kèm dùng port `vietmail_ports::AttachmentTextExtractor::extract(source, data, budget)` trả `Result<String, ErrorCode>`. `TextSource` gồm `PlainText`, `Pdf`, `Docx`, `Xlsx`. `Host` nối bộ trích xuất mặc định qua `EngineDeps.attachment_text`; khi thiếu adapter, tìm kiếm vẫn khớp theo tên tệp.
+
+Engine chỉ trích xuất tệp an toàn từ thư không mã hóa đã tải thân. Mỗi tệp tối đa 10 MiB, với ngân sách trích xuất 500 ms, giới hạn giải nén 16 MiB và tối đa 256 Ki ký tự đầu ra. Lỗi `limit_exceeded {text_extraction}` hoặc `invalid_input {attachment_text}` khiến engine bỏ qua nội dung tệp. Chỉ mục lấy tối đa 2 MiB văn bản đính kèm mỗi thư. Văn bản trích xuất và chỉ mục được giữ trong bộ nhớ.
 
 Bộ VietSoft Suite: `suite-apps.json` cạnh kho dữ liệu ánh xạ ứng dụng → đường dẫn tuyệt đối tới `.exe` (`{"viet_word": "C:\\…\\VietWord.exe", "viet_cell": …, "viet_slide": …, "viet_pdf": …}`), do bộ cài VietSoft ghi; thiếu mục hoặc tệp không tồn tại = chưa cài. Tệp mở bằng ứng dụng Suite được chép (kèm `Zone.Identifier`, `ZoneId=3`) vào `open-attachments/` trong thư mục dữ liệu. Chưa có cầu nối `VietCalendar` (hợp đồng thuộc spike 0.5): phản hồi lời mời vẫn gửi, `calendar` trả `missing`.

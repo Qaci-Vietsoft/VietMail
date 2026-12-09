@@ -27,6 +27,27 @@ pub struct Query {
     pub terms: Vec<Term>,
 }
 
+impl Query {
+    /// Whether one attachment matches all free-text and attachment-specific terms.
+    #[must_use]
+    pub fn matches_attachment(&self, name: &str, text: &str) -> bool {
+        let names = tokenize(name);
+        let tokens = tokenize(text);
+        let mut terms = self
+            .terms
+            .iter()
+            .filter_map(|term| match term {
+                Term::Text(words) => Some((words, names.as_slice(), tokens.as_slice())),
+                Term::In(Field::Attachment, words) => Some((words, names.as_slice(), &[][..])),
+                Term::In(Field::AttachmentText, words) => Some((words, &[][..], tokens.as_slice())),
+                _ => None,
+            })
+            .peekable();
+        terms.peek().is_some()
+            && terms.all(|(words, name, text)| words.iter().all(|word| name.iter().chain(text).any(|t| t.starts_with(word.as_str()))))
+    }
+}
+
 /// Parses user input. `utc_offset_minutes` is the user's time zone, so `after:2026-11-01`
 /// means local midnight (UTC+7 in Vietnam: `420`).
 ///

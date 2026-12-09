@@ -346,6 +346,9 @@ pub enum LimitKind {
     CalendarSize,
     /// An invoice XML file over 2 MiB, or elements nested more than 32 deep.
     EInvoiceSize,
+    /// An attachment over 10 MiB, or its text extraction over 500 ms or its decompression
+    /// limits.
+    TextExtraction,
 }
 
 /// The kind of entity that was not found.
@@ -382,6 +385,8 @@ pub enum InputField {
     AutoReply,
     /// A Quick Step (name, action order) or a Sweep (sender, mode).
     QuickStep,
+    /// An attachment whose text cannot be read (malformed, encrypted, password-protected).
+    AttachmentText,
     /// An XML file that is not a readable invoice (malformed, a DTD, missing required fields).
     EInvoice,
     /// A URL to open (only `http`/`https` without embedded credentials).

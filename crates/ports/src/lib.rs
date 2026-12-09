@@ -24,7 +24,8 @@ pub use backend::{
     ServerSearch, SieveScriptText, SubmitError, SubmitOutcome, SubmitPhase, SubmitRequest,
 };
 pub use compose::{
-    CloudAttachmentUploader, CloudFile, LOCALE_VI_VN, SharedLink, SpellChecker, SpellDiagnostic, SpellTier, TextSpan,
+    AttachmentTextExtractor, CloudAttachmentUploader, CloudFile, LOCALE_VI_VN, SharedLink, SpellChecker, SpellDiagnostic,
+    SpellTier, TextSource, TextSpan,
 };
 pub use crypto::{
     CertChainVerifier, CertMetadata, ChainFailure, ChainVerdict, KeyEncryptionAlgorithm, KeyHandle, KeyInfo,

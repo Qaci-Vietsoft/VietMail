@@ -26,6 +26,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("vietmail-model", Class::Layer(1)),
     ("vietmail-html-blocks", Class::Layer(1)),
     ("vietmail-search-index", Class::Layer(1)),
+    ("vietmail-attachment-text", Class::Layer(1)),
     ("vietmail-mime-codec", Class::Layer(2)),
     ("vietmail-smime", Class::Layer(2)),
     ("vietmail-openpgp", Class::Layer(2)),

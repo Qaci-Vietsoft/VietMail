@@ -5615,6 +5615,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
+name = "vietmail-attachment-text"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide 0.8.9",
+ "roxmltree",
+ "vietmail-core-types",
+ "vietmail-ports",
+]
+
+[[package]]
 name = "vietmail-cli"
 version = "0.1.0"
 dependencies = [
@@ -5662,6 +5672,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "vietmail-attachment-text",
  "vietmail-core-types",
  "vietmail-html-blocks",
  "vietmail-link",
@@ -5684,6 +5695,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "vietmail-attachment-text",
  "vietmail-core-types",
  "vietmail-engine",
  "vietmail-host",

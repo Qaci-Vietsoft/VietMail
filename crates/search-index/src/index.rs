@@ -9,6 +9,8 @@ use crate::{Field, tokenize};
 
 /// Body text beyond this many bytes is not indexed (bounds memory per message).
 const MAX_INDEXED_BODY_BYTES: usize = 1024 * 1024;
+/// Attachment text beyond this many bytes per message is not indexed.
+const MAX_INDEXED_ATTACHMENT_TEXT_BYTES: usize = 2 * 1024 * 1024;
 
 /// What the index learns about one message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +25,8 @@ pub struct IndexDocument {
     /// Plain-text body (the HTML part already reduced to text by the caller).
     pub body: Option<String>,
     pub attachment_names: Vec<String>,
+    /// The text read from the attachments (never for an encrypted message).
+    pub attachment_text: Vec<String>,
     pub has_attachment: bool,
     pub received_at: UtcTimestamp,
     pub unread: bool,
@@ -88,6 +92,12 @@ impl SearchIndex {
             }
             for name in &doc.attachment_names {
                 add(name, Field::Attachment);
+            }
+            let mut left = MAX_INDEXED_ATTACHMENT_TEXT_BYTES;
+            for text in &doc.attachment_text {
+                let part = truncate_to_char_boundary(text, left);
+                add(part, Field::AttachmentText);
+                left -= part.len();
             }
         }
         for (word, mask) in &fields {
@@ -213,6 +223,7 @@ mod tests {
             cc: vec![],
             body: Some(body.into()),
             attachment_names: vec![],
+            attachment_text: vec![],
             has_attachment: false,
             received_at: UtcTimestamp::from_millis(0),
             unread: false,
@@ -333,5 +344,22 @@ mod tests {
                 prop_assert_eq!(ix.search(&q, None), vec![d.id]);
             }
         }
+    }
+
+    #[test]
+    fn attachment_text_is_searchable_unless_encrypted() {
+        let mut index = SearchIndex::new();
+        let clear = IndexDocument { attachment_text: vec!["Quyết định cấp học bổng học kỳ 2".into()], ..doc("Thông báo", "pdt@uni.example", "") };
+        let secret = IndexDocument { encrypted: true, ..clear.clone() };
+        let secret = IndexDocument { id: MessageId::new(), ..secret };
+        index.upsert(&clear);
+        index.upsert(&secret);
+        assert_eq!(index.search(&parse_query("hoc bong", 0), None), vec![clear.id]);
+        assert!(index.search(&parse_query("filename:hoc", 0), None).is_empty());
+        let q = parse_query("\"hoc bong\" is:unread", 0);
+        assert!(q.matches_attachment("quyet_dinh.pdf", "Quyết định cấp học bổng"));
+        assert!(!q.matches_attachment("bao_cao.docx", "Báo cáo"));
+        assert!(!parse_query("is:unread", 0).matches_attachment("ghi_chu.txt", "bất kỳ"));
+        assert!(!parse_query("filename:hoc", 0).matches_attachment("quyet_dinh.pdf", "học bổng"));
     }
 }

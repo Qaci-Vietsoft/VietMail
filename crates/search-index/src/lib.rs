@@ -28,7 +28,10 @@ pub enum Field {
     To,
     Cc,
     Body,
+    /// Attachment file names.
     Attachment,
+    /// The text inside attachments (TXT, PDF, DOCX, XLSX).
+    AttachmentText,
 }
 
 impl Field {
@@ -41,6 +44,7 @@ impl Field {
             Self::Cc => 1 << 3,
             Self::Body => 1 << 4,
             Self::Attachment => 1 << 5,
+            Self::AttachmentText => 1 << 6,
         }
     }
 }

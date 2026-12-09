@@ -1,24 +1,119 @@
 //! Offline search and server-side expansion (email-search spec).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
 
-use vietmail_core_types::{AccountId, ErrorCode, Keyword, MailboxId, MessageId, ServerMessageRef};
-use vietmail_mime_codec::{ParseLimits, ParsedMessage};
-use vietmail_ports::{MessageRecord, Page, RemoteMessage, SearchCriterion, ServerSearch, StoreMutation};
+use vietmail_core_types::{AccountId, ErrorCode, Keyword, MailboxId, MessageId, SafeFileName, ServerMessageRef};
+use vietmail_link::ContentKind;
+use vietmail_mime_codec::{AttachmentPart, ParseLimits, ParsedMessage};
+use vietmail_ports::{BlobRef, MessageRecord, Page, RemoteMessage, SearchCriterion, ServerSearch, StoreMutation, TextSource};
 use vietmail_search_index::{Field, IndexDocument, Query, SearchIndex, Term, parse_query};
 
 use crate::api::{CommandResult, QueryResult};
 use crate::core::{Core, lock};
 use crate::messages::{attach_body, record_from_remote};
 
+/// Largest attachment whose text is read.
+const MAX_TEXT_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+/// How long reading one attachment's text may take.
+const TEXT_BUDGET: Duration = Duration::from_millis(500);
+/// Attachment text kept in memory at most; past it the cache starts over.
+const MAX_CACHED_TEXT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Extracted text keyed by position in the parsed attachments.
+type AttachmentTexts = Arc<Vec<(usize, String)>>;
+
+/// Attachment text already read, by message body, so re-indexing a message after a flag change
+/// does not read its PDFs again. Memory only: extracted text never reaches the disk.
+#[derive(Default)]
+pub(crate) struct TextCache {
+    entries: HashMap<BlobRef, AttachmentTexts>,
+    bytes: usize,
+}
+
+/// Which reader an attachment's text needs, from its name and confirmed by its first bytes:
+/// `None` for any other kind, a disguised file (an executable or HTML named `.pdf` / `.txt`) or
+/// one over 10 MiB.
+pub(crate) fn text_source(name: &str, data: &[u8]) -> Option<TextSource> {
+    if data.len() > MAX_TEXT_ATTACHMENT_BYTES {
+        return None;
+    }
+    let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
+    let source = match (ext.as_str(), vietmail_link::sniff(data)) {
+        ("txt" | "csv" | "log" | "md", ContentKind::Unknown) => Some(TextSource::PlainText),
+        ("pdf", ContentKind::Pdf) => Some(TextSource::Pdf),
+        ("docx", ContentKind::Zip) => Some(TextSource::Docx),
+        ("xlsx", ContentKind::Zip) => Some(TextSource::Xlsx),
+        _ => None,
+    }?;
+    vietmail_link::ensure_safe_to_open(name, data).ok()?;
+    Some(source)
+}
+
 impl Core {
+    /// The text of the readable attachments of a clear message body. A file that is damaged,
+    /// password-protected, too big or too slow to read is left out.
+    fn attachment_texts(&self, body: &BlobRef, parts: &[AttachmentPart]) -> AttachmentTexts {
+        let Some(extractor) = &self.attachment_text else { return Arc::default() };
+        if let Ok(cache) = lock(&self.text_cache)
+            && let Some(hit) = cache.entries.get(body)
+        {
+            return Arc::clone(hit);
+        }
+        let texts: Vec<_> = parts
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| !a.inline)
+            .filter_map(|(index, a)| {
+                let name = SafeFileName::sanitize(a.filename.as_deref()?);
+                let source = text_source(name.as_str(), &a.data)?;
+                let text = extractor.extract(source, &a.data, TEXT_BUDGET).ok()?;
+                (!text.trim().is_empty()).then_some((index, text))
+            })
+            .collect();
+        let texts = Arc::new(texts);
+        if let Ok(mut cache) = lock(&self.text_cache) {
+            let size: usize = texts.iter().map(|(_, t)| t.len()).sum();
+            if cache.bytes.saturating_add(size) > MAX_CACHED_TEXT_BYTES {
+                *cache = TextCache::default();
+            }
+            cache.bytes = cache.bytes.saturating_add(size);
+            cache.entries.insert(body.clone(), Arc::clone(&texts));
+        }
+        texts
+    }
+
+    /// The attachments of a message whose name or text holds every word of `input`.
+    pub(crate) fn query_attachment_matches(&self, account: AccountId, message: MessageId, input: &str) -> Result<QueryResult, ErrorCode> {
+        let query = parse_query(input, self.config.utc_offset_minutes);
+        let m = self.message(account, message)?;
+        let mut names = Vec::new();
+        if let (Some(parsed), Some(body)) = (self.clear_body(account, &m), &m.body) {
+            let texts = self.attachment_texts(body, &parsed.attachments);
+            for (index, a) in parsed.attachments.iter().enumerate().filter(|(_, a)| !a.inline) {
+                let Some(raw_name) = a.filename.as_deref() else { continue };
+                let name = SafeFileName::sanitize(raw_name);
+                let text = texts.binary_search_by_key(&index, |(part, _)| *part).ok().and_then(|i| texts.get(i));
+                if query.matches_attachment(raw_name, text.map_or("", |(_, text)| text)) && !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        Ok(QueryResult::AttachmentMatches { names })
+    }
+
     /// What the index learns about a message. Encrypted messages: headers only (never the
     /// decrypted text, which never reaches the disk either).
     fn index_document(&self, account: AccountId, m: &MessageRecord) -> IndexDocument {
         let mut body = None;
         let mut attachment_names = Vec::new();
+        let mut attachment_text = Vec::new();
         if let Some(parsed) = self.clear_body(account, m) {
             body = body_text(&parsed);
+            if let Some(blob) = &m.body {
+                attachment_text = self.attachment_texts(blob, &parsed.attachments).iter().map(|(_, t)| t.clone()).collect();
+            }
             attachment_names = parsed.attachments.into_iter().filter(|a| !a.inline).filter_map(|a| a.filename).collect();
         }
         let unread = Keyword::new(Keyword::SEEN).is_ok_and(|seen| !m.keywords.contains(&seen));
@@ -31,6 +126,7 @@ impl Core {
             cc: m.cc.clone(),
             body,
             attachment_names,
+            attachment_text,
             has_attachment: m.has_attachment,
             received_at: m.received_at,
             unread,
@@ -45,6 +141,9 @@ impl Core {
             return None;
         }
         let raw = self.read_blob(account, m.body.as_ref()?).ok()?;
+        if crate::crypto::encrypted_protocol(&raw).is_some() {
+            return None;
+        }
         vietmail_mime_codec::parse(&raw, &ParseLimits::default()).ok()
     }
 
@@ -202,4 +301,32 @@ fn criteria(query: &Query) -> Vec<SearchCriterion> {
             Term::Before(t) => Some(SearchCriterion::Before(*t)),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_files_whose_bytes_match_their_name_are_read() {
+        assert_eq!(text_source("quyet_dinh.PDF", b"%PDF-1.7 ..."), Some(TextSource::Pdf));
+        assert_eq!(text_source("bang.xlsx", b"PK\x03\x04...."), Some(TextSource::Xlsx));
+        assert_eq!(text_source("ghi_chu.txt", "Lịch thi".as_bytes()), Some(TextSource::PlainText));
+        assert_eq!(text_source("hoa_don.pdf", b"MZ\x90\x00"), None);
+        assert_eq!(text_source("trang.txt", b"<html><script>x</script>"), None);
+        assert_eq!(text_source("anh.png", b"\x89PNG\r\n\x1a\n"), None);
+        assert_eq!(text_source("khong_duoi", b"text"), None);
+        assert_eq!(text_source("lon.txt", &vec![b'a'; MAX_TEXT_ATTACHMENT_BYTES + 1]), None);
+    }
+
+    #[test]
+    fn office_packages_with_macros_are_skipped() {
+        let mut header = b"PK\x03\x04".to_vec();
+        let name = b"word/vbaProject.bin";
+        header.resize(26, 0);
+        header.extend(u16::try_from(name.len()).unwrap_or_default().to_le_bytes());
+        header.extend([0; 2]);
+        header.extend(name);
+        assert_eq!(text_source("macro.docx", &header), None);
+    }
 }

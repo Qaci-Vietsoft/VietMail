@@ -12,6 +12,7 @@ vietmail-ports.workspace = true
 vietmail-storage.workspace = true
 vietmail-net.workspace = true
 vietmail-engine.workspace = true
+vietmail-attachment-text.workspace = true
 vietmail-platform-win.workspace = true
 vietmail-mime-codec = { workspace = true, optional = true }
 serde.workspace = true

@@ -74,3 +74,25 @@ pub trait CloudAttachmentUploader: Send + Sync {
     /// account has no storage.
     async fn upload(&self, account: AccountId, file: CloudFile) -> Result<SharedLink, ErrorCode>;
 }
+
+/// The kinds of attachment whose text can be indexed for search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextSource {
+    PlainText,
+    Pdf,
+    Docx,
+    Xlsx,
+}
+
+/// Reads the text of an attachment for the offline search index. The text stays in memory;
+/// it is never written to disk.
+pub trait AttachmentTextExtractor: Send + Sync {
+    /// The text of `data`, stopping when `budget` runs out.
+    ///
+    /// # Errors
+    /// `limit_exceeded { text_extraction }` past the time, size or decompression limits;
+    /// `invalid_input { attachment_text }` for an unreadable, encrypted or password-protected
+    /// file.
+    fn extract(&self, source: TextSource, data: &[u8], budget: std::time::Duration) -> Result<String, ErrorCode>;
+}

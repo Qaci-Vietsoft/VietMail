@@ -1,0 +1,16 @@
+[package]
+name = "vietmail-attachment-text"
+description = "Text of TXT, PDF, DOCX and XLSX attachments for the offline search index, with hard size and time limits."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+vietmail-core-types.workspace = true
+vietmail-ports.workspace = true
+miniz_oxide.workspace = true
+roxmltree.workspace = true
+
+[lints]
+workspace = true

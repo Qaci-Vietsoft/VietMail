@@ -157,6 +157,8 @@ pub struct ReadContext {
     pub quick_steps: Vec<String>,
     /// The XML attachments read as invoices.
     pub invoices: Vec<vietmail_engine::EInvoiceView>,
+    /// Attachments whose name or text matched the current search.
+    pub matched_files: Vec<String>,
 }
 
 const DANGER: Color32 = Color32::from_rgb(190, 40, 40);
@@ -368,6 +370,9 @@ pub fn message(
                         ask(ReadIntent::ReadReceipt { send: false });
                     }
                 });
+            }
+            if !context.matched_files.is_empty() {
+                ui.label(RichText::new(format!("🔎 Khớp trong tệp đính kèm: {}", context.matched_files.join(", "))).strong());
             }
             for inv in &context.invoices {
                 invoice_card(ui, inv);

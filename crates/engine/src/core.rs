@@ -11,7 +11,7 @@ use vietmail_core_types::{
     UtcTimestamp,
 };
 use vietmail_ports::{
-    AttachmentFileWriter, BlobRef, CalendarBridge, Clock, CloudAttachmentUploader, MailBackend, MailStore,
+    AttachmentFileWriter, AttachmentTextExtractor, BlobRef, CalendarBridge, Clock, CloudAttachmentUploader, MailBackend, MailStore,
     MailboxRecord, MailboxRights, MessageRecord, Notification, NotificationKind, Notifier, Page, PrintService,
     SecretStore, SpellChecker, StoreMutation, SuiteAppLauncher, UnsubscribeClient,
 };
@@ -45,6 +45,9 @@ pub struct EngineDeps {
     pub suite_launcher: Option<Arc<dyn SuiteAppLauncher>>,
     /// Writes attachments to disk with Mark-of-the-Web (saving, and opening in a Suite app).
     pub attachment_writer: Option<Arc<dyn AttachmentFileWriter>>,
+    /// Reads TXT / PDF / DOCX / XLSX attachments for search; without it only their names are
+    /// searchable.
+    pub attachment_text: Option<Arc<dyn AttachmentTextExtractor>>,
 }
 
 /// Tunables.
@@ -114,6 +117,9 @@ pub(crate) struct Core {
     pub calendar_bridge: Option<Arc<dyn CalendarBridge>>,
     pub suite_launcher: Option<Arc<dyn SuiteAppLauncher>>,
     pub attachment_writer: Option<Arc<dyn AttachmentFileWriter>>,
+    pub attachment_text: Option<Arc<dyn AttachmentTextExtractor>>,
+    /// Attachment text already read (memory only).
+    pub text_cache: Mutex<crate::search::TextCache>,
     pub config: EngineConfig,
     pub events: broadcast::Sender<DomainEvent>,
     pub accounts: Mutex<HashMap<AccountId, AccountRuntime>>,

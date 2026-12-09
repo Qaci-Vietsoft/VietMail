@@ -11,5 +11,7 @@ pub mod app;
 pub mod bridge;
 pub mod compose;
 pub mod reading;
+pub mod rich;
 pub mod sample;
+pub mod settings;
 pub mod texts;

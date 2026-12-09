@@ -1,7 +1,11 @@
 //! `vietmail-desktop`: opens the data directory (seeding the sample mailbox on first run),
 //! starts the engine with background sync, and shows the window.
 //!
-//! `vietmail-desktop [--data-dir <dir>]`; the default is `%LOCALAPPDATA%\VietMail`.
+//! `vietmail-desktop [--data-dir <dir>] [--renderer glow|wgpu]`; the default data directory is
+//! `%LOCALAPPDATA%\VietMail`. The renderer can also be set with `VIETMAIL_RENDERER`.
+//!
+//! Renderer: `wgpu` (when built with the `wgpu` feature) if a GPU adapter is found and the session
+//! is not Remote Desktop; otherwise `glow` (OpenGL), which also runs on VMs and over RDP.
 #![forbid(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -12,16 +16,47 @@ use std::sync::Arc;
 use vietmail_host::{Host, HostOptions, default_data_dir};
 use vietmail_ui_egui::{app, sample, texts};
 
-fn data_dir() -> PathBuf {
+/// The value after `--<name>` on the command line.
+fn arg(name: &str) -> Option<String> {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
-        if arg == "--data-dir"
-            && let Some(dir) = args.next()
-        {
-            return PathBuf::from(dir);
+        if arg == name {
+            return args.next();
         }
     }
-    default_data_dir()
+    None
+}
+
+fn data_dir() -> PathBuf {
+    arg("--data-dir").map_or_else(default_data_dir, PathBuf::from)
+}
+
+/// A Remote Desktop session (`SESSIONNAME` is `RDP-Tcp#n` there, `Console` locally).
+fn remote_desktop() -> bool {
+    std::env::var("SESSIONNAME").is_ok_and(|s| s.to_ascii_uppercase().starts_with("RDP-"))
+}
+
+#[cfg(feature = "wgpu")]
+fn gpu_adapter(runtime: &tokio::runtime::Runtime) -> bool {
+    use eframe::wgpu;
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    runtime.block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).is_ok()
+}
+
+fn renderer(runtime: &tokio::runtime::Runtime) -> eframe::Renderer {
+    let asked = arg("--renderer").or_else(|| std::env::var("VIETMAIL_RENDERER").ok()).map(|r| r.to_ascii_lowercase());
+    if asked.as_deref() == Some("glow") || remote_desktop() {
+        return eframe::Renderer::Glow;
+    }
+    #[cfg(feature = "wgpu")]
+    if gpu_adapter(runtime) {
+        return eframe::Renderer::Wgpu;
+    }
+    let _ = runtime;
+    if asked.as_deref() == Some("wgpu") {
+        eprintln!("vietmail-desktop: wgpu unavailable (no GPU adapter or not built with it); using glow");
+    }
+    eframe::Renderer::Glow
 }
 
 #[cfg(windows)]
@@ -73,6 +108,7 @@ fn main() -> ExitCode {
         notes.push(format!("Tài khoản {account} chưa kết nối được: {}", texts::error(e)));
     }
     let native = eframe::NativeOptions {
+        renderer: renderer(&runtime),
         viewport: eframe::egui::ViewportBuilder::default().with_title("VietMail").with_inner_size([1280.0, 800.0]),
         ..Default::default()
     };

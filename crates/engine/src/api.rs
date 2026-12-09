@@ -412,6 +412,8 @@ pub enum Query {
     /// The files attached to a stored message, with what opening each would do. Empty when its
     /// body is not downloaded or the message is encrypted.
     Attachments { account: AccountId, message: MessageId },
+    /// The account's filter rules as last saved ([`Command::SaveRules`]).
+    Rules { account: AccountId },
 }
 
 /// A built-in template, for the template picker.
@@ -489,6 +491,7 @@ pub enum QueryResult {
     Salutation { missing: Vec<SalutationPart> },
     MessageText { text: Option<String> },
     Attachments { attachments: Vec<AttachmentView> },
+    Rules { rules: Vec<Rule> },
 }
 
 /// One account with its live status.

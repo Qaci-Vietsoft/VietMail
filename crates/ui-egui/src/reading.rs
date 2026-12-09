@@ -7,7 +7,7 @@
 
 use eframe::egui::{self, Color32, RichText, Ui};
 use vietmail_core_types::{
-    DisplayBlock, EmailAddress, ImageSource, ImageState, Inline, ItipMethod, Keyword, MessageId, RsvpResponse, UtcTimestamp,
+    DisplayBlock, EmailAddress, ImageSource, ImageState, Inline, ItipMethod, Keyword, MailboxId, MessageId, PhishingWarning, RsvpResponse, UtcTimestamp,
     dangerous_extension,
 };
 use vietmail_engine::{AttachmentView, InvitationApproval, InvitationView, MessageView, UnsubscribeOption};
@@ -81,6 +81,26 @@ pub enum ReadIntent {
     SaveFile { index: u32 },
     /// Open attachment `index` in its VietSoft Suite application.
     OpenFile { index: u32 },
+    /// Print on a printer (the engine's print service).
+    PrintDevice,
+    MoveTo { mailbox: MailboxId },
+    AddLabel { label: String },
+    RemoveLabel { label: String },
+    /// Shared mailbox work status (`None` clears it); `assign_me` takes the message.
+    Workflow { status: Option<String>, assign_me: bool },
+}
+
+/// What the reading pane needs besides the message: where it can go and how it is labelled.
+#[derive(Debug, Clone, Default)]
+pub struct ReadContext {
+    /// Folders the message may move to.
+    pub folders: Vec<(MailboxId, String)>,
+    /// Every label name of the account.
+    pub known_labels: Vec<String>,
+    /// The labels on this message.
+    pub labels: Vec<String>,
+    /// The account is a shared mailbox: show the work status menu.
+    pub shared: bool,
 }
 
 const DANGER: Color32 = Color32::from_rgb(190, 40, 40);
@@ -92,6 +112,7 @@ pub fn message(
     summary: &MessageSummary,
     view: Option<&Result<MessageView, String>>,
     files: Option<&Vec<AttachmentView>>,
+    context: &ReadContext,
 ) -> Option<(MessageId, ReadIntent)> {
     let mut intent = None;
     let mut ask = |i: ReadIntent| intent = Some((summary.id, i));
@@ -108,6 +129,15 @@ pub fn message(
     });
     if !summary.to.is_empty() {
         ui.label(RichText::new(format!("Đến: {}", summary.to)).weak());
+    }
+    if !context.labels.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            for label in &context.labels {
+                if ui.small_button(format!("🏷 {label} ✕")).on_hover_text("Bỏ nhãn").clicked() {
+                    ask(ReadIntent::RemoveLabel { label: label.clone() });
+                }
+            }
+        });
     }
     ui.horizontal_wrapped(|ui| {
         if ui.button("↩ Trả lời").clicked() {
@@ -143,8 +173,53 @@ pub fn message(
                 ask(ReadIntent::ReportPhishing);
             }
         });
-        if ui.button("🖨 In / xuất HTML").clicked() {
-            ask(ReadIntent::Print);
+        ui.menu_button("🖨 In", |ui| {
+            if ui.button("Xuất bản in HTML…").clicked() {
+                ask(ReadIntent::Print);
+            }
+            if ui.button("In ra máy in").clicked() {
+                ask(ReadIntent::PrintDevice);
+            }
+        });
+        ui.menu_button("📁 Chuyển tới", |ui| {
+            for (id, name) in &context.folders {
+                if ui.button(name).clicked() {
+                    ask(ReadIntent::MoveTo { mailbox: *id });
+                }
+            }
+        });
+        ui.menu_button("🏷 Nhãn", |ui| {
+            for label in context.known_labels.iter().filter(|l| !context.labels.contains(l)) {
+                if ui.button(label).clicked() {
+                    ask(ReadIntent::AddLabel { label: label.clone() });
+                }
+            }
+            ui.separator();
+            let id = ui.make_persistent_id(("new-label", summary.id));
+            let mut text = ui.data_mut(|d| d.get_temp::<String>(id).unwrap_or_default());
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut text).hint_text("Nhãn mới").desired_width(120.0));
+                if ui.button("Gắn").clicked() && !text.trim().is_empty() {
+                    ask(ReadIntent::AddLabel { label: text.trim().to_owned() });
+                    text.clear();
+                }
+            });
+            ui.data_mut(|d| d.insert_temp(id, text));
+        });
+        if context.shared {
+            ui.menu_button("👥 Trạng thái", |ui| {
+                for (status, word) in [("open", "Mới"), ("pending", "Đang xử lý"), ("done", "Đã xong")] {
+                    if ui.button(word).clicked() {
+                        ask(ReadIntent::Workflow { status: Some(status.into()), assign_me: false });
+                    }
+                }
+                if ui.button("Tôi nhận xử lý").clicked() {
+                    ask(ReadIntent::Workflow { status: Some("pending".into()), assign_me: true });
+                }
+                if ui.button("Bỏ trạng thái").clicked() {
+                    ask(ReadIntent::Workflow { status: None, assign_me: false });
+                }
+            });
         }
     });
     ui.separator();
@@ -157,22 +232,7 @@ pub fn message(
             ui.colored_label(DANGER, e);
         }
         Some(Ok(view)) => {
-            for w in &view.warnings {
-                banner(ui, DANGER, &texts::phishing(w));
-            }
-            for w in &view.auth_warnings {
-                banner(ui, DANGER, &texts::auth(w));
-            }
-            for p in &view.problems {
-                banner(ui, CAUTION, &texts::error(p));
-            }
-            for s in &view.signatures {
-                let who = s.signer.clone().unwrap_or_default();
-                banner(ui, Color32::from_rgb(30, 120, 60), &format!("Chữ ký số {:?}: {who} — {:?}", s.protocol, s.report));
-            }
-            if view.decrypted {
-                banner(ui, Color32::from_rgb(30, 90, 160), "Thư đã được giải mã: nội dung bên ngoài bị chặn hoàn toàn.");
-            }
+            security_band(ui, &SecurityBand::of(view));
             let blocked = count_blocked_images(&view.blocks);
             if blocked > 0 {
                 ui.horizontal_wrapped(|ui| {
@@ -317,15 +377,78 @@ fn file_row(ui: &mut Ui, file: &AttachmentView, ask: &mut impl FnMut(ReadIntent)
     });
 }
 
-fn banner(ui: &mut Ui, color: Color32, text: &str) {
+/// How alarming the security band is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BandLevel {
+    /// Signed and verified, or decrypted: reassuring.
+    Trusted,
+    /// Something could not be checked or does not fully add up.
+    Caution,
+    /// Phishing signs, failed sender authentication, altered signed content.
+    Danger,
+}
+
+/// The security band above a message: one level and the reasons, worst first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecurityBand {
+    pub level: BandLevel,
+    pub lines: Vec<(BandLevel, String)>,
+}
+
+impl SecurityBand {
+    /// The band for a message; empty `lines` means there is nothing to say.
+    #[must_use]
+    pub fn of(view: &MessageView) -> Self {
+        let mut lines: Vec<(BandLevel, String)> = Vec::new();
+        lines.extend(view.warnings.iter().map(|w| {
+            // Mail from outside the organisation is normal; the other signs are not.
+            let level = if matches!(w, PhishingWarning::ExternalSender { .. }) { BandLevel::Caution } else { BandLevel::Danger };
+            (level, texts::phishing(w))
+        }));
+        lines.extend(view.auth_warnings.iter().map(|w| (BandLevel::Danger, texts::auth(w))));
+        lines.extend(view.problems.iter().map(|p| (BandLevel::Caution, texts::error(p))));
+        for s in &view.signatures {
+            let (level, text) = texts::signature(s.protocol, &s.report, s.signer.as_deref());
+            lines.push((level, text));
+        }
+        if view.decrypted {
+            lines.push((BandLevel::Trusted, "🔓 Thư đã được giải mã trên máy này: mọi nội dung từ Internet bị chặn.".into()));
+        }
+        lines.sort_by_key(|l| std::cmp::Reverse(l.0));
+        let level = lines.first().map_or(BandLevel::Trusted, |l| l.0);
+        Self { level, lines }
+    }
+}
+
+fn level_color(level: BandLevel) -> Color32 {
+    match level {
+        BandLevel::Danger => DANGER,
+        BandLevel::Caution => CAUTION,
+        BandLevel::Trusted => Color32::from_rgb(30, 120, 60),
+    }
+}
+
+fn security_band(ui: &mut Ui, band: &SecurityBand) {
+    if band.lines.is_empty() {
+        return;
+    }
+    let color = level_color(band.level);
+    let title = match band.level {
+        BandLevel::Danger => "⛔ Cảnh báo bảo mật",
+        BandLevel::Caution => "⚠ Lưu ý",
+        BandLevel::Trusted => "🛡 Bảo mật",
+    };
     egui::Frame::new()
         .fill(color.gamma_multiply(0.12))
-        .stroke(egui::Stroke::new(1.0, color))
+        .stroke(egui::Stroke::new(1.5, color))
         .inner_margin(6.0)
         .corner_radius(4.0)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.add(egui::Label::new(RichText::new(text).color(color).strong()).wrap());
+            ui.label(RichText::new(title).color(color).strong());
+            for (level, text) in &band.lines {
+                ui.add(egui::Label::new(RichText::new(format!("• {text}")).color(level_color(*level))).wrap());
+            }
         });
     ui.add_space(3.0);
 }
@@ -453,4 +576,50 @@ fn inline_row(ui: &mut Ui, inlines: &[Inline], size: Option<f32>) -> Option<Stri
         }
     });
     clicked
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::indexing_slicing)]
+
+    use vietmail_core_types::{SignatureCoverage, SignatureReport, SignatureStatus};
+    use vietmail_engine::{SecureProtocol, SignatureView};
+
+    use super::*;
+
+    fn view() -> MessageView {
+        MessageView {
+            blocks: Vec::new(),
+            attachments: Vec::new(),
+            signatures: Vec::new(),
+            decrypted: false,
+            problems: Vec::new(),
+            warnings: Vec::new(),
+            auth_warnings: Vec::new(),
+            unsubscribe: None,
+            invitation: None,
+        }
+    }
+
+    #[test]
+    fn the_band_shows_the_worst_finding_first() {
+        assert!(SecurityBand::of(&view()).lines.is_empty());
+
+        let mut v = view();
+        v.warnings.push(PhishingWarning::ExternalSender { sender_domain: "gmail.com".into() });
+        v.signatures.push(SignatureView {
+            protocol: SecureProtocol::Smime,
+            report: SignatureReport::new(SignatureStatus::Verified, true, SignatureCoverage::Whole),
+            signer: Some("Trần Thị Bình".into()),
+        });
+        let band = SecurityBand::of(&v);
+        assert_eq!(band.level, BandLevel::Caution);
+        assert_eq!(band.lines.len(), 2);
+        assert!(band.lines[1].1.contains("hợp lệ"), "{band:?}");
+
+        v.signatures[0].report = SignatureReport::new(SignatureStatus::Tampered, true, SignatureCoverage::Whole);
+        let band = SecurityBand::of(&v);
+        assert_eq!(band.level, BandLevel::Danger);
+        assert!(band.lines[0].1.contains("đã bị sửa"), "{band:?}");
+    }
 }

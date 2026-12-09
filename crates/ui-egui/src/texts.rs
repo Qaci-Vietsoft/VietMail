@@ -1,7 +1,10 @@
 //! Vietnamese wording of the engine's structured values (errors, warnings, dates). The engine
 //! speaks codes; only the frontend chooses words.
 
-use vietmail_core_types::{AttachmentBlockReason, AuthWarning, CalendarTime, ErrorCode, PhishingWarning, UtcTimestamp};
+use vietmail_core_types::{
+    AttachmentBlockReason, AuthWarning, CalendarTime, ErrorCode, PhishingWarning, SignatureCoverage, SignatureReport, SignatureStatus,
+    UnverifiableReason, UtcTimestamp,
+};
 
 /// Vietnam has one time zone without daylight saving (UTC+7). The demo shows every date in it.
 pub const ICT_OFFSET_MINUTES: i64 = 7 * 60;
@@ -23,6 +26,55 @@ pub fn short_date(at: UtcTimestamp, now: UtcTimestamp) -> String {
         format!("{:02}:{:02}", c.hour, c.minute)
     } else {
         format!("{:02}/{:02}", c.day, c.month)
+    }
+}
+
+/// `dd/mm/yyyy hh:mm` in Vietnam time → the instant.
+#[must_use]
+pub fn parse_local_time(text: &str) -> Option<UtcTimestamp> {
+    let (date, time) = text.trim().split_once(' ')?;
+    let mut d = date.split('/').map(|p| p.trim().parse::<u32>().ok());
+    let (day, month, year) = (d.next()??, d.next()??, d.next()??);
+    let (hour, minute) = time.trim().split_once(':')?;
+    let civil = vietmail_core_types::CivilDateTime {
+        year: i64::from(year),
+        month,
+        day,
+        hour: hour.trim().parse().ok()?,
+        minute: minute.trim().parse().ok()?,
+        second: 0,
+    };
+    UtcTimestamp::from_civil(civil, i32::try_from(ICT_OFFSET_MINUTES).ok()?)
+}
+
+/// A signature in words, with how reassuring it is.
+#[must_use]
+pub fn signature(protocol: vietmail_engine::SecureProtocol, report: &SignatureReport, signer: Option<&str>) -> (crate::reading::BandLevel, String) {
+    use crate::reading::BandLevel;
+    let kind = match protocol {
+        vietmail_engine::SecureProtocol::Smime => "S/MIME",
+        vietmail_engine::SecureProtocol::OpenPgp => "OpenPGP",
+    };
+    let who = signer.map(|s| format!(" của {s}")).unwrap_or_default();
+    let partial = if report.coverage == SignatureCoverage::Partial { " (chỉ một phần thư được ký)" } else { "" };
+    let revocation = if report.revocation_checked { "" } else { "; chưa kiểm tra thu hồi chứng thư (ngoại tuyến)" };
+    match report.status {
+        SignatureStatus::Verified => (BandLevel::Trusted, format!("✔ Chữ ký số {kind}{who} hợp lệ{revocation}.")),
+        SignatureStatus::ValidUntrustedSigner => {
+            (BandLevel::Caution, format!("Chữ ký số {kind}{who} còn nguyên vẹn nhưng người ký chưa được tin cậy{partial}."))
+        }
+        SignatureStatus::Tampered => (BandLevel::Danger, format!("Chữ ký số {kind}{who} không khớp: nội dung đã bị sửa sau khi ký.")),
+        SignatureStatus::Unverifiable { reason } => {
+            let why = match reason {
+                UnverifiableReason::WeakAlgorithm => "thuật toán yếu",
+                UnverifiableReason::CertificateExpired => "chứng thư đã hết hạn",
+                UnverifiableReason::SignerMismatchesFrom => "người ký khác địa chỉ người gửi",
+                UnverifiableReason::UntrustedChain => "chứng thư không thuộc tổ chức cấp tin cậy",
+                UnverifiableReason::MissingSignerKey => "chưa có khóa của người ký",
+                UnverifiableReason::Malformed => "chữ ký hỏng",
+            };
+            (BandLevel::Caution, format!("Không xác minh được chữ ký số {kind}{who}: {why}."))
+        }
     }
 }
 
@@ -166,6 +218,14 @@ mod tests {
             tzid: tzid.map(str::to_owned),
             utc: utc.map(UtcTimestamp::from_millis),
         }
+    }
+
+    #[test]
+    fn schedule_times_are_read_in_vietnam_time() {
+        let at = parse_local_time("10/12/2026 14:00").unwrap();
+        assert_eq!(at.to_rfc3339(), "2026-12-10T07:00:00Z");
+        assert_eq!(parse_local_time("31/02/2026 10:00"), None);
+        assert_eq!(parse_local_time("hôm nay"), None);
     }
 
     #[test]

@@ -277,6 +277,10 @@ impl Core {
             Query::SalutationCheck { account, draft } => self.query_salutation(account, draft),
             Query::MessageText { account, message } => self.query_message_text(account, message),
             Query::Attachments { account, message } => self.query_attachments(account, message),
+            Query::Rules { account } => {
+                self.record(account)?;
+                Ok(QueryResult::Rules { rules: self.setting(account, crate::sync::RULES)?.unwrap_or_default() })
+            }
         }
     }
 }

@@ -30,7 +30,9 @@ Toolchain được pin trong `rust-toolchain.toml` (stable MSVC). Crate nằm tr
 Chạy bản demo (Windows): `cargo run -p vietmail-ui-egui --bin vietmail-desktop -- --data-dir <thư mục>`. Lần đầu,
 thư mục trống được tạo sẵn hộp thư mẫu ngoại tuyến `an.nguyen@vietsoft.vn` (hội thoại, thư lừa đảo, bản tin, tệp
 đính kèm nguy hiểm, thư rác); nút **+ Tài khoản** thêm tài khoản thật (Gmail bằng mật khẩu ứng dụng, IMAP/SMTP khác,
-Stalwart JMAP). Bỏ `--data-dir` thì dùng `%LOCALAPPDATA%\VietMail`.
+Stalwart JMAP). Bỏ `--data-dir` thì dùng `%LOCALAPPDATA%\VietMail`. Bộ vẽ: `wgpu` khi có GPU, tự chuyển sang `glow`
+(OpenGL) trên Remote Desktop hoặc máy không có GPU; ép bằng `--renderer glow` hoặc `VIETMAIL_RENDERER=glow`
+(bản dựng chỉ có `glow`: `--no-default-features`).
 
 Cổng chất lượng (chạy trước mỗi commit):
 

@@ -14,7 +14,7 @@ use vietmail_engine::{CalendarSync, Command, CommandResult, InvitationApproval, 
 use vietmail_host::seed::MemorySecrets;
 use vietmail_host::{Host, HostOptions};
 use vietmail_net::tls::TrustAnchors;
-use vietmail_ports::Page;
+use vietmail_ports::{Clock, Page};
 use vietmail_ui_egui::sample::{SAMPLE_ADDRESS, seed_if_empty};
 
 const PAGE: Page = Page { offset: 0, limit: 100 };
@@ -137,4 +137,97 @@ async fn the_sample_mailbox_exercises_conversations_search_and_every_warning() {
         engine.execute(Command::OpenAttachment { account, message: report, index: 1 }).await,
         Err(ErrorCode::CapabilityMissing { capability: RequiredCapability::SuiteApp { app: SuiteApp::VietWord } })
     );
+}
+
+/// What the settings window, the folder and label menus and the compose toolbar ask of the
+/// engine works on the offline sample account.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_demo_settings_labels_and_compose_actions_work_offline() {
+    use vietmail_engine::{DraftKind, SecurityPolicy, SendSchedule, SignatureBlock, Signatures};
+    use vietmail_model::{Action, Condition, MatchMode, Rule, RuleField, TextOp};
+
+    let dir = tempfile::tempdir().unwrap();
+    let now = UtcTimestamp::from_millis(1_796_688_000_000);
+    assert!(seed_if_empty(dir.path(), now).unwrap());
+    let options = HostOptions {
+        data_dir: dir.path().to_owned(),
+        secrets: Arc::new(MemorySecrets::default()),
+        crypto: None,
+        trust: TrustAnchors::Platform,
+        background: false,
+    };
+    let host = Host::open(options).await.unwrap();
+    let engine = host.engine();
+    let QueryResult::Accounts { accounts } = engine.query(Query::Accounts).await.unwrap() else { panic!() };
+    let account = accounts[0].record.id;
+    let QueryResult::Mailboxes { mailboxes } = engine.query(Query::Mailboxes { account }).await.unwrap() else { panic!() };
+    let archive = mailboxes.iter().find(|m| m.record.role == Some(MailboxRole::Archive)).unwrap().record.id;
+
+    // Filters: saved on this machine (no Sieve) and read back by the settings window.
+    let rule = Rule {
+        id: vietmail_core_types::RuleId::new(),
+        name: "Bản tin".into(),
+        enabled: true,
+        created_at: now,
+        match_mode: MatchMode::All,
+        conditions: vec![Condition { field: RuleField::Subject, op: TextOp::Contains, value: "[Newsletter]".into() }],
+        actions: vec![Action::MarkRead, Action::MoveTo { mailbox: archive }],
+    };
+    assert_eq!(
+        engine.execute(Command::SaveRules { account, rules: vec![rule.clone()] }).await.unwrap(),
+        CommandResult::RulesSaved { on_server: false }
+    );
+    assert_eq!(engine.query(Query::Rules { account }).await.unwrap(), QueryResult::Rules { rules: vec![rule] });
+
+    // Signatures and the organisation policy round-trip.
+    let signatures = Signatures {
+        new_message: Some(SignatureBlock { text: "Nguyễn Văn An\nPhòng Kỹ thuật".into(), html: String::new() }),
+        reply_forward: None,
+    };
+    engine.execute(Command::SetSignatures { account, signatures: signatures.clone() }).await.unwrap();
+    assert_eq!(engine.query(Query::Signatures { account }).await.unwrap(), QueryResult::Signatures { signatures });
+    let policy = SecurityPolicy { organization_domains: vec!["vietsoft.vn".into()], authserv_id: None };
+    engine.execute(Command::SetSecurityPolicy { account, policy: policy.clone() }).await.unwrap();
+    assert_eq!(engine.query(Query::SecurityPolicy { account }).await.unwrap(), QueryResult::SecurityPolicy { policy });
+
+    // A label on a message (plain IMAP keyword) shows its Vietnamese name.
+    let QueryResult::Messages { messages } = engine
+        .query(Query::Search { account, query: "bao cao tai chinh".into(), mailbox: None })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let report = messages[0].id;
+    engine.execute(Command::AddLabel { account, message: report, label: "Tài chính".into() }).await.unwrap();
+    let QueryResult::LabelNames { labels } = engine.query(Query::LabelNames { account }).await.unwrap() else { panic!() };
+    assert!(labels.iter().any(|(_, name)| name == "Tài chính"), "{labels:?}");
+
+    // Compose: a rich body, spelling needs vs-proof-vi, a scheduled send can be cancelled.
+    let CommandResult::Draft { draft } = engine.execute(Command::CreateDraft { account, kind: DraftKind::New }).await.unwrap() else {
+        panic!()
+    };
+    let mut content = draft.content.clone();
+    content.to = vec![vietmail_core_types::EmailAddress::new("binh.tran@vietsoft.vn")];
+    content.subject = "Lịch họp".into();
+    content.text = "Kính gửi chị Bình,\n**Họp lúc 9h** tại [phòng 2](https://vietsoft.vn/p2).".into();
+    content.html = Some(vietmail_ui_egui::rich::to_html(&content.text));
+    engine.execute(Command::UpdateDraft { account, draft: draft.id, content }).await.unwrap();
+    assert_eq!(
+        engine.query(Query::SpellCheck { account, draft: draft.id }).await,
+        Err(ErrorCode::CapabilityMissing { capability: RequiredCapability::SpellChecker })
+    );
+    let at = vietmail_ports::SystemClock::new().now_utc().saturating_add_millis(24 * 3_600_000);
+    let CommandResult::Outbox { item } = engine
+        .execute(Command::Send { account, draft: draft.id, schedule: SendSchedule::At { send_at: at }, acknowledge_no_attachment: true })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    // No server-side delayed send offline: this client holds it.
+    assert_eq!((item.state.clone(), item.scheduled_locally), (vietmail_core_types::OutboxState::Pending { send_at: at }, true));
+    engine.execute(Command::CancelScheduled { account, item: item.id }).await.unwrap();
+    let QueryResult::Draft { draft: back } = engine.query(Query::Draft { account, draft: draft.id }).await.unwrap() else { panic!() };
+    assert!(back.unwrap().content.html.unwrap().contains("<b>Họp lúc 9h</b>"));
 }

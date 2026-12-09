@@ -10,6 +10,12 @@ publish.workspace = true
 name = "vietmail-desktop"
 path = "src/main.rs"
 
+[features]
+# The GPU renderer, preferred when a Direct3D 12 / Vulkan adapter exists; `glow` (OpenGL) is
+# always built and used on VMs, Remote Desktop and machines without one.
+default = ["wgpu"]
+wgpu = ["eframe/wgpu"]
+
 [dependencies]
 vietmail-core-types.workspace = true
 vietmail-ports.workspace = true

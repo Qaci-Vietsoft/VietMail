@@ -85,6 +85,7 @@ Quy tắc Frontend phải tôn trọng:
 | `spell_check {account, draft}` | `spell_check {subject, body}` | `capability_missing {spell_checker}` khi chưa có `vs-proof-vi` |
 | `salutation_check {account, draft}` | `salutation {missing}` | |
 | `message_text {account, message}` | `message_text {text}` | Văn bản sạch, **không giải mã**; `null` nếu thư có bất kỳ phần mã hóa nào. Dành cho agent / AI |
+| `rules {account}` | `rules` (`Rule`) | Bộ lọc đã lưu bằng `save_rules` (để màn hình cài đặt đọc lại) |
 | `attachments {account, message}` | `attachments` (`AttachmentView`: `index`, `name`, `size`, `content_type`, `blocked`, `suite_app`) | Rỗng khi chưa tải thân thư hoặc thư mã hóa. `suite_app` chỉ có khi tệp an toàn và đúng định dạng |
 
 ## 5. DomainEvent

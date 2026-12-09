@@ -215,6 +215,7 @@ async fn client_rules_run_once_on_new_inbox_mail_past_the_high_water_mark() {
     let later = h.mailbox_named(a, "Đọc sau");
     let r = rule("newsletter", RuleField::Subject, "[Newsletter]", vec![Action::MarkRead, Action::MoveTo { mailbox: later }], h.clock.now());
     assert_eq!(h.exec(Command::SaveRules { account: a, rules: vec![r.clone()] }).await, CommandResult::RulesSaved { on_server: false });
+    assert_eq!(h.query(vietmail_engine::Query::Rules { account: a }).await, vietmail_engine::QueryResult::Rules { rules: vec![r.clone()] });
     // Forwarding is never automated on a client.
     let forward = Rule { actions: vec![Action::Forward { to: vietmail_core_types::EmailAddress::new("x@y.example") }], ..r };
     assert!(h.try_exec(Command::SaveRules { account: a, rules: vec![forward] }).await.is_err());

@@ -17,12 +17,13 @@ use vietmail_engine::{
     Query, QueryResult, ReportKind, ReviewResolution, SendSchedule, TemplateInfo, ThreadSort, ThreadView,
 };
 use vietmail_host::Host;
-use vietmail_ports::{BrowserLauncher, Clock, MessageRecord, OutboxItem, Page, SystemClock};
+use vietmail_ports::{BrowserLauncher, Clock, MessageRecord, OutboxItem, Page, RemoteMessage, SystemClock};
 
 use crate::account_form::AccountForm;
 use crate::bridge::{Bridge, Done, Update};
 use crate::compose::{Compose, ComposeIntent, content_type_for};
-use crate::reading::{self, MessageSummary, ReadIntent};
+use crate::reading::{self, MessageSummary, ReadContext, ReadIntent};
+use crate::settings::{Settings, SettingsIntent};
 use crate::texts;
 
 /// Seconds a sent message waits in the outbox, during which "Hoàn tác" brings it back.
@@ -50,6 +51,12 @@ pub enum Tag {
     Discarded,
     Attached { filename: String },
     Salutation,
+    Spelling,
+    /// Scheduled send accepted.
+    Scheduled,
+    TemplateSaved,
+    /// The engine gave back the open draft changed (new sender, cloud links): show it.
+    Reopened { toast: String },
     Undone { account: AccountId, draft: DraftId },
     AccountAdded,
     Print,
@@ -57,6 +64,18 @@ pub enum Tag {
     Files(MessageId),
     /// An answered invitation (re-read afterwards).
     Answered(MessageId),
+    /// Answers for the settings window.
+    Settings,
+    /// A settings change: the note to show when it worked.
+    SettingsSaved { note: String },
+    AccountRemoved,
+    LabelNames(AccountId),
+    /// The account's own templates (`Templates` folder).
+    UserTemplates(AccountId),
+    ServerHits,
+    /// A server hit downloaded: open it.
+    ServerOpened,
+    FolderMade,
     /// Any other change: the toast to show when it worked.
     Changed { toast: String, reread: Option<MessageId> },
 }
@@ -73,6 +92,22 @@ pub enum Pane {
 pub enum Density {
     Comfortable,
     Compact,
+}
+
+/// A folder's context menu choice.
+enum FolderAction {
+    New(Option<MailboxId>),
+    Rename(MailboxId, String),
+    Delete(MailboxId),
+}
+
+/// Naming a new folder or renaming one.
+struct FolderDialog {
+    account: AccountId,
+    /// `None`: a new folder under `parent`.
+    rename: Option<MailboxId>,
+    parent: Option<MailboxId>,
+    name: String,
 }
 
 struct Toast {
@@ -109,6 +144,12 @@ pub struct DesktopApp {
     show_outbox: bool,
     compose: Option<Compose>,
     account_form: Option<AccountForm>,
+    settings: Option<Settings>,
+    folder_dialog: Option<FolderDialog>,
+    /// Keyword → display name of the account's labels.
+    label_names: Vec<(String, String)>,
+    user_templates: Vec<MessageRecord>,
+    server_hits: Option<Vec<RemoteMessage>>,
     pending_link: Option<String>,
     toasts: Vec<Toast>,
     dirty: bool,
@@ -147,6 +188,11 @@ impl DesktopApp {
             show_outbox: false,
             compose: None,
             account_form: None,
+            settings: None,
+            folder_dialog: None,
+            label_names: Vec::new(),
+            user_templates: Vec::new(),
+            server_hits: None,
             pending_link: None,
             toasts: Vec::new(),
             dirty: false,
@@ -182,6 +228,8 @@ impl DesktopApp {
         if let Some(account) = self.account {
             self.query(Tag::Mailboxes(account), Query::Mailboxes { account });
             self.query(Tag::Outbox(account), Query::Outbox { account });
+            self.query(Tag::LabelNames(account), Query::LabelNames { account });
+            self.query(Tag::UserTemplates(account), Query::Templates { account });
             if let Some(mailbox) = self.mailbox {
                 self.load_mailbox(account, mailbox);
             }
@@ -368,6 +416,111 @@ impl DesktopApp {
                 self.toast("Đã hủy bản nháp.", false);
                 self.dirty = true;
             }
+            (Tag::Settings, Done::Query(QueryResult::Rules { rules })) => {
+                if let Some(st) = &mut self.settings {
+                    st.rules = Some(rules);
+                }
+            }
+            (Tag::Settings, Done::Query(QueryResult::Signatures { signatures })) => {
+                if let Some(st) = &mut self.settings {
+                    st.set_signatures(&signatures);
+                }
+            }
+            (Tag::Settings, Done::Query(QueryResult::SecurityPolicy { policy })) => {
+                if let Some(st) = &mut self.settings {
+                    st.set_policy(&policy);
+                }
+            }
+            (Tag::SettingsSaved { note }, done) => {
+                let note = match done {
+                    Done::Command(CommandResult::RulesSaved { on_server }) => {
+                        if on_server { "Đã lưu bộ lọc lên máy chủ (Sieve).".to_owned() } else { "Đã lưu bộ lọc: chạy trên máy này.".to_owned() }
+                    }
+                    Done::Command(CommandResult::SignaturesSaved { pushed }) => {
+                        if pushed { "Đã lưu chữ ký và đồng bộ lên máy chủ.".to_owned() } else { "Đã lưu chữ ký trên máy này.".to_owned() }
+                    }
+                    Done::Command(CommandResult::Certificate { metadata }) => format!("{note} {}", metadata.subject),
+                    Done::Command(CommandResult::Keys { fingerprints }) => format!("{note} {}", fingerprints.join(", ")),
+                    Done::Command(CommandResult::SharedMounted { accounts }) => format!("{note} {} hộp thư.", accounts.len()),
+                    _ => note,
+                };
+                if let Some(st) = &mut self.settings {
+                    st.busy = false;
+                    st.note = Some((note, false));
+                }
+                self.dirty = true;
+            }
+            (Tag::AccountRemoved, _) => {
+                self.settings = None;
+                self.account = None;
+                self.mailboxes.clear();
+                self.threads.clear();
+                self.open.clear();
+                self.toast("Đã gỡ tài khoản.", false);
+                self.dirty = true;
+            }
+            (Tag::LabelNames(account), Done::Query(QueryResult::LabelNames { labels })) if Some(account) == self.account => {
+                self.label_names = labels;
+            }
+            (Tag::UserTemplates(account), Done::Query(QueryResult::Messages { messages })) if Some(account) == self.account => {
+                self.user_templates = messages;
+            }
+            (Tag::ServerHits, Done::Query(QueryResult::ServerHits { hits, .. })) => self.server_hits = Some(hits),
+            (Tag::ServerOpened, Done::Command(CommandResult::Message { message })) => {
+                if let Some(hits) = &mut self.server_hits {
+                    hits.clear();
+                }
+                self.dirty = true;
+                self.run_search();
+                if let Some(account) = self.account {
+                    self.read(account, vec![message]);
+                }
+            }
+            (Tag::FolderMade, _) => {
+                self.folder_dialog = None;
+                self.toast("Đã cập nhật thư mục.", false);
+                self.dirty = true;
+            }
+            (Tag::Scheduled, Done::Command(CommandResult::Outbox { item })) => {
+                self.compose = None;
+                let at = scheduled_for(&item, UtcTimestamp::from_millis(0)).map(texts::date_time).unwrap_or_default();
+                self.toast(format!("Đã hẹn gửi lúc {at}. Có thể hủy trong Hộp thư đi."), false);
+                self.dirty = true;
+            }
+            (Tag::TemplateSaved, _) => {
+                if let Some(c) = &mut self.compose {
+                    c.busy = false;
+                }
+                self.toast("Đã lưu thư mẫu vào thư mục Mẫu.", false);
+                self.dirty = true;
+            }
+            (Tag::Reopened { toast }, Done::Command(CommandResult::Draft { draft })) => {
+                self.compose = Some(Compose::from_draft(&draft));
+                self.toast(toast, false);
+                self.dirty = true;
+            }
+            (Tag::Spelling, Done::Query(QueryResult::SpellCheck { subject, body })) => {
+                if let Some(c) = &mut self.compose {
+                    c.busy = false;
+                    let found: Vec<String> = [(&c.subject, &subject), (&c.text, &body)]
+                        .into_iter()
+                        .flat_map(|(text, list)| {
+                            list.iter().map(move |d| {
+                                let word = text.get(d.span.start..d.span.end).unwrap_or_default();
+                                match d.suggestions.first() {
+                                    Some(best) => format!("«{word}» → {best}"),
+                                    None => format!("«{word}»"),
+                                }
+                            })
+                        })
+                        .collect();
+                    c.hint = Some(if found.is_empty() {
+                        "Không thấy lỗi chính tả.".into()
+                    } else {
+                        format!("Chính tả ({}): {}", found.len(), found.join("; "))
+                    });
+                }
+            }
             (Tag::Attached { filename }, Done::Command(CommandResult::Attachment { blob })) => {
                 if let Some(c) = &mut self.compose {
                     let content_type = content_type_for(&filename).to_owned();
@@ -418,13 +571,21 @@ impl DesktopApp {
                 }
                 self.toast(texts::error(e), true);
             }
+            Tag::SettingsSaved { .. } | Tag::Settings | Tag::AccountRemoved => {
+                if let Some(st) = &mut self.settings {
+                    st.busy = false;
+                    st.note = Some((texts::error(e), true));
+                } else {
+                    self.toast(texts::error(e), true);
+                }
+            }
             Tag::AccountAdded => {
                 if let Some(f) = &mut self.account_form {
                     f.busy = false;
                     f.error = Some(texts::error(e));
                 }
             }
-            Tag::Saved | Tag::Salutation => {
+            Tag::Saved | Tag::Salutation | Tag::Spelling | Tag::Scheduled | Tag::TemplateSaved | Tag::Reopened { .. } => {
                 if let Some(c) = &mut self.compose {
                     c.busy = false;
                 }
@@ -501,6 +662,24 @@ impl DesktopApp {
             ReadIntent::OpenFile { index } => {
                 self.changed("Đã mở bằng", None, Command::OpenAttachment { account, message, index });
             }
+            ReadIntent::PrintDevice => self.changed("Đã gửi tới máy in.", None, Command::PrintMessage { account, message }),
+            ReadIntent::MoveTo { mailbox } => {
+                let from = self.mailbox.or_else(|| self.records.get(&message).and_then(|r| r.mailboxes.iter().next().copied()));
+                if let Some(from) = from {
+                    self.open.retain(|m| *m != message);
+                    self.changed("Đã chuyển thư.", None, Command::MoveMessage { account, message, from, to: mailbox });
+                }
+            }
+            ReadIntent::AddLabel { label } => {
+                self.changed(&format!("Đã gắn nhãn {label}."), Some(message), Command::AddLabel { account, message, label });
+            }
+            ReadIntent::RemoveLabel { label } => {
+                self.changed(&format!("Đã bỏ nhãn {label}."), Some(message), Command::RemoveLabel { account, message, label });
+            }
+            ReadIntent::Workflow { status, assign_me } => {
+                let assignee = if assign_me { self.my_address() } else { None };
+                self.changed("Đã cập nhật trạng thái xử lý.", Some(message), Command::SetWorkflow { account, message, status, assignee });
+            }
         }
     }
 
@@ -525,9 +704,52 @@ impl DesktopApp {
                         .map(Done::Command)
                 });
             }
+            ComposeIntent::SendAt { at } => {
+                c.busy = true;
+                self.bridge.run(Tag::Scheduled, move |host| async move {
+                    let engine = host.engine();
+                    engine.execute(Command::UpdateDraft { account, draft, content }).await?;
+                    let schedule = SendSchedule::At { send_at: at };
+                    engine.execute(Command::Send { account, draft, schedule, acknowledge_no_attachment: true }).await.map(Done::Command)
+                });
+            }
+            ComposeIntent::SpellCheck => {
+                c.busy = true;
+                self.bridge.run(Tag::Spelling, move |host| async move {
+                    let engine = host.engine();
+                    engine.execute(Command::UpdateDraft { account, draft, content }).await?;
+                    engine.query(Query::SpellCheck { account, draft }).await.map(Done::Query)
+                });
+            }
+            ComposeIntent::SaveTemplate => {
+                c.busy = true;
+                self.command(Tag::TemplateSaved, Command::SaveTemplate { account, content });
+            }
+            ComposeIntent::ConvertToLinks => {
+                c.busy = true;
+                let tag = Tag::Reopened { toast: "Đã thay tệp lớn bằng liên kết tải về.".into() };
+                self.bridge.run(tag, move |host| async move {
+                    let engine = host.engine();
+                    engine.execute(Command::UpdateDraft { account, draft, content }).await?;
+                    engine.execute(Command::ConvertAttachmentsToLinks { account, draft }).await.map(Done::Command)
+                });
+            }
+            ComposeIntent::ChangeFrom { to } => {
+                c.busy = true;
+                let tag = Tag::Reopened { toast: "Đã đổi tài khoản gửi.".into() };
+                self.bridge.run(tag, move |host| async move {
+                    let engine = host.engine();
+                    engine.execute(Command::UpdateDraft { account, draft, content }).await?;
+                    engine.execute(Command::ChangeDraftFrom { account, draft, to_account: to }).await.map(Done::Command)
+                });
+            }
             ComposeIntent::Discard => self.command(Tag::Discarded, Command::DiscardDraft { account, draft }),
-            ComposeIntent::AttachFiles => {
-                for path in rfd::FileDialog::new().set_title("Chọn tệp đính kèm").pick_files().unwrap_or_default() {
+            ComposeIntent::AttachFiles { images } => {
+                let mut dialog = rfd::FileDialog::new().set_title(if images { "Chọn ảnh" } else { "Chọn tệp đính kèm" });
+                if images {
+                    dialog = dialog.add_filter("Ảnh", &["png", "jpg", "jpeg", "gif", "webp"]);
+                }
+                for path in dialog.pick_files().unwrap_or_default() {
                     let filename = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     match std::fs::read(&path) {
                         Ok(data) => self.command(Tag::Attached { filename }, Command::PutAttachment { account, data }),
@@ -543,6 +765,115 @@ impl DesktopApp {
                     engine.query(Query::SalutationCheck { account, draft }).await.map(Done::Query)
                 });
             }
+        }
+    }
+
+    fn my_address(&self) -> Option<String> {
+        let account = self.account?;
+        self.accounts.iter().find(|a| a.record.id == account).map(|a| a.record.address.addr.clone())
+    }
+
+    /// The account's folders as (id, shown name), in list order.
+    fn folder_list(&self) -> Vec<(MailboxId, String)> {
+        self.mailboxes.iter().map(|m| (m.record.id, folder_name(&m.record))).collect()
+    }
+
+    fn read_context(&self, record: &MessageRecord, folders: &[(MailboxId, String)]) -> ReadContext {
+        let mut labels: Vec<String> = record
+            .keywords
+            .iter()
+            .filter_map(|k| self.label_names.iter().find(|(kw, _)| kw == k.as_str()).map(|(_, name)| name.clone()))
+            .collect();
+        // Labels as mailboxes (Gmail, JMAP): the message's other plain folders.
+        labels.extend(
+            self.mailboxes
+                .iter()
+                .filter(|m| m.record.role.is_none() && Some(m.record.id) != self.mailbox && record.mailboxes.contains(&m.record.id))
+                .map(|m| m.record.name.clone()),
+        );
+        let shared = self.account.and_then(|a| self.accounts.iter().find(|v| v.record.id == a)).is_some_and(|v| v.record.shared.is_some());
+        ReadContext {
+            folders: folders.iter().filter(|(id, _)| Some(*id) != self.mailbox).cloned().collect(),
+            known_labels: self.label_names.iter().map(|(_, n)| n.clone()).collect(),
+            labels,
+            shared,
+        }
+    }
+
+    fn open_settings(&mut self) {
+        let Some(account) = self.account else { return };
+        let address = self.my_address().unwrap_or_default();
+        self.settings = Some(Settings::new(account, address));
+        self.query(Tag::Settings, Query::Rules { account });
+        self.query(Tag::Settings, Query::Signatures { account });
+        self.query(Tag::Settings, Query::SecurityPolicy { account });
+    }
+
+    fn on_settings_intent(&mut self, intent: SettingsIntent) {
+        let Some(st) = &mut self.settings else { return };
+        let account = st.account;
+        let saved = |note: &str| Tag::SettingsSaved { note: note.to_owned() };
+        st.busy = true;
+        match intent {
+            SettingsIntent::SaveRules(rules) => self.command(saved(""), Command::SaveRules { account, rules }),
+            SettingsIntent::SaveSignatures(signatures) => self.command(saved(""), Command::SetSignatures { account, signatures }),
+            SettingsIntent::SavePolicy(policy) => {
+                self.command(saved("Đã lưu chính sách bảo mật."), Command::SetSecurityPolicy { account, policy });
+            }
+            SettingsIntent::ImportPkcs12 { password } => {
+                let picked = rfd::FileDialog::new().set_title("Chọn chứng thư S/MIME").add_filter("PKCS#12", &["pfx", "p12"]).pick_file();
+                match picked.map(std::fs::read) {
+                    Some(Ok(pfx)) => {
+                        let password = vietmail_engine::Pkcs12Password::new(password);
+                        self.command(saved("Đã nhập chứng thư:"), Command::ImportPkcs12 { account, pfx, password });
+                    }
+                    Some(Err(e)) => st.note = Some((format!("Không đọc được tệp: {e}"), true)),
+                    None => st.busy = false,
+                }
+            }
+            SettingsIntent::ImportPublicKey => {
+                let picked = rfd::FileDialog::new().set_title("Chọn khóa công khai OpenPGP").add_filter("OpenPGP", &["asc", "gpg", "pgp", "key"]).pick_file();
+                match picked.map(std::fs::read) {
+                    Some(Ok(data)) => self.command(saved("Đã nhập khóa (chưa xác nhận):"), Command::ImportPublicKey { account, data }),
+                    Some(Err(e)) => st.note = Some((format!("Không đọc được tệp: {e}"), true)),
+                    None => st.busy = false,
+                }
+            }
+            SettingsIntent::ConfirmFingerprint(fingerprint) => {
+                self.command(saved("Đã xác nhận dấu vân tay."), Command::ConfirmKeyFingerprint { account, fingerprint });
+            }
+            SettingsIntent::RefreshShared => self.command(saved("Đã gắn"), Command::RefreshSharedMailboxes { account }),
+            SettingsIntent::ResumeAccount => self.command(saved("Đã tiếp tục đồng bộ."), Command::ResumeAccount { account }),
+            SettingsIntent::RemoveAccount { purge } => {
+                self.command(Tag::AccountRemoved, Command::RemoveAccount { account, purge_local_data: purge });
+            }
+        }
+    }
+
+    fn folder_window(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &mut self.folder_dialog else { return };
+        let mut open = true;
+        let mut submit = false;
+        let title = if dialog.rename.is_some() { "Đổi tên thư mục" } else { "Thư mục mới" };
+        egui::Window::new(title).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            let edit = ui.add(egui::TextEdit::singleline(&mut dialog.name).hint_text("Tên thư mục"));
+            submit = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui.button("Lưu").clicked() {
+                submit = true;
+            }
+        });
+        if !open {
+            self.folder_dialog = None;
+            return;
+        }
+        let name = dialog.name.trim().to_owned();
+        if submit && !name.is_empty() {
+            let account = dialog.account;
+            let command = match dialog.rename {
+                Some(mailbox) => Command::RenameFolder { account, mailbox, name },
+                None => Command::CreateFolder { account, name, parent: dialog.parent },
+            };
+            self.command(Tag::FolderMade, command);
         }
     }
 
@@ -587,6 +918,16 @@ impl DesktopApp {
                         kind = Some(DraftKind::StudentTemplate { template: t.id.clone(), fields: std::collections::BTreeMap::new() });
                     }
                 }
+                if !self.user_templates.is_empty() {
+                    ui.separator();
+                    ui.label(RichText::new("Mẫu của tôi").weak());
+                    for t in &self.user_templates {
+                        let name = if t.subject.is_empty() { "(không tiêu đề)" } else { t.subject.as_str() };
+                        if ui.button(name).clicked() {
+                            kind = Some(DraftKind::FromTemplate { template: t.id });
+                        }
+                    }
+                }
             });
             if let Some(kind) = kind {
                 self.new_draft(kind);
@@ -602,6 +943,9 @@ impl DesktopApp {
             }
             if ui.button("+ Tài khoản").clicked() {
                 self.account_form = Some(AccountForm::default());
+            }
+            if ui.add_enabled(self.account.is_some(), egui::Button::new("⚙ Cài đặt")).clicked() {
+                self.open_settings();
             }
             ui.menu_button("Hiển thị", |ui| {
                 ui.label(RichText::new("Khung đọc").weak());
@@ -635,6 +979,7 @@ impl DesktopApp {
             }
             if self.hits.is_some() && ui.small_button("✕ Bỏ tìm").clicked() {
                 self.hits = None;
+                self.server_hits = None;
                 self.search.clear();
             }
         });
@@ -647,13 +992,17 @@ impl DesktopApp {
                 self.open.clear();
                 self.query(Tag::Search, Query::Search { account, query, mailbox: None });
             }
-            _ => self.hits = None,
+            _ => {
+                self.hits = None;
+                self.server_hits = None;
+            }
         }
     }
 
     fn folders(&mut self, ui: &mut egui::Ui) {
         let mut pick_account = None;
         let mut pick_mailbox = None;
+        let mut folder_action = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
             for a in &self.accounts {
                 let selected = self.account == Some(a.record.id);
@@ -673,15 +1022,49 @@ impl DesktopApp {
                     let name = folder_name(&m.record);
                     let text = if m.unread > 0 { format!("    {name}  ({})", m.unread) } else { format!("    {name}") };
                     let text = if m.unread > 0 { RichText::new(text).strong() } else { RichText::new(text) };
-                    if ui.selectable_label(self.mailbox == Some(m.record.id) && self.hits.is_none(), text).clicked() {
+                    let row = ui.selectable_label(self.mailbox == Some(m.record.id) && self.hits.is_none(), text);
+                    if row.clicked() {
                         pick_mailbox = Some(m.record.id);
                     }
+                    row.context_menu(|ui| {
+                        if ui.button("Thư mục con mới…").clicked() {
+                            folder_action = Some(FolderAction::New(Some(m.record.id)));
+                        }
+                        // System folders keep their name and place (the engine refuses anyway).
+                        if m.record.role.is_none() {
+                            if ui.button("Đổi tên…").clicked() {
+                                folder_action = Some(FolderAction::Rename(m.record.id, m.record.name.clone()));
+                            }
+                            if ui.button("Xóa thư mục").clicked() {
+                                folder_action = Some(FolderAction::Delete(m.record.id));
+                            }
+                        }
+                    });
+                }
+                if ui.small_button("+ Thư mục").clicked() {
+                    folder_action = Some(FolderAction::New(None));
                 }
                 ui.add_space(6.0);
             }
         });
         if let Some(a) = pick_account {
             self.select_account(a);
+        }
+        if let (Some(action), Some(account)) = (folder_action, self.account) {
+            match action {
+                FolderAction::New(parent) => {
+                    self.folder_dialog = Some(FolderDialog { account, rename: None, parent, name: String::new() });
+                }
+                FolderAction::Rename(mailbox, name) => {
+                    self.folder_dialog = Some(FolderDialog { account, rename: Some(mailbox), parent: None, name });
+                }
+                FolderAction::Delete(mailbox) => {
+                    if self.mailbox == Some(mailbox) {
+                        self.mailbox = None;
+                    }
+                    self.command(Tag::FolderMade, Command::DeleteFolder { account, mailbox });
+                }
+            }
         }
         if let Some(m) = pick_mailbox {
             self.select_mailbox(m);
@@ -693,6 +1076,8 @@ impl DesktopApp {
         let compact = self.density == Density::Compact;
         let mut open_thread = None;
         let mut open_hit = None;
+        let mut search_server = false;
+        let mut fetch_hit = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             if let Some(hits) = &self.hits {
                 ui.label(RichText::new(format!("{} kết quả cho \"{}\"", hits.len(), self.search)).weak());
@@ -702,6 +1087,28 @@ impl DesktopApp {
                     let row = Row { title: &s.from, subject: &s.subject, snippet: "", date: texts::short_date(s.at, now), unread: !s.seen, pinned: s.pinned, flagged: s.flagged, count: 1 };
                     if row.show(ui, selected, compact) {
                         open_hit = Some(m.id);
+                    }
+                }
+                ui.separator();
+                match &self.server_hits {
+                    None => {
+                        if ui.button("🌐 Tìm thêm trên máy chủ").on_hover_text("Thư cũ hơn khoảng đồng bộ trên máy này").clicked() {
+                            search_server = true;
+                        }
+                    }
+                    Some(server) if server.is_empty() => {
+                        ui.label(RichText::new("Máy chủ không có thêm kết quả.").weak());
+                    }
+                    Some(server) => {
+                        ui.label(RichText::new(format!("Thêm {} thư trên máy chủ:", server.len())).weak());
+                        for hit in server {
+                            ui.horizontal(|ui| {
+                                ui.label(format!("📨 {} · {} KB", texts::short_date(hit.received_at, now), hit.size.div_ceil(1024)));
+                                if ui.small_button("Tải về và mở").clicked() {
+                                    fetch_hit = Some(hit.clone());
+                                }
+                            });
+                        }
                     }
                 }
                 return;
@@ -728,6 +1135,13 @@ impl DesktopApp {
                 self.selected_thread = None;
                 self.read(account, vec![id]);
             }
+            if search_server {
+                let query = self.search.trim().to_owned();
+                self.query(Tag::ServerHits, Query::SearchServer { account, query, mailbox: None, page: PAGE });
+            }
+            if let Some(hit) = fetch_hit {
+                self.command(Tag::ServerOpened, Command::OpenServerHit { account, hit });
+            }
         }
     }
 
@@ -745,12 +1159,14 @@ impl DesktopApp {
                 self.open.clear();
                 return;
             }
+            let folders = self.folder_list();
             for id in &self.open {
                 let Some(record) = self.records.get(id) else { continue };
                 let summary = MessageSummary::of(record);
+                let context = self.read_context(record, &folders);
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    if let Some(i) = reading::message(ui, &summary, self.views.get(id), self.files.get(id)) {
+                    if let Some(i) = reading::message(ui, &summary, self.views.get(id), self.files.get(id), &context) {
                         intent = Some(i);
                     }
                 });
@@ -765,6 +1181,7 @@ impl DesktopApp {
     fn outbox_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_outbox;
         let mut act = None;
+        let now = self.clock.now_utc();
         egui::Window::new("Hộp thư đi").open(&mut open).default_size([520.0, 260.0]).show(ctx, |ui| {
             if self.outbox.is_empty() {
                 ui.label(RichText::new("Không có thư nào đang chờ gửi.").weak());
@@ -777,6 +1194,12 @@ impl DesktopApp {
                     ui.label(format!("→ {to}"));
                     ui.label(RichText::new(outbox_state(&item.state)).weak());
                     match &item.state {
+                        OutboxState::Pending { .. } if let Some(at) = scheduled_for(item, now) => {
+                            ui.label(format!("hẹn gửi {}", texts::date_time(at)));
+                            if ui.small_button("Hủy hẹn giờ").clicked() {
+                                act = Some((item.id, item.draft, 4));
+                            }
+                        }
                         OutboxState::Pending { .. } => {
                             if ui.small_button("Hoàn tác").clicked() {
                                 act = Some((item.id, item.draft, 0));
@@ -810,6 +1233,7 @@ impl DesktopApp {
                 0 => self.command(Tag::Undone { account, draft }, Command::UndoSend { account, item }),
                 1 => self.changed("Đang gửi lại.", None, Command::RetrySend { account, item }),
                 2 => self.changed("Đã ghi nhận.", None, Command::ResolveReview { account, item, resolution: ReviewResolution::Delivered }),
+                4 => self.command(Tag::Undone { account, draft }, Command::CancelScheduled { account, item }),
                 _ => self.changed("Đang gửi lại.", None, Command::ResolveReview { account, item, resolution: ReviewResolution::SendAgain }),
             }
         }
@@ -912,7 +1336,8 @@ impl eframe::App for DesktopApp {
 
         if let Some(compose) = &mut self.compose {
             let mut open = true;
-            let intent = compose.show(&ctx, &mut open);
+            let senders: Vec<(AccountId, String)> = self.accounts.iter().map(|a| (a.record.id, a.record.address.addr.clone())).collect();
+            let intent = compose.show(&ctx, &mut open, &senders);
             if !open {
                 // Closing the window keeps the draft (it is in Thư nháp after the last save).
                 self.compose = None;
@@ -932,6 +1357,18 @@ impl eframe::App for DesktopApp {
         if self.show_outbox {
             self.outbox_window(&ctx);
         }
+        let folders = self.folder_list();
+        let now = self.clock.now_utc();
+        if let Some(st) = &mut self.settings {
+            let mut open = true;
+            let intent = st.show(&ctx, &mut open, &folders, now);
+            if !open {
+                self.settings = None;
+            } else if let Some(intent) = intent {
+                self.on_settings_intent(intent);
+            }
+        }
+        self.folder_window(&ctx);
         self.link_dialog(&ctx);
         self.toasts(&ctx);
     }
@@ -1018,6 +1455,17 @@ fn folder_name(m: &vietmail_ports::MailboxRecord) -> String {
         Some(MailboxRole::Trash) => "🗑 Thùng rác".into(),
         None => format!("📁 {}", m.name),
     }
+}
+
+/// When a scheduled item goes out (held by the server or by this client), if later than a
+/// minute after `now`; undo-window items are not scheduled.
+fn scheduled_for(item: &OutboxItem, now: UtcTimestamp) -> Option<UtcTimestamp> {
+    let at = match (&item.state, item.hold_until) {
+        (_, Some(hold)) => hold,
+        (OutboxState::Pending { send_at }, None) => *send_at,
+        _ => return None,
+    };
+    (at.as_millis() > now.as_millis().saturating_add(60_000)).then_some(at)
 }
 
 fn outbox_state(s: &OutboxState) -> String {

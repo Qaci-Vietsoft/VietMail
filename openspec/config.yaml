@@ -1,0 +1,36 @@
+schema: spec-driven
+
+context: |
+  Project: VietMail — Local-First Desktop Email Client (Windows-first, UI-agnostic Rust Core) in the VietSoft Suite + Self-hosted Mail Server (Stalwart)
+  Reference architecture: MailCraft (pure Rust, layered crates L0–L6, sans-IO protocols, hostile-input safety)
+  Core stack (L0–L5, strictly UI-agnostic):
+    - Language: Rust (pure Rust, #![forbid(unsafe_code)] for L0–L4 and L6; minimal isolated FFI with // SAFETY: comments in platform-win L5)
+    - Architecture: Hexagonal / Ports-and-Adapters (`ports` at L0, sans-IO protocols at L2, `engine` facade at L4 with async Command/Query + DomainEvent stream over tokio)
+    - Networking & TLS: rustls (ring provider, zero C OpenSSL) + rustls-platform-verifier + hickory-resolver (DNS SRV RFC 6186)
+    - HTML Rendering & Safe Print: safe HTML-to-DisplayBlock AST parser (no WebView, no JS, remote assets blocked by default, bounded depth/memory, clean text extraction, static PrintDocument export)
+    - Offline Storage: MailStore trait — versioned append-only log (magic header + format_version + CRC32 commit) + SHA-256 content-addressed blobs + persistent pending-ops, outbox, and settings
+    - Offline Search: pure-Rust inverted word index + Vietnamese accent-folding tokenizer (NFD, đ/Đ -> d) covering plain text, extracted HTML text, and GA attachment full-text
+    - MIME & Structured Formats: mail-parser, mail-builder, RFC 6047 iCalendar/iMIP (.ics), RFC 2369/8058 List-Unsubscribe, RFC 8098 MDN, Vietnamese e-Invoice XML (TT78/NĐ123, DTD/XXE disabled)
+    - Windows Platform (platform-win, L5): Windows Credential Manager + AES-256-GCM Token Vault, Windows CNG (NCryptSignHash/NCryptDecrypt), CryptoAPI (CertGetCertificateChain with Email Protection EKU & Vietnam Root CA / NEAC support, PFXImportCertStore), Mark-of-the-Web (Zone.Identifier), Gpg4win Assuan (TCP + nonce), SuiteAppLauncher, CalendarBridge, Windows Speech/TTS (vi-VN), PrintService
+    - Cryptography: RustCrypto (cms, x509-cert, der, aes, cbc, aes-gcm, rsa/p256/p384 for verify) + Windows CNG/USB Token for S/MIME private ops; pgp (rPGP, default-features=false, MIT/Apache-2.0) + gpg-agent (Assuan) for OpenPGP; EFAIL isolation and zeroize for secret memory hygiene
+    - AI, Proofing & Suite Ports: Trait-isolated ports for vs-proof-vi 3-tier Vietnamese spellcheck, CloudAttachmentUploader, VietCalendar bridge, VietWord/VietCell/VietSlide/VietPDF launcher, BYOK/Local AI providers (no AI OAuth per ADR-0012, AI never auto-sends), and MCP gateway (`vietmail-mcp`, read/search/draft only)
+  Frontend & Apps (L6 + Apps, swappable):
+    - Core exposes serde DTOs, stable UUIDv7 IDs, typed ErrorCode, AccountCapabilities, and DomainEvent stream so `vietmail-cli`, `vietmail-mcp`, and the Desktop UI (`ui-egui` or Unified Frontend) attach cleanly without Core changes.
+  Server stack:
+    - Primary mail server: Stalwart (JMAP Core/Mail/Sieve/Sharing, IMAP4rev1 + CONDSTORE/QRESYNC/ACL/NAMESPACE/MOVE/UIDPLUS, SMTP + FUTURERELEASE, SPF/DKIM/DMARC/spam filtering)
+    - External providers (MVP): Gmail (OAuth 2.0 + PKCE, XOAUTH2 IMAP/SMTP, X-GM-THRID, X-GM-MSGID, X-GM-LABELS), Outlook/M365 (OAuth 2.0 + PKCE, XOAUTH2 IMAP/SMTP; Microsoft Graph deferred behind MailBackend trait), generic IMAP/SMTP + DNS SRV (RFC 6186)
+
+rules:
+  proposal:
+    - Cover all 13 VietMail capabilities aligned with VS-FEAT-01 across MVP, Beta, and GA with Core-first delivery
+    - Explicitly state out-of-scope items, resolved architectural decisions, and release phasing
+  specs:
+    - Every requirement MUST use RFC 2119 keywords (SHALL or MUST) and carry a release phase tag ([MVP], [Beta], [GA])
+    - Every requirement MUST include at least one testable #### Scenario with GIVEN/WHEN/THEN
+    - Keep requirements implementation-agnostic (avoid hardcoding crate names or UI framework names; put library choices in design.md)
+    - Use concrete, testable bounds and status values rather than vague adjectives
+    - Treat all external inputs (MIME, HTML, headers, filenames, server responses, attachments, .ics, XML, LLM/MCP payloads) as hostile
+  design:
+    - Document layer rules (L0–L6 Ports & Adapters), Core-Frontend/MCP API contract, offline/sync conflict rules, storage/ID model, Outbox state machine, security & AI boundaries, and pure-Rust crate choices
+  tasks:
+    - Organize tasks cleanly from scratch (Spikes -> L0-L3 Foundation -> L0-L1 Domain Logic -> L2/L3/L5 Protocols & Platform -> L4 Engine MVP -> L6 CLI/MCP/UI -> Beta -> GA -> Verification) with small, independently verifiable checkbox items mapped to spec scenarios

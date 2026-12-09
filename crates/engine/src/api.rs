@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use vietmail_core_types::{
     AccountId, AccountRecord, AuthWarning, DisplayBlock, DraftId, EmailAddress, ErrorCode, Keyword, MailboxId,
-    MessageId, OutboxItemId, OutboxState, PendingOpId, PhishingWarning, SignatureReport, ThreadId, UtcTimestamp,
+    MessageId, OutboxItemId, OutboxState, PendingOpId, PhishingWarning, PrintDocument, SafeFileName, SignatureReport,
+    ThreadId, UtcTimestamp,
 };
 use vietmail_model::{Rule, SalutationPart};
 use vietmail_ports::{
@@ -111,6 +112,16 @@ pub enum Command {
     /// Decrypts and verifies a message and converts it for display. The plaintext exists only
     /// in the returned view (RAM): never in a blob, the store or the search index.
     ReadMessage { account: AccountId, message: MessageId },
+
+    // ---- print ---------------------------------------------------------------------------
+    /// Builds the message's print document and its static page ([`CommandResult::Print`]),
+    /// read exactly like [`Command::ReadMessage`]: no script, and remote images only when the
+    /// user allowed them, never in `Junk` or for a message with a decrypted part. Needs no
+    /// print service (save as HTML, or print from the frontend).
+    ExportPrint { account: AccountId, message: MessageId },
+    /// [`Command::ExportPrint`], then hands the result to the OS print service.
+    /// `capability_missing { print_service }` when none is wired (checked before reading).
+    PrintMessage { account: AccountId, message: MessageId },
     /// Imports a `.p12` / `.pfx` into the OS certificate store as the account's S/MIME identity;
     /// only its public metadata is kept.
     ImportPkcs12 { account: AccountId, pfx: Vec<u8>, password: Pkcs12Password },
@@ -213,6 +224,9 @@ pub enum CommandResult {
     Certificate { metadata: CertMetadata },
     /// Fingerprints of the OpenPGP keys added.
     Keys { fingerprints: Vec<String> },
+    /// A message ready to print: the document and its static page (Vietnamese labels; a
+    /// frontend in another language calls `vietmail_html_blocks::print_html` on the document).
+    Print { document: Box<PrintDocument>, html: String },
 }
 
 /// The secure-mail protocol of a message or a draft.
@@ -245,6 +259,9 @@ pub struct SignatureView {
 pub struct MessageView {
     /// Every displayable part, converted in isolation (`PartBoundary` between parts).
     pub blocks: Vec<DisplayBlock>,
+    /// Names of the attached files, those inside decrypted parts included (sanitised).
+    #[serde(default)]
+    pub attachments: Vec<SafeFileName>,
     pub signatures: Vec<SignatureView>,
     /// Some part was decrypted: remote content is blocked for the whole message.
     pub decrypted: bool,

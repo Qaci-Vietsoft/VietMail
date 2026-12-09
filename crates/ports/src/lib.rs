@@ -35,5 +35,7 @@ pub use store::{
     BlobHash, BlobRef, CompactStats, INLINE_BLOB_MAX, MailStore, MailboxRecord, MessageRecord, OutboxItem, Page,
     PendingOp, PendingOpKind, StoreMutation, SyncCursor, SyncScope,
 };
-pub use system::{AttachmentFileWriter, BrowserLauncher, Clock, Notification, NotificationKind, Notifier, SystemClock};
+pub use system::{
+    AttachmentFileWriter, BrowserLauncher, Clock, Notification, NotificationKind, Notifier, PrintService, SystemClock,
+};
 pub use web::UnsubscribeClient;

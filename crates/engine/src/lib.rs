@@ -10,6 +10,7 @@
 //! - Conversation lists ([`Query::Threads`]) and search over HTML-only messages.
 //! - Triage and protection: pin, archive, one-button spam / phishing report, sender warnings
 //!   and safe one-click unsubscribe.
+//! - Safe printing: a static print document and page, through the OS print service.
 //!
 //! Every outside dependency is a port ([`vietmail_ports`]); the composition root builds the
 //! store, the secret vault and each account's [`vietmail_ports::MailBackend`] and hands them
@@ -25,6 +26,7 @@ mod facade;
 mod folders;
 mod messages;
 mod outbox;
+mod print;
 mod protection;
 mod search;
 mod shared;

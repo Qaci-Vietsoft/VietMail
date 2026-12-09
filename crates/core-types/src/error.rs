@@ -201,6 +201,9 @@ pub enum RequiredCapability {
     /// Uploading attachments as cloud links: the account's server offers no storage, or no
     /// uploader was wired into the engine.
     CloudUpload,
+    /// No print service (the OS print spooler adapter) was wired into the engine; exporting
+    /// the static print document still works.
+    PrintService,
 }
 
 /// Why an OAuth sign-in failed.
@@ -233,6 +236,8 @@ pub enum PlatformService {
     CertificateStore,
     /// `gpg-agent` (Assuan over the `S.gpg-agent` TCP socket).
     GpgAgent,
+    /// The print spooler.
+    Printing,
 }
 
 /// Why an attachment is blocked.

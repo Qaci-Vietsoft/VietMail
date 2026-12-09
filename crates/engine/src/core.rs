@@ -12,7 +12,8 @@ use vietmail_core_types::{
 };
 use vietmail_ports::{
     BlobRef, Clock, CloudAttachmentUploader, MailBackend, MailStore, MailboxRecord, MailboxRights, MessageRecord,
-    Notification, NotificationKind, Notifier, Page, SecretStore, SpellChecker, StoreMutation, UnsubscribeClient,
+    Notification, NotificationKind, Notifier, Page, PrintService, SecretStore, SpellChecker, StoreMutation,
+    UnsubscribeClient,
 };
 use vietmail_search_index::SearchIndex;
 
@@ -36,6 +37,8 @@ pub struct EngineDeps {
     pub spell_checker: Option<Arc<dyn SpellChecker>>,
     /// Organisation storage for large attachments; without it they stay inside the message.
     pub cloud_uploader: Option<Arc<dyn CloudAttachmentUploader>>,
+    /// The OS print spooler; without it messages can still be exported for printing.
+    pub print_service: Option<Arc<dyn PrintService>>,
 }
 
 /// Tunables.
@@ -98,6 +101,7 @@ pub(crate) struct Core {
     pub unsubscribe: Option<Arc<dyn UnsubscribeClient>>,
     pub spell_checker: Option<Arc<dyn SpellChecker>>,
     pub cloud_uploader: Option<Arc<dyn CloudAttachmentUploader>>,
+    pub print_service: Option<Arc<dyn PrintService>>,
     pub config: EngineConfig,
     pub events: broadcast::Sender<DomainEvent>,
     pub accounts: Mutex<HashMap<AccountId, AccountRuntime>>,

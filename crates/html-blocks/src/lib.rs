@@ -12,14 +12,17 @@
 //! - Input is capped at 2 MiB; the output tree is never deeper than 32 levels.
 //! - Each MIME part is parsed on its own ([`render_message`]), so a tag left open in a clear part
 //!   cannot swallow a decrypted part (EFAIL direct exfiltration).
+//! - [`print_html`] writes a tree as a static, script-free print page (task 3.3).
 #![forbid(unsafe_code)]
 
 mod builder;
 mod image;
+mod print;
 
 use vietmail_core_types::{DisplayBlock, ErrorCode, ImageSource, ImageState, Inline, LimitKind, TextStyle};
 
 pub use image::{MAX_IMAGE_BYTES, MAX_IMAGE_SIDE, inline_image_state};
+pub use print::{PrintLabels, print_html};
 
 /// Largest HTML body accepted, in bytes.
 pub const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;

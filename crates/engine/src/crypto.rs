@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use vietmail_core_types::{
-    AccountId, EmailAddress, ErrorCode, MessageId, RecipientKeyProblem, SignatureCoverage,
+    AccountId, EmailAddress, ErrorCode, MessageId, RecipientKeyProblem, SafeFileName, SignatureCoverage,
     SignatureReport, SignatureStatus, UnverifiableReason,
 };
 use vietmail_html_blocks::{MAX_HTML_BYTES, MessagePart, PartBody, RenderOptions, render_message};
@@ -90,6 +90,7 @@ struct Reading<'a> {
     signatures: Vec<SignatureView>,
     problems: Vec<ErrorCode>,
     collected: Vec<CollectedCert>,
+    attachments: Vec<SafeFileName>,
     decrypted: bool,
 }
 
@@ -128,6 +129,9 @@ impl Reading<'_> {
                 }
                 SecurePart::SmimeOpaque { der } => self.smime_opaque(&der, decrypted, whole, coverage, depth),
                 SecurePart::PgpEncrypted { data } => self.pgp_encrypted(&data, whole, coverage, depth),
+                SecurePart::Attachment { filename } => {
+                    self.attachments.push(SafeFileName::sanitize(filename.as_deref().unwrap_or_default()));
+                }
             }
         }
     }
@@ -291,11 +295,12 @@ impl Core {
             signatures: Vec::new(),
             problems: Vec::new(),
             collected: Vec::new(),
+            attachments: Vec::new(),
             decrypted: false,
         };
         // Private-key operations may wait for a PIN: off the async workers.
         self.blocking(|| reading.walk(&raw, false, true, 0));
-        let Reading { parts, signatures, problems, collected, decrypted, .. } = reading;
+        let Reading { parts, signatures, problems, collected, attachments, decrypted, .. } = reading;
 
         let allowed: Vec<String> = self.setting(account, REMOTE_IMAGES)?.unwrap_or_default();
         // In Junk, or reported as junk a moment ago: no image of any kind.
@@ -340,6 +345,7 @@ impl Core {
         self.commit(account, txn)?;
         Ok(CommandResult::Reading { view: Box::new(MessageView {
             blocks,
+            attachments,
             signatures,
             decrypted,
             problems,

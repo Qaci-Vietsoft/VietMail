@@ -23,7 +23,7 @@ use vietmail_ports::{
     MailboxRights, MessageRecord, Notification, NotificationKind, Notifier, OpOutcome, Page, PushSignal, RemoteIdentity,
     RemoteMailbox, RemoteMessage, RemoteOp, RemoteSharedAccount, SearchCriterion, SearchPage, SecretBytes, SecretKey,
     SecretKind, SecretStore, ServerSearch, SubmitError, SubmitOutcome, SubmitRequest, SyncCursor, SyncScope,
-    UnsubscribeClient, CloudAttachmentUploader, SpellChecker,
+    UnsubscribeClient, CloudAttachmentUploader, PrintService, SpellChecker,
 };
 use vietmail_storage::FileMailStore;
 
@@ -828,6 +828,7 @@ pub struct Adapters {
     pub unsubscribe: Option<Arc<dyn UnsubscribeClient>>,
     pub spell_checker: Option<Arc<dyn SpellChecker>>,
     pub cloud_uploader: Option<Arc<dyn CloudAttachmentUploader>>,
+    pub print_service: Option<Arc<dyn PrintService>>,
 }
 
 impl Harness {
@@ -886,6 +887,7 @@ impl Harness {
                 unsubscribe: adapters.unsubscribe.clone(),
                 spell_checker: adapters.spell_checker.clone(),
                 cloud_uploader: adapters.cloud_uploader.clone(),
+                print_service: adapters.print_service.clone(),
             },
             config,
         )

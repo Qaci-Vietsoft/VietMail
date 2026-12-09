@@ -49,6 +49,7 @@ impl EngineFacade {
             unsubscribe: deps.unsubscribe,
             spell_checker: deps.spell_checker,
             cloud_uploader: deps.cloud_uploader,
+            print_service: deps.print_service,
             config,
             events,
             accounts: Mutex::new(HashMap::new()),
@@ -183,6 +184,8 @@ impl Core {
                 Ok(CommandResult::Done)
             }
             Command::ReadMessage { account, message } => self.cmd_read_message(account, message).await,
+            Command::ExportPrint { account, message } => self.cmd_export_print(account, message).await,
+            Command::PrintMessage { account, message } => self.cmd_print(account, message).await,
             Command::ImportPkcs12 { account, pfx, password } => self.cmd_import_pkcs12(account, pfx, &password),
             Command::SetPgpIdentity { account, certificate, signing, decryption } => {
                 self.cmd_set_pgp_identity(account, certificate, signing, decryption)

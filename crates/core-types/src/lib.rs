@@ -15,6 +15,7 @@ mod ids;
 mod keyword;
 mod mailbox;
 mod outbox;
+mod print;
 mod server_ids;
 mod signature;
 mod time;
@@ -33,6 +34,7 @@ pub use ids::{AccountId, DraftId, IdParseError, MailboxId, MessageId, OutboxItem
 pub use keyword::{Keyword, StatusWorkflowConfig};
 pub use mailbox::MailboxRole;
 pub use outbox::{OutboxRemoval, OutboxState};
+pub use print::PrintDocument;
 pub use server_ids::{GmailMsgId, JmapEmailId, ServerMailboxRef, ServerMessageRef};
 pub use signature::{SignatureCoverage, SignatureReport, SignatureStatus, UnverifiableReason};
 pub use time::{CivilDateTime, UtcTimestamp, days_in_month};

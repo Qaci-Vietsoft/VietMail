@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use vietmail_core_types::{AccountId, ErrorCode, SafeFileName, UtcTimestamp};
+use vietmail_core_types::{AccountId, ErrorCode, PrintDocument, SafeFileName, UtcTimestamp};
 
 /// Time source, injectable so outbox schedules and the 200 ms rule budget are testable.
 pub trait Clock: Send + Sync {
@@ -71,6 +71,19 @@ pub struct Notification {
 /// System notifications (toasts).
 pub trait Notifier: Send + Sync {
     fn notify(&self, notification: &Notification) -> Result<(), ErrorCode>;
+}
+
+/// Hands a message to the OS print system (Windows print spooler; "Microsoft Print to PDF"
+/// covers exporting to PDF).
+///
+/// Contract for implementations: print `html` as a static page (it is self-contained, carries
+/// its own Content-Security-Policy and needs no script), or lay out `document` natively; load
+/// no resource other than the `<img>` URLs the page names, and nothing at all when it names
+/// none. Opening the system print dialog is the adapter's choice.
+pub trait PrintService: Send + Sync {
+    /// # Errors
+    /// `platform_failure { printing }` when the spooler refuses the job or the user cancels it.
+    fn print(&self, document: &PrintDocument, html: &str) -> Result<(), ErrorCode>;
 }
 
 /// Writes a saved attachment to disk.

@@ -32,6 +32,9 @@ pub enum SecurePart {
     SmimeOpaque { der: Vec<u8> },
     /// `multipart/encrypted; protocol="application/pgp-encrypted"`: the OpenPGP message.
     PgpEncrypted { data: Vec<u8> },
+    /// A file offered for saving (not an image the HTML shows inline): its name as the sender
+    /// wrote it, hostile until sanitised (`vietmail_core_types::SafeFileName`).
+    Attachment { filename: Option<String> },
 }
 
 /// Walks `raw` (a message or a bare MIME entity) and lists its body parts and protection
@@ -125,8 +128,16 @@ fn walk(parts: &[MessagePart<'_>], id: usize, raw: &[u8], out: &mut Vec<SecurePa
         {
             out.push(SecurePart::SmimeOpaque { der: data.to_vec() });
         }
+        _ if !is_inline(part) => out.push(SecurePart::Attachment { filename: part.attachment_name().map(str::to_owned) }),
         _ => {}
     }
+}
+
+/// Shown inside the body (`Content-Disposition: inline`, or a `Content-ID` the HTML refers to)
+/// rather than offered as a file: the same rule as [`crate::parse`].
+fn is_inline(part: &MessagePart<'_>) -> bool {
+    let disposition = part.content_disposition();
+    disposition.is_some_and(|d| d.is_inline()) || (part.content_id().is_some() && !disposition.is_some_and(|d| d.is_attachment()))
 }
 
 /// Splits a message into its message headers (`From`, `Subject`…, each line with its CRLF)
@@ -219,6 +230,24 @@ mod tests {
             Content-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n--E--\r\n";
         let parts = secure_parts(raw.as_bytes(), &ParseLimits::default()).unwrap();
         assert!(matches!(&parts[0], SecurePart::PgpEncrypted { data } if data.starts_with(b"-----BEGIN PGP MESSAGE")));
+    }
+
+    #[test]
+    fn files_are_listed_by_name_but_inline_images_are_not() {
+        let raw = "Content-Type: multipart/mixed; boundary=\"M\"\r\n\r\n--M\r\n\
+            Content-Type: multipart/related; boundary=\"R\"\r\n\r\n--R\r\nContent-Type: text/html\r\n\r\n<p>x</p>\r\n\
+            --R\r\nContent-Type: image/png\r\nContent-ID: <logo>\r\n\r\nPNG\r\n--R--\r\n--M\r\n\
+            Content-Type: application/pdf; name=\"Bao cao.pdf\"\r\nContent-Disposition: attachment; filename=\"Bao cao.pdf\"\r\n\r\n\
+            %PDF\r\n--M\r\nContent-Type: text/plain\r\nContent-Disposition: attachment\r\n\r\nghi chu\r\n--M--\r\n";
+        let parts = secure_parts(raw.as_bytes(), &ParseLimits::default()).unwrap();
+        assert_eq!(
+            parts,
+            vec![
+                SecurePart::Text { html: true, text: "<p>x</p>".into() },
+                SecurePart::Attachment { filename: Some("Bao cao.pdf".into()) },
+                SecurePart::Attachment { filename: None },
+            ]
+        );
     }
 
     #[test]

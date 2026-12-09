@@ -43,7 +43,7 @@ async fn ready(h: &Harness, account: AccountId, subject: &str) -> DraftId {
 }
 
 async fn send(h: &Harness, account: AccountId, draft: DraftId, schedule: SendSchedule) -> OutboxItem {
-    match h.exec(Command::Send { account, draft, schedule }).await {
+    match h.exec(Command::Send { account, draft, schedule, acknowledge_no_attachment: false }).await {
         CommandResult::Outbox { item } => *item,
         other => panic!("{other:?}"),
     }
@@ -155,7 +155,7 @@ async fn undo_send_within_the_window_returns_the_draft_and_transmits_nothing() {
     let (h, server, a) = setup(Flavor::Jmap, "me@company.example").await;
     let id = ready(&h, a, "Oops").await;
     for bad in [4, 31] {
-        assert!(h.try_exec(Command::Send { account: a, draft: id, schedule: SendSchedule::UndoWindow { seconds: bad } }).await.is_err());
+        assert!(h.try_exec(Command::Send { account: a, draft: id, schedule: SendSchedule::UndoWindow { seconds: bad }, acknowledge_no_attachment: false }).await.is_err());
     }
     let item = send(&h, a, id, SendSchedule::UndoWindow { seconds: 15 }).await;
     assert_eq!(item.state, OutboxState::Pending { send_at: at(T0 + 15_000) });

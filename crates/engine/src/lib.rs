@@ -32,10 +32,10 @@ mod sync;
 mod threads;
 
 pub use api::{
-    AccountStatus, AccountView, Command, CommandResult, Conflict, DomainEvent, Draft, DraftAttachment, DraftContent,
+    AccountStatus, AccountView, CloudLink, Command, CommandResult, Conflict, DomainEvent, Draft, DraftAttachment, DraftContent,
     DraftKind, DraftOrigin, EngineError, MailboxView, MessageView, OriginAction, Pkcs12Password, Query, QueryResult,
     ReportKind, ReviewResolution, SecureProtocol, SecurityOptions, SecurityPolicy, SendSchedule, SignatureBlock,
-    SignatureView, Signatures, SyncReport, ThreadSort, ThreadView, UnsubscribeOption,
+    SignatureView, Signatures, SyncReport, TemplateFieldInfo, TemplateInfo, ThreadSort, ThreadView, UnsubscribeOption,
 };
 pub use core::{EngineConfig, EngineDeps};
 pub use crypto::CryptoDeps;

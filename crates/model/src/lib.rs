@@ -4,15 +4,20 @@
 //! - [`rules`]: the unified `RuleAst`, its Sieve compiler and the client-side executor (task 2.3).
 //! - [`auth_results`]: tamper-resistant `Authentication-Results` reading (task 2.5).
 //! - [`phishing`]: external senders, homograph domains, display-name addresses, link/`href` mismatches (task 2.5).
+//! - [`compose`]: forgotten-attachment reminder and salutation check on the new text (task 3.2).
+//! - [`student_templates`]: the built-in Vietnamese student template pack (task 3.2).
 #![forbid(unsafe_code)]
 
 pub mod auth_results;
+pub mod compose;
 pub mod labels;
 pub mod phishing;
 pub mod rules;
+pub mod student_templates;
 pub mod thread;
 
 pub use auth_results::{AuthResult, AuthSummary, evaluate_authentication_results};
+pub use compose::{SalutationPart, attachment_mention, missing_salutation_parts, unquoted_text};
 pub use labels::{LABEL_PREFIX, label_keyword};
 pub use phishing::{
     KnownCorrespondents, OrganizationDomains, analyze_message, check_external_sender, check_link, check_links, check_sender,
@@ -21,6 +26,7 @@ pub use rules::{
     Action, ClientMessage, ClientRunOutcome, Condition, LabelTarget, MatchMode, RULE_BUDGET, RULES_SCRIPT_NAME, Rule,
     RuleField, SieveMailbox, TextOp, compile_sieve, run_client_rules, with_rules_include,
 };
+pub use student_templates::{STUDENT_TEMPLATES, StudentTemplate, TemplateField, student_template};
 pub use thread::{
     MAX_MSG_ID_BYTES, MAX_REFERENCES, Thread, ThreadIndex, ThreadInput, normalize_subject, parse_msg_ids,
 };

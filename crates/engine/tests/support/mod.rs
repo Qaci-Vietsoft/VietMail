@@ -23,7 +23,7 @@ use vietmail_ports::{
     MailboxRights, MessageRecord, Notification, NotificationKind, Notifier, OpOutcome, Page, PushSignal, RemoteIdentity,
     RemoteMailbox, RemoteMessage, RemoteOp, RemoteSharedAccount, SearchCriterion, SearchPage, SecretBytes, SecretKey,
     SecretKind, SecretStore, ServerSearch, SubmitError, SubmitOutcome, SubmitRequest, SyncCursor, SyncScope,
-    UnsubscribeClient,
+    UnsubscribeClient, CloudAttachmentUploader, SpellChecker,
 };
 use vietmail_storage::FileMailStore;
 
@@ -205,6 +205,7 @@ impl FakeServer {
                     label_model: LabelModel::JmapMultiMailbox,
                     server_threading: true,
                     push_mode: PushMode::JmapEventSource,
+                    cloud_upload_limit: None,
                 },
                 vec![
                     mbox(flavor, "Inbox", Some(MailboxRole::Inbox)),
@@ -222,6 +223,7 @@ impl FakeServer {
                     label_model: LabelModel::GmailLabels,
                     server_threading: true,
                     push_mode: PushMode::ImapIdle,
+                    cloud_upload_limit: None,
                 },
                 vec![
                     mbox(flavor, "INBOX", Some(MailboxRole::Inbox)),
@@ -817,26 +819,45 @@ pub struct Harness {
     pub dir: Arc<tempfile::TempDir>,
     pub background: bool,
     pub crypto: Option<CryptoDeps>,
+    pub adapters: Adapters,
+}
+
+/// Optional web / compose adapters wired into the engine.
+#[derive(Clone, Default)]
+pub struct Adapters {
     pub unsubscribe: Option<Arc<dyn UnsubscribeClient>>,
+    pub spell_checker: Option<Arc<dyn SpellChecker>>,
+    pub cloud_uploader: Option<Arc<dyn CloudAttachmentUploader>>,
 }
 
 impl Harness {
     pub fn new() -> Self {
-        Self::open(Arc::new(tempfile::tempdir().unwrap()), ManualClock::new(T0), Arc::default(), false, None, None)
+        Self::with_adapters(Adapters::default())
     }
 
     /// An engine whose one-click unsubscribe requests go to `client`.
     pub fn with_unsubscribe(client: Arc<dyn UnsubscribeClient>) -> Self {
-        Self::open(Arc::new(tempfile::tempdir().unwrap()), ManualClock::new(T0), Arc::default(), false, None, Some(client))
+        Self::with_adapters(Adapters { unsubscribe: Some(client), ..Adapters::default() })
+    }
+
+    pub fn with_adapters(adapters: Adapters) -> Self {
+        Self::open(Arc::new(tempfile::tempdir().unwrap()), ManualClock::new(T0), Arc::default(), false, None, adapters)
     }
 
     pub fn background() -> Self {
-        Self::open(Arc::new(tempfile::tempdir().unwrap()), ManualClock::new(T0), Arc::default(), true, None, None)
+        Self::open(Arc::new(tempfile::tempdir().unwrap()), ManualClock::new(T0), Arc::default(), true, None, Adapters::default())
     }
 
     /// An engine with key providers, its clock at `now_ms`.
     pub fn with_crypto(crypto: CryptoDeps, now_ms: i64) -> Self {
-        Self::open(Arc::new(tempfile::tempdir().unwrap()), ManualClock::new(now_ms), Arc::default(), false, Some(crypto), None)
+        Self::open(
+            Arc::new(tempfile::tempdir().unwrap()),
+            ManualClock::new(now_ms),
+            Arc::default(),
+            false,
+            Some(crypto),
+            Adapters::default(),
+        )
     }
 
     fn open(
@@ -845,7 +866,7 @@ impl Harness {
         secrets: Arc<MemorySecrets>,
         background: bool,
         crypto: Option<CryptoDeps>,
-        unsubscribe: Option<Arc<dyn UnsubscribeClient>>,
+        adapters: Adapters,
     ) -> Self {
         let store = Arc::new(FileMailStore::open(dir.path()).unwrap());
         let notes = Arc::new(RecordingNotifier::default());
@@ -862,18 +883,20 @@ impl Harness {
                 clock: Arc::clone(&clock) as Arc<dyn Clock>,
                 notifier: Some(Arc::clone(&notes) as Arc<dyn Notifier>),
                 crypto: crypto.clone(),
-                unsubscribe: unsubscribe.clone(),
+                unsubscribe: adapters.unsubscribe.clone(),
+                spell_checker: adapters.spell_checker.clone(),
+                cloud_uploader: adapters.cloud_uploader.clone(),
             },
             config,
         )
         .unwrap();
         let events = engine.subscribe();
-        Self { engine, store, clock, secrets, notes, events, dir, background, crypto, unsubscribe }
+        Self { engine, store, clock, secrets, notes, events, dir, background, crypto, adapters }
     }
 
     /// Simulates closing and reopening the application (same disk, same clock).
     pub async fn restart(self) -> Self {
-        let Self { engine, store, clock, secrets, dir, background, crypto, unsubscribe, .. } = self;
+        let Self { engine, store, clock, secrets, dir, background, crypto, adapters, .. } = self;
         drop(engine);
         // Background tasks may still hold the store for a moment.
         let mut store = store;
@@ -889,7 +912,7 @@ impl Harness {
                 }
             }
         }
-        let h = Self::open(dir, clock, secrets, background, crypto, unsubscribe);
+        let h = Self::open(dir, clock, secrets, background, crypto, adapters);
         h.engine.start().await.unwrap();
         h
     }

@@ -79,6 +79,10 @@ pub enum ErrorCode {
     /// The message offers no unsubscribe option this client may use (see the reason).
     #[error("unsubscribe_unavailable")]
     UnsubscribeUnavailable { reason: UnsubscribeBlock },
+    /// The new text of a draft without attachments says one is attached (`matched_phrase` as
+    /// written, e.g. `gửi kèm`): send again with the acknowledgement, or attach the file.
+    #[error("possible_missing_attachment")]
+    PossibleMissingAttachment { matched_phrase: String },
 
     // ---- cryptography -------------------------------------------------------------------
     /// A signature or encryption uses an algorithm below policy (MD5, SHA-1, RSA < 2048).
@@ -192,6 +196,11 @@ pub enum RequiredCapability {
     AuthMechanism,
     /// An HTTPS client for RFC 8058 one-click unsubscribe (none was wired into the engine).
     OneClickUnsubscribe,
+    /// A spelling and grammar checker (`vs-proof-vi`) is not installed or not running.
+    SpellChecker,
+    /// Uploading attachments as cloud links: the account's server offers no storage, or no
+    /// uploader was wired into the engine.
+    CloudUpload,
 }
 
 /// Why an OAuth sign-in failed.
@@ -305,6 +314,8 @@ pub enum LimitKind {
     ServerResponse,
     /// A secret larger than the OS vault accepts (seal it under a master key instead).
     SecretSize,
+    /// A file larger than the account's cloud upload limit.
+    AttachmentSize,
 }
 
 /// The kind of entity that was not found.

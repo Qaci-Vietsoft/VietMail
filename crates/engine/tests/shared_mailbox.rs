@@ -132,7 +132,7 @@ async fn a_reply_from_the_shared_mailbox_is_sent_as_the_group_and_filed_in_its_s
     h.sync(s).await;
     assert_eq!(support.msgs_in("Drafts").len(), 1, "the draft lives in the shared Drafts");
 
-    h.exec(Command::Send { account: s, draft: draft.id, schedule: SendSchedule::Now }).await;
+    h.exec(Command::Send { account: s, draft: draft.id, schedule: SendSchedule::Now, acknowledge_no_attachment: false }).await;
     h.exec(Command::ProcessOutbox { account: s }).await;
     h.sync(s).await;
     let sent = support.st().submitted.clone();

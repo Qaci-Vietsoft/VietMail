@@ -105,7 +105,7 @@ async fn m365_tenant_without_smtp_auth_keeps_the_mail_and_never_loops() {
     for _ in 0..3 {
         outlook.st().submit_script.push_back(Err(SubmitError { code: ErrorCode::SmtpAuthDisabledByTenant, phase: SubmitPhase::BeforeCommit }));
     }
-    h.exec(Command::Send { account: a, draft: draft.id, schedule: SendSchedule::Now }).await;
+    h.exec(Command::Send { account: a, draft: draft.id, schedule: SendSchedule::Now, acknowledge_no_attachment: false }).await;
     h.exec(Command::ProcessOutbox { account: a }).await;
     for _ in 0..5 {
         h.clock.advance(HOUR_MS);
@@ -130,7 +130,7 @@ async fn transient_send_failures_retry_with_backoff_then_wait_for_the_user() {
     for _ in 0..10 {
         server.st().submit_script.push_back(Err(SubmitError { code: ErrorCode::NetworkUnavailable, phase: SubmitPhase::BeforeCommit }));
     }
-    h.exec(Command::Send { account: a, draft: draft.id, schedule: SendSchedule::Now }).await;
+    h.exec(Command::Send { account: a, draft: draft.id, schedule: SendSchedule::Now, acknowledge_no_attachment: false }).await;
     h.exec(Command::ProcessOutbox { account: a }).await;
     assert!(matches!(h.store.outbox(a).unwrap()[0].state, OutboxState::Pending { .. }), "rescheduled after backoff");
     h.exec(Command::ProcessOutbox { account: a }).await;

@@ -514,6 +514,7 @@ impl MailBackend for ImapSmtpBackend {
             label_model: if gmail { LabelModel::GmailLabels } else { LabelModel::ImapKeywords },
             server_threading: gmail,
             push_mode: if caps.has("IDLE") { PushMode::ImapIdle } else { PushMode::None },
+            cloud_upload_limit: None,
         })
     }
 

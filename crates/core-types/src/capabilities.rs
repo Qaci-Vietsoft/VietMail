@@ -19,6 +19,10 @@ pub struct AccountCapabilities {
     pub server_threading: bool,
     /// How the server pushes changes.
     pub push_mode: PushMode,
+    /// Largest file, in bytes, the account's storage accepts as a cloud link (none: attachments
+    /// travel inside the message only).
+    #[serde(default)]
+    pub cloud_upload_limit: Option<u64>,
 }
 
 impl Default for AccountCapabilities {
@@ -31,6 +35,7 @@ impl Default for AccountCapabilities {
             label_model: LabelModel::ImapKeywords,
             server_threading: false,
             push_mode: PushMode::None,
+            cloud_upload_limit: None,
         }
     }
 }

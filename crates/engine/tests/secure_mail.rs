@@ -263,7 +263,7 @@ async fn new_draft(w: &World, to: &str, text: &str, security: SecurityOptions) -
 
 /// Sends a draft now and returns the bytes handed to the server.
 async fn send_now(w: &World, draft: &Draft) -> Vec<u8> {
-    w.h.exec(Command::Send { account: w.alice, draft: draft.id, schedule: SendSchedule::Now }).await;
+    w.h.exec(Command::Send { account: w.alice, draft: draft.id, schedule: SendSchedule::Now, acknowledge_no_attachment: false }).await;
     w.h.exec(Command::ProcessOutbox { account: w.alice }).await;
     w.server.st().submitted.last().unwrap().raw.clone()
 }
@@ -379,7 +379,7 @@ async fn pgp_send_needs_a_confirmed_key_then_encrypts_to_recipient_and_sender() 
     let security = SecurityOptions { protocol: Some(SecureProtocol::OpenPgp), sign: true, encrypt: true };
     let draft = new_draft(&w, "bob@example.com", &format!("Gửi Bob {SECRET}"), security).await;
     assert_eq!(
-        w.h.try_exec(Command::Send { account: w.alice, draft: draft.id, schedule: SendSchedule::Now }).await.unwrap_err(),
+        w.h.try_exec(Command::Send { account: w.alice, draft: draft.id, schedule: SendSchedule::Now, acknowledge_no_attachment: false }).await.unwrap_err(),
         ErrorCode::CryptoRecipientKey { address: "bob@example.com".into(), problem: RecipientKeyProblem::Unconfirmed }
     );
     assert!(w.server.st().submitted.is_empty());
@@ -436,7 +436,7 @@ async fn smime_identity_from_pkcs12_signs_encrypts_and_reads_through_the_key_pro
     let security = SecurityOptions { protocol: Some(SecureProtocol::Smime), sign: true, encrypt: true };
     let to_carol = new_draft(&w, "carol@example.com", "x", security).await;
     assert_eq!(
-        w.h.try_exec(Command::Send { account: w.alice, draft: to_carol.id, schedule: SendSchedule::Now }).await.unwrap_err(),
+        w.h.try_exec(Command::Send { account: w.alice, draft: to_carol.id, schedule: SendSchedule::Now, acknowledge_no_attachment: false }).await.unwrap_err(),
         ErrorCode::CryptoRecipientKey { address: "carol@example.com".into(), problem: RecipientKeyProblem::Missing }
     );
 

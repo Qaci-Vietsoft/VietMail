@@ -51,7 +51,13 @@ impl Core {
         self.emit(DomainEvent::OutboxStateChanged { account, item, state });
     }
 
-    pub(crate) fn cmd_send(&self, account: AccountId, draft_id: DraftId, schedule: SendSchedule) -> Result<CommandResult, ErrorCode> {
+    pub(crate) fn cmd_send(
+        &self,
+        account: AccountId,
+        draft_id: DraftId,
+        schedule: SendSchedule,
+        acknowledge_no_attachment: bool,
+    ) -> Result<CommandResult, ErrorCode> {
         let rec = self.record(account)?;
         let mut draft = self.draft(account, draft_id)?;
         if draft.outbox.is_some() {
@@ -61,6 +67,13 @@ impl Core {
         let recipients: Vec<_> = c.to.iter().chain(&c.cc).chain(&c.bcc).cloned().collect();
         if recipients.is_empty() {
             return Err(ErrorCode::InvalidInput { field: InputField::Draft });
+        }
+        let attached = !c.attachments.is_empty() || !c.cloud_links.is_empty() || draft.forwarded_message.is_some();
+        if !attached
+            && !acknowledge_no_attachment
+            && let Some(matched_phrase) = vietmail_model::attachment_mention(&c.subject, &c.text)
+        {
+            return Err(ErrorCode::PossibleMissingAttachment { matched_phrase });
         }
         if rec.shared.as_ref().is_some_and(|s| s.read_only) {
             let drafts = self.mailbox_by_role(account, vietmail_core_types::MailboxRole::Drafts)?;

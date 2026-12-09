@@ -135,6 +135,8 @@ impl Session {
             label_model: LabelModel::JmapMultiMailbox,
             server_threading: true,
             push_mode,
+            // No JMAP capability announces organisation file storage yet.
+            cloud_upload_limit: None,
         }
     }
 

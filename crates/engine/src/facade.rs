@@ -47,6 +47,8 @@ impl EngineFacade {
             notifier: deps.notifier,
             crypto: deps.crypto,
             unsubscribe: deps.unsubscribe,
+            spell_checker: deps.spell_checker,
+            cloud_uploader: deps.cloud_uploader,
             config,
             events,
             accounts: Mutex::new(HashMap::new()),
@@ -164,8 +166,11 @@ impl Core {
             Command::DiscardDraft { account, draft } => self.cmd_discard_draft(account, draft),
             Command::SetSignatures { account, signatures } => self.cmd_set_signatures(account, signatures).await,
             Command::SaveTemplate { account, content } => self.cmd_save_template(account, content).await,
-            Command::Send { account, draft, schedule } => {
-                let r = self.cmd_send(account, draft, schedule)?;
+            Command::ConvertAttachmentsToLinks { account, draft } => {
+                self.cmd_convert_attachments_to_links(account, draft).await
+            }
+            Command::Send { account, draft, schedule, acknowledge_no_attachment } => {
+                let r = self.cmd_send(account, draft, schedule, acknowledge_no_attachment)?;
                 self.kick(account);
                 Ok(r)
             }
@@ -250,6 +255,9 @@ impl Core {
                 self.query_threads(account, mailbox, sort, pinned_first, page)
             }
             Query::SecurityPolicy { account } => Ok(QueryResult::SecurityPolicy { policy: self.security_policy(account)? }),
+            Query::StudentTemplates => Ok(Core::query_student_templates()),
+            Query::SpellCheck { account, draft } => self.query_spell_check(account, draft),
+            Query::SalutationCheck { account, draft } => self.query_salutation(account, draft),
         }
     }
 }

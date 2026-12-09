@@ -11,8 +11,8 @@ use vietmail_core_types::{
     UtcTimestamp,
 };
 use vietmail_ports::{
-    BlobRef, Clock, MailBackend, MailStore, MailboxRecord, MailboxRights, MessageRecord, Notification, NotificationKind,
-    Notifier, Page, SecretStore, StoreMutation, UnsubscribeClient,
+    BlobRef, Clock, CloudAttachmentUploader, MailBackend, MailStore, MailboxRecord, MailboxRights, MessageRecord,
+    Notification, NotificationKind, Notifier, Page, SecretStore, SpellChecker, StoreMutation, UnsubscribeClient,
 };
 use vietmail_search_index::SearchIndex;
 
@@ -32,6 +32,10 @@ pub struct EngineDeps {
     pub crypto: Option<crate::crypto::CryptoDeps>,
     /// HTTPS for RFC 8058 one-click unsubscribe; without it only `mailto:` unsubscribing is offered.
     pub unsubscribe: Option<Arc<dyn UnsubscribeClient>>,
+    /// `vs-proof-vi`; without it spell checking answers `capability_missing`.
+    pub spell_checker: Option<Arc<dyn SpellChecker>>,
+    /// Organisation storage for large attachments; without it they stay inside the message.
+    pub cloud_uploader: Option<Arc<dyn CloudAttachmentUploader>>,
 }
 
 /// Tunables.
@@ -50,6 +54,8 @@ pub struct EngineConfig {
     pub outbox_tick: std::time::Duration,
     /// Automatic retries of a transiently failed submission before the user must retry.
     pub max_send_retries: u32,
+    /// Attachments weighing more than this in all are offered as cloud links (bytes).
+    pub cloud_link_threshold: u64,
 }
 
 impl Default for EngineConfig {
@@ -61,6 +67,7 @@ impl Default for EngineConfig {
             push_timeout: std::time::Duration::from_secs(300),
             outbox_tick: std::time::Duration::from_secs(1),
             max_send_retries: 5,
+            cloud_link_threshold: 20 * 1024 * 1024,
         }
     }
 }
@@ -89,6 +96,8 @@ pub(crate) struct Core {
     pub notifier: Option<Arc<dyn Notifier>>,
     pub crypto: Option<crate::crypto::CryptoDeps>,
     pub unsubscribe: Option<Arc<dyn UnsubscribeClient>>,
+    pub spell_checker: Option<Arc<dyn SpellChecker>>,
+    pub cloud_uploader: Option<Arc<dyn CloudAttachmentUploader>>,
     pub config: EngineConfig,
     pub events: broadcast::Sender<DomainEvent>,
     pub accounts: Mutex<HashMap<AccountId, AccountRuntime>>,

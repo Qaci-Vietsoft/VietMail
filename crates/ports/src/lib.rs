@@ -4,13 +4,14 @@
 //! trait. Adapters implement them in higher layers (`storage`, `net` at L3; `platform-win` at L5)
 //! and are wired together only at the composition root (`apps/vietmail-cli`).
 //!
-//! Only the network ports, [`MailBackend`] and [`UnsubscribeClient`], are asynchronous (the
+//! Only the network ports, [`MailBackend`], [`UnsubscribeClient`] and [`CloudAttachmentUploader`], are asynchronous (the
 //! engine holds `Arc<dyn MailBackend>` for accounts of different kinds). Every other port is
 //! synchronous and `Send + Sync`: the engine runs them on a blocking thread, which keeps
 //! adapters free of any async runtime.
 #![forbid(unsafe_code)]
 
 mod backend;
+mod compose;
 mod crypto;
 mod secrets;
 mod store;
@@ -21,6 +22,9 @@ pub use backend::{
     ChangeSet, ChangesOutcome, ChangesRequest, ConcurrencyGuard, MailBackend, MailboxRights, OpOutcome, PushSignal,
     RemoteIdentity, RemoteMailbox, RemoteMessage, RemoteOp, RemoteSharedAccount, SearchCriterion, SearchPage,
     ServerSearch, SubmitError, SubmitOutcome, SubmitPhase, SubmitRequest,
+};
+pub use compose::{
+    CloudAttachmentUploader, CloudFile, LOCALE_VI_VN, SharedLink, SpellChecker, SpellDiagnostic, SpellTier, TextSpan,
 };
 pub use crypto::{
     CertChainVerifier, CertMetadata, ChainFailure, ChainVerdict, KeyEncryptionAlgorithm, KeyHandle, KeyInfo,

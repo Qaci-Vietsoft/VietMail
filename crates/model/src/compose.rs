@@ -1,0 +1,235 @@
+//! Compose checks on the text the user wrote: the forgotten-attachment reminder and the
+//! Vietnamese salutation structure (compose-automation spec).
+//!
+//! Only the new text counts: lines quoted with `>` and everything below a
+//! `-----Original Message-----` / `---------- Forwarded message ----------` marker belong to
+//! the history being replied to or forwarded. Phrases match whole words, case- and
+//! diacritic-insensitively (`dinh kem` written without accents is still `đính kèm`).
+
+use serde::{Deserialize, Serialize};
+use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
+
+/// Phrases saying a file is attached, folded (lower case, no diacritics, `đ` → `d`).
+const ATTACHMENT_PHRASES: &[&[&str]] = &[
+    &["dinh", "kem"],
+    &["tep", "kem"],
+    &["gui", "kem"],
+    &["file", "kem"],
+    &["kem", "theo"],
+    &["xem", "file"],
+    &["attached"],
+    &["attachment"],
+    &["attachments"],
+    &["attaching"],
+    &["enclosed"],
+];
+
+const GREETINGS: &[&[&str]] = &[&["kinh", "gui"], &["kinh", "thua"], &["thua"], &["dear"]];
+const SELF_INTRODUCTIONS: &[&[&str]] =
+    &[&["em", "la"], &["em", "ten"], &["toi", "la"], &["toi", "ten"], &["minh", "la"], &["my", "name"]];
+const CLOSINGS: &[&[&str]] = &[&["tran", "trong"], &["kinh", "thu"], &["regards"], &["sincerely"]];
+
+/// The text written for this message, without the quoted history.
+#[must_use]
+pub fn unquoted_text(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    for line in body.lines() {
+        let trimmed = line.trim_start();
+        if is_history_marker(trimmed) {
+            break;
+        }
+        if trimmed.starts_with('>') {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+fn is_history_marker(line: &str) -> bool {
+    if !line.starts_with('-') {
+        return false;
+    }
+    let folded: String = fold(line).chars.into_iter().collect();
+    folded.contains("original message") || folded.contains("forwarded message")
+}
+
+/// The first attachment phrase of the subject, else of the new body text, as written there.
+#[must_use]
+pub fn attachment_mention(subject: &str, body: &str) -> Option<String> {
+    let body = unquoted_text(body);
+    [subject, body.as_str()].into_iter().find_map(|text| {
+        let folded = fold(text);
+        let (start, end) = folded.find_first(ATTACHMENT_PHRASES)?;
+        Some(text[start..end].to_owned())
+    })
+}
+
+/// A part of the standard structure of a formal Vietnamese e-mail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SalutationPart {
+    /// First line: `Kính gửi Thầy/Cô …` (`Kính thưa`, `Thưa`, `Dear`).
+    Greeting,
+    /// `Em là …` / `Em tên là …` (`Tôi là`, `Mình là`, `My name`).
+    SelfIntroduction,
+    /// `Trân trọng` (`Kính thư`, `Regards`, `Sincerely`).
+    Closing,
+}
+
+/// The parts of the formal structure that the new text lacks (in reading order).
+/// `signature` counts for the closing.
+#[must_use]
+pub fn missing_salutation_parts(body: &str, signature: &str) -> Vec<SalutationPart> {
+    let text = unquoted_text(body);
+    let first_line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or_default();
+    let mut missing = Vec::new();
+    if fold(first_line).find_first(GREETINGS).is_none() {
+        missing.push(SalutationPart::Greeting);
+    }
+    if fold(&text).find_first(SELF_INTRODUCTIONS).is_none() {
+        missing.push(SalutationPart::SelfIntroduction);
+    }
+    if fold(&text).find_first(CLOSINGS).is_none() && fold(signature).find_first(CLOSINGS).is_none() {
+        missing.push(SalutationPart::Closing);
+    }
+    missing
+}
+
+/// A text folded for matching, one folded char per original char (combining marks merge into
+/// the char before them), with the byte range of each in the original.
+struct Folded {
+    chars: Vec<char>,
+    spans: Vec<(usize, usize)>,
+}
+
+fn fold(text: &str) -> Folded {
+    let mut chars = Vec::with_capacity(text.len());
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(text.len());
+    for (i, c) in text.char_indices() {
+        let end = i + c.len_utf8();
+        if is_combining_mark(c) {
+            if let Some(last) = spans.last_mut() {
+                last.1 = end;
+            }
+            continue;
+        }
+        let lower = c.to_lowercase().next().unwrap_or(c);
+        let base = match lower {
+            'đ' => 'd',
+            w if w.is_whitespace() => ' ',
+            other => other.nfd().next().unwrap_or(other),
+        };
+        chars.push(base);
+        spans.push((i, end));
+    }
+    Folded { chars, spans }
+}
+
+impl Folded {
+    /// Byte range (in the original) of the earliest whole-word match of any phrase.
+    fn find_first(&self, phrases: &[&[&str]]) -> Option<(usize, usize)> {
+        (0..self.chars.len()).find_map(|start| {
+            let after_word = start.checked_sub(1).and_then(|p| self.chars.get(p)).is_some_and(|c| c.is_alphanumeric());
+            if after_word {
+                return None;
+            }
+            phrases.iter().find_map(|words| {
+                let end = self.match_words(start, words)?;
+                Some((self.spans.get(start)?.0, self.spans.get(end.checked_sub(1)?)?.1))
+            })
+        })
+    }
+
+    /// The end (exclusive, in folded chars) of `words` starting at `pos`, separated by spaces
+    /// and followed by a non-alphanumeric char or the end.
+    fn match_words(&self, mut pos: usize, words: &[&str]) -> Option<usize> {
+        for (i, word) in words.iter().enumerate() {
+            if i > 0 {
+                let spaces = self.chars.get(pos..).unwrap_or_default().iter().take_while(|c| **c == ' ').count();
+                if spaces == 0 {
+                    return None;
+                }
+                pos += spaces;
+            }
+            for wc in word.chars() {
+                if self.chars.get(pos) != Some(&wc) {
+                    return None;
+                }
+                pos += 1;
+            }
+        }
+        match self.chars.get(pos) {
+            Some(c) if c.is_alphanumeric() => None,
+            _ => Some(pos),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[test]
+    fn vietnamese_and_english_phrases_are_found_as_written() {
+        let body = "Em gửi kèm báo cáo thực tập trong file đính kèm ạ";
+        assert_eq!(attachment_mention("", body).as_deref(), Some("gửi kèm"));
+        assert_eq!(attachment_mention("", "Báo cáo trong tệp kèm theo.").as_deref(), Some("tệp kèm"));
+        assert_eq!(attachment_mention("", "Please find the report ATTACHED.").as_deref(), Some("ATTACHED"));
+        assert_eq!(attachment_mention("Gửi file đính kèm", "").as_deref(), Some("đính kèm"));
+        // Typed without accents, across a line break.
+        assert_eq!(attachment_mention("", "em gui\nkem bai").as_deref(), Some("gui\nkem"));
+    }
+
+    #[test]
+    fn decomposed_vietnamese_matches_too() {
+        let nfd: String = "Em gửi kèm báo cáo".nfd().collect();
+        let found = attachment_mention("", &nfd).unwrap();
+        assert_eq!(found.nfc().collect::<String>(), "gửi kèm");
+    }
+
+    #[test]
+    fn whole_words_only() {
+        assert_eq!(attachment_mention("", "Tài liệu kèm theo đây").as_deref(), Some("kèm theo"));
+        assert_eq!(attachment_mention("", "unattached wording, reattaching"), None);
+        assert_eq!(attachment_mention("", "Giải thưởng kèm"), None);
+        assert_eq!(attachment_mention("", "kemtheo"), None);
+    }
+
+    #[test]
+    fn quoted_history_does_not_count() {
+        let reply = "Dạ em cảm ơn thầy.\r\n\r\nVào thứ Hai, thầy đã viết:\r\n> Em xem file đính kèm nhé\r\n>> attached\r\n";
+        assert_eq!(attachment_mention("Re: Lịch thi", reply), None);
+        let fwd = "Chuyển anh xem.\n---------- Forwarded message ----------\nFrom: a@b.example\nXem file đính kèm.";
+        assert_eq!(attachment_mention("Fwd: Hợp đồng", fwd), None);
+        let outlook = "OK\n-----Original Message-----\nThe contract is attached.";
+        assert_eq!(attachment_mention("", outlook), None);
+    }
+
+    #[test]
+    fn salutation_parts_are_checked_on_the_new_text() {
+        let good = "Kính gửi Thầy Nam,\n\nEm là Lan, lớp K65.\nEm xin cảm ơn thầy.\n\nTrân trọng,\nLan";
+        assert!(missing_salutation_parts(good, "").is_empty());
+        let bare = "Thầy ơi cho em hỏi điểm ạ\n> Kính gửi các em\n> Trân trọng";
+        assert_eq!(
+            missing_salutation_parts(bare, ""),
+            vec![SalutationPart::Greeting, SalutationPart::SelfIntroduction, SalutationPart::Closing]
+        );
+        // The closing may live in the signature; a greeting must open the message.
+        let late = "Em chào thầy.\nKính gửi thầy, em là Minh.";
+        assert_eq!(missing_salutation_parts(late, "Trân trọng,\nMinh"), vec![SalutationPart::Greeting]);
+    }
+
+    proptest! {
+        #[test]
+        fn never_panics_and_a_match_is_never_blank(subject in "\\PC{0,40}", body in "(\\PC|\n|>){0,200}") {
+            if let Some(found) = attachment_mention(&subject, &body) {
+                prop_assert!(!found.trim().is_empty());
+            }
+            let _ = missing_salutation_parts(&body, &subject);
+        }
+    }
+}

@@ -3,15 +3,17 @@
 //! Everything is a serde DTO with stable ids; failures are [`ErrorCode`]s (never localised
 //! text). A frontend (CLI, egui, a future unified UI over IPC) consumes these unchanged.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use vietmail_core_types::{
     AccountId, AccountRecord, AuthWarning, DisplayBlock, DraftId, EmailAddress, ErrorCode, Keyword, MailboxId,
     MessageId, OutboxItemId, OutboxState, PendingOpId, PhishingWarning, SignatureReport, ThreadId, UtcTimestamp,
 };
-use vietmail_model::Rule;
+use vietmail_model::{Rule, SalutationPart};
 use vietmail_ports::{
     BlobRef, CertMetadata, KeyHandle, MailboxRecord, MailboxRights, MessageRecord, OutboxItem, Page, RemoteMessage,
-    SecretString,
+    SecretString, SpellDiagnostic,
 };
 
 /// A state-changing request.
@@ -79,9 +81,23 @@ pub enum Command {
     DiscardDraft { account: AccountId, draft: DraftId },
     SetSignatures { account: AccountId, signatures: Signatures },
     SaveTemplate { account: AccountId, content: DraftContent },
+    /// Uploads the draft's largest attachments to the account's cloud storage, until the ones
+    /// left weigh no more than the configured threshold (20 MiB), and replaces them with
+    /// [`CloudLink`]s written into the text and HTML bodies. `capability_missing
+    /// { cloud_upload }` without storage on the account or an uploader in the engine.
+    ConvertAttachmentsToLinks { account: AccountId, draft: DraftId },
 
     // ---- outbox --------------------------------------------------------------------------
-    Send { account: AccountId, draft: DraftId, schedule: SendSchedule },
+    /// Refused with `possible_missing_attachment` when the subject or the new text (quotes
+    /// excluded) mentions an attachment and the draft has none, unless
+    /// `acknowledge_no_attachment`.
+    Send {
+        account: AccountId,
+        draft: DraftId,
+        schedule: SendSchedule,
+        #[serde(default)]
+        acknowledge_no_attachment: bool,
+    },
     /// Undo send / cancel a locally held schedule: back to Draft, nothing transmitted.
     UndoSend { account: AccountId, item: OutboxItemId },
     /// Cancels a scheduled send, on the server when it holds it.
@@ -269,6 +285,31 @@ pub enum Query {
     Threads { account: AccountId, mailbox: MailboxId, sort: ThreadSort, pinned_first: bool, page: Page },
     /// The account's sender-checking settings, defaults filled in.
     SecurityPolicy { account: AccountId },
+    /// The built-in Vietnamese student templates and their quick-fill fields.
+    StudentTemplates,
+    /// Spelling and grammar (`vs-proof-vi`, 3 tiers) of a draft's subject and plain text.
+    /// `capability_missing { spell_checker }` when no checker runs; saving and sending never
+    /// depend on it.
+    SpellCheck { account: AccountId, draft: DraftId },
+    /// The parts of the formal Vietnamese structure (`Kính gửi` / `Em là` / `Trân trọng`) the
+    /// draft's new text lacks.
+    SalutationCheck { account: AccountId, draft: DraftId },
+}
+
+/// A built-in template, for the template picker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemplateInfo {
+    pub id: String,
+    pub name: String,
+    pub fields: Vec<TemplateFieldInfo>,
+}
+
+/// A quick-fill field of a built-in template.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemplateFieldInfo {
+    pub id: String,
+    pub label: String,
+    pub default: Option<String>,
 }
 
 /// Order of a conversation list. Ties go to the most recent activity.
@@ -324,6 +365,10 @@ pub enum QueryResult {
     /// One page of conversations and how many the mailbox holds in all.
     Threads { threads: Vec<ThreadView>, total: u64 },
     SecurityPolicy { policy: SecurityPolicy },
+    StudentTemplates { templates: Vec<TemplateInfo> },
+    /// Spans are byte ranges of the draft's `subject` and `text` respectively.
+    SpellCheck { subject: Vec<SpellDiagnostic>, body: Vec<SpellDiagnostic> },
+    Salutation { missing: Vec<SalutationPart> },
 }
 
 /// One account with its live status.
@@ -390,6 +435,13 @@ pub enum DraftKind {
     Forward { message: MessageId, as_attachment: bool },
     /// A copy of a message of the `Templates` folder (the template stays untouched).
     FromTemplate { template: MessageId },
+    /// A built-in student template ([`Query::StudentTemplates`]) with its quick-fill `fields`
+    /// (field id → value); a field left out shows its default or `[Label]`.
+    StudentTemplate {
+        template: String,
+        #[serde(default)]
+        fields: BTreeMap<String, String>,
+    },
 }
 
 /// The editable part of a draft.
@@ -417,6 +469,20 @@ pub struct DraftContent {
     /// Signing / encryption applied when the draft is sent.
     #[serde(default)]
     pub security: SecurityOptions,
+    /// Files sent as download links ([`Command::ConvertAttachmentsToLinks`]), listed after the
+    /// text and before the signature in both bodies.
+    #[serde(default)]
+    pub cloud_links: Vec<CloudLink>,
+}
+
+/// An attachment uploaded to cloud storage instead of travelling inside the message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudLink {
+    pub filename: String,
+    pub size: u64,
+    /// `https://` only.
+    pub url: String,
+    pub expires_at: UtcTimestamp,
 }
 
 /// A file attached to a draft (content stored with [`Command::PutAttachment`]).

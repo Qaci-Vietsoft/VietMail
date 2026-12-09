@@ -4,16 +4,17 @@
 //! the account's `Drafts` folder, uploaded through the `pending-ops` queue like any change.
 
 use vietmail_core_types::{
-    AccountId, AccountRecord, DraftId, EmailAddress, EntityKind, ErrorCode, InputField, Keyword, MailboxRole, MessageId,
+    AccountId, AccountRecord, DraftId, EmailAddress, EntityKind, ErrorCode, InputField, Keyword, LimitKind, MailboxRole,
+    MessageId, Protocol, RequiredCapability,
 };
 use vietmail_mime_codec::{
     Attachment, Body, ForwardMode, OutgoingMessage, ParseLimits, ReplyMode, forward_seed, new_message_id, reply_seed,
 };
-use vietmail_ports::{BlobRef, PendingOpKind, StoreMutation};
+use vietmail_ports::{BlobRef, CloudFile, LOCALE_VI_VN, PendingOpKind, SpellDiagnostic, StoreMutation};
 
 use crate::api::{
-    CommandResult, Draft, DraftAttachment, DraftContent, DraftKind, DraftOrigin, OriginAction, SignatureBlock,
-    Signatures,
+    CloudLink, CommandResult, Draft, DraftAttachment, DraftContent, DraftKind, DraftOrigin, OriginAction, QueryResult,
+    SignatureBlock, Signatures, TemplateFieldInfo, TemplateInfo,
 };
 use crate::core::{Core, put_setting};
 use crate::messages::{attach_body, enqueue, local_record, own_addresses, primary_ref};
@@ -27,28 +28,77 @@ fn draft_key(id: DraftId) -> String {
     format!("{DRAFT_PREFIX}{id}")
 }
 
-/// The body as sent: the user's text followed by the signature block.
-fn body_with_signature(content: &DraftContent) -> Body {
+/// Heading of the cloud-link block written into the message.
+const LINKS_HEADING: &str = "Tệp đính kèm qua liên kết:";
+
+/// The body as sent: the user's text, the cloud links, then the signature block.
+fn body_with_signature(content: &DraftContent, utc_offset_minutes: i32) -> Body {
     let sig = content.signature.as_ref().filter(|s| !s.text.is_empty() || !s.html.is_empty());
-    let text = match sig {
-        Some(s) => format!("{}\r\n\r\n{SIG_SEPARATOR}\r\n{}", content.text, s.text),
-        None => content.text.clone(),
-    };
+    let links = &content.cloud_links;
+    let mut text = content.text.clone();
+    if !links.is_empty() {
+        text.push_str("\r\n\r\n");
+        text.push_str(LINKS_HEADING);
+        for l in links {
+            text.push_str(&format!("\r\n- {}: {} ({})", l.filename, l.url, link_details(l, utc_offset_minutes)));
+        }
+    }
+    if let Some(s) = sig {
+        text = format!("{text}\r\n\r\n{SIG_SEPARATOR}\r\n{}", s.text);
+    }
     match &content.html {
         None => Body::Plain { text },
         Some(html) => {
-            let html = match sig {
-                Some(s) if !s.html.is_empty() => format!("{html}<br><br>{SIG_SEPARATOR}<br>{}", s.html),
-                Some(s) => format!("{html}<br><br>{SIG_SEPARATOR}<br>{}", escape_html(&s.text)),
-                None => html.clone(),
-            };
+            let mut html = html.clone();
+            if !links.is_empty() {
+                html.push_str(&format!("<p>{LINKS_HEADING}</p><ul>"));
+                for l in links {
+                    html.push_str(&format!(
+                        "<li><a href=\"{}\">{}</a> ({})</li>",
+                        escape_html(&l.url),
+                        escape_html(&l.filename),
+                        link_details(l, utc_offset_minutes)
+                    ));
+                }
+                html.push_str("</ul>");
+            }
+            match sig {
+                Some(s) if !s.html.is_empty() => html = format!("{html}<br><br>{SIG_SEPARATOR}<br>{}", s.html),
+                Some(s) => html = format!("{html}<br><br>{SIG_SEPARATOR}<br>{}", escape_html(&s.text)),
+                None => {}
+            }
             Body::Rich { text, html }
         }
     }
 }
 
+/// `45 MiB, hết hạn 16/12/2026` (the date in the user's time zone).
+fn link_details(link: &CloudLink, utc_offset_minutes: i32) -> String {
+    let mib = link.size.div_ceil(1024 * 1024).max(1);
+    let d = link.expires_at.saturating_add_millis(i64::from(utc_offset_minutes) * 60_000).to_civil();
+    format!("{mib} MiB, hết hạn {:02}/{:02}/{:04}", d.day, d.month, d.year)
+}
+
 fn escape_html(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('\n', "<br>")
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\n', "<br>")
+}
+
+fn blob_size(blob: &BlobRef) -> u64 {
+    match blob {
+        BlobRef::Inline { bytes } => u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        BlobRef::Sha256 { size, .. } => *size,
+    }
+}
+
+/// A share link fit to be written into a message: `https://`, one line, no spaces.
+fn is_safe_link(url: &str) -> bool {
+    url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+        && url.len() > 8
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 fn domain_of(addr: &EmailAddress) -> String {
@@ -108,7 +158,7 @@ impl Core {
             date: self.now(),
             in_reply_to: draft.in_reply_to.clone(),
             references: draft.references.clone(),
-            body: body_with_signature(&draft.content),
+            body: body_with_signature(&draft.content, self.config.utc_offset_minutes),
             inline_images: Vec::new(),
             attachments,
             forwarded_message: forwarded,
@@ -276,6 +326,13 @@ impl Core {
                 draft.is_reply = true;
                 draft.origin = Some(DraftOrigin { account, message, action: OriginAction::Forwarded });
             }
+            DraftKind::StudentTemplate { template, fields } => {
+                let tpl = vietmail_model::student_template(&template)
+                    .ok_or(ErrorCode::InvalidInput { field: InputField::Draft })?;
+                let (subject, body) = tpl.render(&fields)?;
+                content.subject = subject;
+                content.text = body.replace('\n', "\r\n");
+            }
             DraftKind::FromTemplate { template } => {
                 let tpl = self.message(account, template)?;
                 let templates = self.mailbox_by_role(account, MailboxRole::Templates)?;
@@ -391,6 +448,115 @@ impl Core {
                 Err(e)
             }
         }
+    }
+
+    /// Uploads the largest attachments until the rest weigh no more than the threshold; they
+    /// become cloud links. All uploads succeed or the draft stays unchanged.
+    pub(crate) async fn cmd_convert_attachments_to_links(&self, account: AccountId, id: DraftId) -> Result<CommandResult, ErrorCode> {
+        let rec = self.record(account)?;
+        let draft = self.draft(account, id)?;
+        if draft.outbox.is_some() {
+            return Err(ErrorCode::InvalidTransition { from: "outbox".into(), to: "draft".into() });
+        }
+        let (Some(limit), Some(uploader)) = (rec.capabilities.cloud_upload_limit, self.cloud_uploader.clone()) else {
+            return Err(ErrorCode::CapabilityMissing { capability: RequiredCapability::CloudUpload });
+        };
+        let mut by_size: Vec<&DraftAttachment> = draft.content.attachments.iter().collect();
+        by_size.sort_by_key(|a| std::cmp::Reverse(blob_size(&a.blob)));
+        let mut total: u64 = by_size.iter().map(|a| blob_size(&a.blob)).sum();
+        let mut chosen = Vec::new();
+        for a in by_size {
+            if total <= self.config.cloud_link_threshold {
+                break;
+            }
+            let size = blob_size(&a.blob);
+            if size > limit {
+                return Err(ErrorCode::LimitExceeded { limit: LimitKind::AttachmentSize });
+            }
+            total -= size;
+            chosen.push(a.clone());
+        }
+        if chosen.is_empty() {
+            return Ok(CommandResult::Draft { draft: Box::new(draft) });
+        }
+        let mut links = Vec::with_capacity(chosen.len());
+        for a in &chosen {
+            let file = CloudFile {
+                filename: a.filename.clone(),
+                content_type: a.content_type.clone(),
+                data: self.read_blob(account, &a.blob)?,
+            };
+            let shared = uploader.upload(account, file).await?;
+            if !is_safe_link(&shared.url) {
+                return Err(ErrorCode::ProtocolViolation { protocol: Protocol::Http });
+            }
+            links.push(CloudLink {
+                filename: a.filename.clone(),
+                size: blob_size(&a.blob),
+                url: shared.url,
+                expires_at: shared.expires_at,
+            });
+        }
+        // The draft may have been edited during the uploads: apply the change to its latest state.
+        let mut draft = self.draft(account, id)?;
+        if draft.outbox.is_some() {
+            return Err(ErrorCode::InvalidTransition { from: "outbox".into(), to: "draft".into() });
+        }
+        for (a, link) in chosen.iter().zip(links) {
+            if let Some(pos) = draft.content.attachments.iter().position(|x| x == a) {
+                draft.content.attachments.remove(pos);
+                draft.content.cloud_links.push(link);
+            }
+        }
+        let draft = self.save_draft(draft)?;
+        Ok(CommandResult::Draft { draft: Box::new(draft) })
+    }
+
+    pub(crate) fn query_student_templates() -> QueryResult {
+        let templates = vietmail_model::STUDENT_TEMPLATES
+            .iter()
+            .map(|t| TemplateInfo {
+                id: t.id.to_owned(),
+                name: t.name.to_owned(),
+                fields: t
+                    .fields
+                    .iter()
+                    .map(|f| TemplateFieldInfo {
+                        id: f.id.to_owned(),
+                        label: f.label.to_owned(),
+                        default: f.default.map(str::to_owned),
+                    })
+                    .collect(),
+            })
+            .collect();
+        QueryResult::StudentTemplates { templates }
+    }
+
+    /// Runs the spell checker on the subject and the plain text; spans outside the text are dropped.
+    pub(crate) fn query_spell_check(&self, account: AccountId, id: DraftId) -> Result<QueryResult, ErrorCode> {
+        let draft = self.draft(account, id)?;
+        let checker = self
+            .spell_checker
+            .clone()
+            .ok_or(ErrorCode::CapabilityMissing { capability: RequiredCapability::SpellChecker })?;
+        let check = |text: &str| -> Result<Vec<SpellDiagnostic>, ErrorCode> {
+            let found = self.blocking(|| checker.check(text, LOCALE_VI_VN))?;
+            Ok(found
+                .into_iter()
+                .filter(|d| {
+                    d.span.start <= d.span.end
+                        && text.is_char_boundary(d.span.start)
+                        && text.is_char_boundary(d.span.end)
+                })
+                .collect())
+        };
+        Ok(QueryResult::SpellCheck { subject: check(&draft.content.subject)?, body: check(&draft.content.text)? })
+    }
+
+    pub(crate) fn query_salutation(&self, account: AccountId, id: DraftId) -> Result<QueryResult, ErrorCode> {
+        let draft = self.draft(account, id)?;
+        let signature = draft.content.signature.as_ref().map(|s| s.text.as_str()).unwrap_or_default();
+        Ok(QueryResult::Salutation { missing: vietmail_model::missing_salutation_parts(&draft.content.text, signature) })
     }
 
     /// Saves a template into the `Templates` folder (created on the server when missing); it

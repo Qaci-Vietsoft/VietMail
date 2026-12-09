@@ -152,7 +152,7 @@ impl Core {
             from: draft.from.clone(),
             to: draft.content.to.clone(),
             cc: draft.content.cc.clone(),
-            reply_to: Vec::new(),
+            reply_to: draft.content.reply_to.clone(),
             subject: draft.content.subject.clone(),
             message_id: draft.message_id.clone(),
             date: self.now(),
@@ -166,6 +166,11 @@ impl Core {
                 .calendar_reply
                 .as_ref()
                 .map(|c| vietmail_mime_codec::CalendarBody { method: c.method.clone(), text: c.text.clone() }),
+            disposition_notification_to: draft.content.request_read_receipt.then(|| draft.from.clone()),
+            disposition_report: draft.read_receipt.as_ref().map(|r| vietmail_mime_codec::DispositionReport {
+                final_recipient: r.final_recipient.clone(),
+                original_message_id: r.original_message_id.clone(),
+            }),
         })
     }
 
@@ -280,6 +285,7 @@ impl Core {
             updated_at: self.now(),
             created_by_agent: by_agent,
             calendar_reply: None,
+            read_receipt: None,
         };
         match kind {
             DraftKind::New => {}
@@ -602,6 +608,7 @@ impl Core {
             updated_at: self.now(),
             created_by_agent: false,
             calendar_reply: None,
+            read_receipt: None,
         };
         let raw = self.build_draft(&draft)?;
         let mut record = local_record(std::iter::once(templates.id).collect(), self.now());

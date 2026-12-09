@@ -203,6 +203,8 @@ impl Core {
             Command::SetPinned { account, message, pinned } => self.cmd_set_pinned(account, message, pinned),
             Command::Snooze { account, message, wake_at } => self.cmd_snooze(account, message, wake_at),
             Command::Unsnooze { account, message } => self.cmd_unsnooze(account, message),
+            Command::SendReadReceipt { account, message } => self.cmd_send_read_receipt(account, message).await,
+            Command::DeclineReadReceipt { account, message } => self.cmd_decline_read_receipt(account, message).await,
             Command::SetAutoReply { account, reply } => self.cmd_set_auto_reply(account, reply).await,
             Command::ConfirmForwarding { account, target } => self.cmd_confirm_forwarding(account, &target),
             Command::DisableForwarding { account, target } => self.cmd_disable_forwarding(account, &target).await,

@@ -45,7 +45,7 @@
 ## 5. Giai đoạn GA (Năng suất nâng cao & Nghiệp vụ Việt Nam)
 
 - [ ] 5.1 Triển khai **Sweep** (4 chế độ dọn thư theo người gửi), **Quick Steps** (chuỗi thao tác một nút cấu hình được), và **Focused Inbox** (`Focused`/`Other` cục bộ kèm ghi đè người gửi).
-- [ ] 5.2 Triển khai **Direct replies to** (tùy chỉnh `Reply-To` khi soạn), **Request read receipt** (MDN RFC 8098, hỏi xác nhận trước khi gửi hồi âm), và **AI Smart Reply** (tối đa 3 gợi ý mở ra Draft, không tự gửi).
+- [ ] 5.2 Triển khai **Direct replies to** (tùy chỉnh `Reply-To` khi soạn), **Request read receipt** (MDN RFC 8098, hỏi xác nhận trước khi gửi hồi âm), và **AI Smart Reply** (tối đa 3 gợi ý mở ra Draft, không tự gửi). *(Đã xong: `Reply-To` và MDN RFC 8098 — gửi `multipart/report` chỉ khi người dùng bấm, `$MDNSent` RFC 3503, không đề nghị trong Junk, cảnh báo khi địa chỉ nhận khác người gửi. Còn lại: AI Smart Reply, làm cùng 4.4.)*
 - [ ] 5.3 Triển khai **Tìm kiếm toàn văn trong nội dung tệp đính kèm** (`ports::AttachmentTextExtractor` cho TXT/PDF/DOCX/XLSX ≤ 10 MiB, timeout 500 ms, loại trừ tệp nguy hiểm & thư mã hóa).
 - [ ] 5.4 Triển khai bộ nhận diện **Hóa đơn điện tử XML Việt Nam** (`model::einvoice`, Thông tư 78 / Nghị định 123, parser XML tắt DTD/XXE ≤ 2 MiB, trích xuất thông tin hóa đơn & trạng thái `<DSCKS>`, xuất bảng kê CSV/JSON).
 

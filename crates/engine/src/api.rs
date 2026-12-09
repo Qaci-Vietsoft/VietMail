@@ -74,6 +74,11 @@ pub enum Command {
     /// Brings a snoozed message back now (no event).
     Unsnooze { account: AccountId, message: MessageId },
 
+    /// Sends the read receipt the sender asked for (through the outbox) and marks the message
+    /// `$MDNSent`.
+    SendReadReceipt { account: AccountId, message: MessageId },
+    /// Marks the request answered without sending anything.
+    DeclineReadReceipt { account: AccountId, message: MessageId },
     /// Automatic replies, installed on the server as their own Sieve script (`vacation`);
     /// `capability_missing { auto_reply }` without server Sieve vacation.
     SetAutoReply { account: AccountId, reply: AutoReply },
@@ -383,6 +388,9 @@ pub struct MessageView {
     /// ignored: the message still displays).
     #[serde(default)]
     pub invitation: Option<InvitationView>,
+    /// Absent in Junk, for the user's own messages, and once answered on any device.
+    #[serde(default)]
+    pub read_receipt: Option<ReadReceiptRequest>,
 }
 
 /// A read-only request.
@@ -489,6 +497,9 @@ pub struct ThreadView {
 }
 
 /// What a query returned.
+// One short-lived value per query, moved once to the caller: boxing `Draft` would only change
+// the public shape.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum QueryResult {
@@ -619,6 +630,12 @@ pub struct DraftContent {
     /// text and before the signature in both bodies.
     #[serde(default)]
     pub cloud_links: Vec<CloudLink>,
+    /// "Direct replies to": the `Reply-To` addresses (empty: replies go to the sender).
+    #[serde(default)]
+    pub reply_to: Vec<EmailAddress>,
+    /// Ask for a read receipt (`Disposition-Notification-To` set to the sending address).
+    #[serde(default)]
+    pub request_read_receipt: bool,
 }
 
 /// A snoozed message and when it comes back.
@@ -697,6 +714,26 @@ pub struct Draft {
     /// An RSVP reply's calendar part (set by the engine only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calendar_reply: Option<Box<CalendarReply>>,
+    /// A read receipt's report part (set by the engine only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_receipt: Option<Box<ReadReceiptReport>>,
+}
+
+/// What a read receipt reports (RFC 8098 `message/disposition-notification`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadReceiptReport {
+    pub final_recipient: String,
+    pub original_message_id: Option<String>,
+}
+
+/// The sender of a message asks for a read receipt. Never answered automatically: the user
+/// sends it ([`Command::SendReadReceipt`]) or declines ([`Command::DeclineReadReceipt`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadReceiptRequest {
+    /// Where the receipt would go.
+    pub to: EmailAddress,
+    /// That address is not the sender's: a receipt would tell a third party (RFC 8098 §2.1).
+    pub differs_from_sender: bool,
 }
 
 /// When to send.

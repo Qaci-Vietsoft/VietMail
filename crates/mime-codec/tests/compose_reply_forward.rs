@@ -38,6 +38,8 @@ fn outgoing(body: Body) -> OutgoingMessage {
         attachments: vec![],
         forwarded_message: None,
         calendar: None,
+        disposition_notification_to: None,
+        disposition_report: None,
     }
 }
 
@@ -274,4 +276,45 @@ fn calendar_parts_skip_attached_messages_and_find_ics_files() {
     let parts = calendar_parts(&build(&outer).unwrap(), &ParseLimits::default());
     assert_eq!(parts, vec![ICS.as_bytes().to_vec()]);
     assert!(calendar_parts(b"garbage", &ParseLimits { max_message_bytes: 3, ..ParseLimits::default() }).is_empty());
+}
+
+/// Scenario: Soạn thư kèm Direct replies to và Request read receipt.
+#[test]
+fn direct_replies_to_and_read_receipt_request_are_headers_the_reader_sees() {
+    let mut msg = outgoing(Body::Plain { text: "Xin chào".into() });
+    msg.to = vec![EmailAddress::new("partner@partner.example")];
+    msg.reply_to = vec![EmailAddress::new("team@company.example")];
+    msg.disposition_notification_to = Some(me());
+    let raw = build(&msg).unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    assert!(header_line(&text, "Reply-To").unwrap().contains("team@company.example"), "{text}");
+    assert!(header_line(&text, "Disposition-Notification-To").unwrap().contains("me@company.example"), "{text}");
+    let back = p(&raw);
+    assert_eq!(back.reply_to, [EmailAddress::new("team@company.example")]);
+    assert_eq!(back.disposition_notification_to, [me()]);
+    // A reply goes to Reply-To.
+    assert_eq!(reply_seed(&back, &[EmailAddress::new("partner@partner.example")], ReplyMode::Reply).to, [EmailAddress::new("team@company.example")]);
+
+    // An address that could inject a header is refused.
+    msg.disposition_notification_to = Some(EmailAddress::new("x@y.example>\r\nBcc: spy@evil.example"));
+    assert!(build(&msg).is_err());
+}
+
+#[test]
+fn a_read_receipt_is_a_disposition_notification_report() {
+    let mut msg = outgoing(Body::Plain { text: "Thư đã được hiển thị.".into() });
+    msg.to = vec![EmailAddress::new("sender@partner.example")];
+    msg.disposition_report = Some(vietmail_mime_codec::DispositionReport {
+        final_recipient: "me@company.example".into(),
+        original_message_id: Some("msg-1@example".into()),
+    });
+    let raw = build(&msg).unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    assert!(text.contains("multipart/report") && text.contains("report-type=\"disposition-notification\""), "{text}");
+    assert!(text.contains("message/disposition-notification"), "{text}");
+    assert!(text.contains("Final-Recipient: rfc822;me@company.example\r\n"), "{text}");
+    assert!(text.contains("Original-Message-ID: <msg-1@example>\r\n"), "{text}");
+    assert!(text.contains("Disposition: manual-action/MDN-sent-manually; displayed\r\n"), "{text}");
+    // A receipt never asks for a receipt.
+    assert!(header_line(&text, "Disposition-Notification-To").is_none());
 }

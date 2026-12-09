@@ -711,6 +711,13 @@ impl DesktopApp {
                 let assignee = if assign_me { self.my_address() } else { None };
                 self.changed("Đã cập nhật trạng thái xử lý.", Some(message), Command::SetWorkflow { account, message, status, assignee });
             }
+            ReadIntent::ReadReceipt { send } => {
+                if send {
+                    self.changed("Đã gửi xác nhận đã đọc.", Some(message), Command::SendReadReceipt { account, message });
+                } else {
+                    self.changed("", Some(message), Command::DeclineReadReceipt { account, message });
+                }
+            }
             ReadIntent::Snooze { choice } => {
                 let wake_at = choice.wake_at(self.clock.now_utc());
                 self.open.retain(|m| *m != message);

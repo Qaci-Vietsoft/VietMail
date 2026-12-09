@@ -33,6 +33,8 @@ impl Keyword {
     pub const PINNED: &'static str = "vm-pinned";
     /// Snoozed: hidden from `Inbox` until its wake time (the schedule is a local setting).
     pub const SNOOZED: &'static str = "vm-snoozed";
+    /// A read receipt was sent or declined (RFC 3503): no device asks again.
+    pub const MDN_SENT: &'static str = "$mdnsent";
     /// `$junk`: the user (or the server's filter) judged the message spam or phishing.
     pub const JUNK: &'static str = "$junk";
     /// `$notjunk`: the user judged the message legitimate.

@@ -27,6 +27,7 @@ mod crypto;
 mod facade;
 mod folders;
 mod forwarding;
+mod receipts;
 mod messages;
 mod outbox;
 mod print;
@@ -41,7 +42,8 @@ mod threads;
 pub use api::{
     AccountStatus, AccountView, AttachmentView, CalendarReply, CalendarSync, CloudLink, Command, CommandResult, Conflict,
     DomainEvent, Draft, DraftAttachment, DraftContent, DraftKind, DraftOrigin, EngineError, InvitationApproval,
-    InvitationView, MailboxView, MessageView, SnoozedView, OriginAction, Pkcs12Password, Query, QueryResult, ReportKind,
+    InvitationView, MailboxView, MessageView, SnoozedView, OriginAction, Pkcs12Password, Query, QueryResult, ReadReceiptReport,
+    ReadReceiptRequest, ReportKind,
     ReviewResolution, SecureProtocol, SecurityOptions, SecurityPolicy, SendSchedule, SignatureBlock, SignatureView,
     Signatures, SyncReport, TemplateFieldInfo, TemplateInfo, ThreadSort, ThreadView, UnsubscribeOption,
 };

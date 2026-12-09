@@ -56,6 +56,9 @@ pub struct Compose {
     pub security: SecurityOptions,
     /// `dd/mm/yyyy hh:mm`, Vietnam time.
     send_at: String,
+    /// "Trả lời trực tiếp tới" (`Reply-To`), comma separated.
+    pub reply_to: String,
+    pub read_receipt: bool,
 }
 
 impl Compose {
@@ -71,6 +74,8 @@ impl Compose {
             bcc: join(&c.bcc),
             subject: c.subject.clone(),
             text: c.text.clone(),
+            reply_to: join(&c.reply_to),
+            read_receipt: c.request_read_receipt,
             base: c.clone(),
             attachments: c.attachments.clone(),
             reminder: None,
@@ -102,6 +107,8 @@ impl Compose {
         c.text.clone_from(&self.text);
         c.attachments.clone_from(&self.attachments);
         c.security = self.security;
+        c.reply_to = split(&self.reply_to);
+        c.request_read_receipt = self.read_receipt;
         c
     }
 
@@ -162,6 +169,12 @@ impl Compose {
                     ui.checkbox(&mut self.security.sign, "Ký số");
                     ui.checkbox(&mut self.security.encrypt, "Mã hóa");
                 });
+            });
+            ui.menu_button("✉ Tùy chọn", |ui| {
+                ui.checkbox(&mut self.read_receipt, "Yêu cầu xác nhận đã đọc")
+                    .on_hover_text("Người nhận được hỏi có gửi xác nhận hay không; nhiều người sẽ không gửi.");
+                ui.label("Trả lời trực tiếp tới");
+                ui.add(eframe::egui::TextEdit::singleline(&mut self.reply_to).hint_text("trống: trả lời về địa chỉ gửi"));
             });
         });
     }

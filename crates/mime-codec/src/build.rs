@@ -81,6 +81,37 @@ pub struct OutgoingMessage {
     pub forwarded_message: Option<Vec<u8>>,
     /// A meeting reply carried beside the body.
     pub calendar: Option<CalendarBody>,
+    /// `Disposition-Notification-To` (RFC 8098): asks the recipient for a read receipt.
+    pub disposition_notification_to: Option<EmailAddress>,
+    /// This message is a read receipt: the body becomes `multipart/report`.
+    pub disposition_report: Option<DispositionReport>,
+}
+
+/// A read receipt (message disposition notification, RFC 8098), always sent manually.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispositionReport {
+    /// The address that read the message (`Final-Recipient`).
+    pub final_recipient: String,
+    /// The `Message-ID` of the message that was read, without brackets.
+    pub original_message_id: Option<String>,
+}
+
+/// `Reporting-UA` of every read receipt.
+pub const REPORTING_UA: &str = "VietMail";
+
+fn report_part(body: MimePart<'static>, r: &DispositionReport) -> MimePart<'static> {
+    let recipient = single_line(r.final_recipient.trim());
+    // RFC 6533: an address that is not ASCII is typed `utf-8`.
+    let kind = if recipient.is_ascii() { "rfc822" } else { "utf-8" };
+    let mut fields = format!("Reporting-UA: {REPORTING_UA}\r\nFinal-Recipient: {kind};{recipient}\r\n");
+    if let Some(id) = r.original_message_id.as_ref().filter(|id| is_valid_msg_id(id)) {
+        fields.push_str(&format!("Original-Message-ID: <{id}>\r\n"));
+    }
+    fields.push_str("Disposition: manual-action/MDN-sent-manually; displayed\r\n");
+    let encoding = if fields.is_ascii() { "7bit" } else { "8bit" };
+    let notification = MimePart::new("message/disposition-notification", fields).transfer_encoding(encoding);
+    let content_type = ContentType::new("multipart/report").attribute("report-type", "disposition-notification");
+    MimePart::new(content_type, vec![body, notification])
 }
 
 /// Writes the message as RFC 5322 bytes (CRLF line endings).
@@ -105,6 +136,9 @@ pub fn build(msg: &OutgoingMessage) -> Result<Vec<u8>, ErrorCode> {
     }
     if !msg.reply_to.is_empty() {
         b = b.reply_to(address_list(&msg.reply_to)?);
+    }
+    if let Some(to) = &msg.disposition_notification_to {
+        b = b.header("Disposition-Notification-To", address(to)?);
     }
     if let Some(id) = msg.in_reply_to.as_ref().filter(|id| is_valid_msg_id(id)) {
         b = b.in_reply_to(id.clone());
@@ -147,6 +181,10 @@ fn body_tree(msg: &OutgoingMessage) -> MimePart<'static> {
         only
     } else {
         MimePart::new("multipart/alternative", alternatives)
+    };
+    let content = match &msg.disposition_report {
+        Some(r) => report_part(content, r),
+        None => content,
     };
 
     let mut mixed: Vec<MimePart<'static>> = msg

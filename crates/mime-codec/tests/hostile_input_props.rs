@@ -45,6 +45,8 @@ proptest! {
             attachments: vec![],
             forwarded_message: None,
             calendar: None,
+            disposition_notification_to: None,
+            disposition_report: None,
         };
         let back = parse(&build(&msg).unwrap(), &ParseLimits::default()).unwrap();
         let back_subject = back.subject.unwrap_or_default();

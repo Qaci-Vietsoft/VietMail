@@ -90,6 +90,8 @@ pub enum ReadIntent {
     Workflow { status: Option<String>, assign_me: bool },
     /// Hide from Hộp thư đến until the chosen time.
     Snooze { choice: SnoozeChoice },
+    /// Answer the sender's read receipt request.
+    ReadReceipt { send: bool },
 }
 
 /// The wake times offered by the "Tạm ẩn" menu.
@@ -307,6 +309,20 @@ pub fn message(
             }
             if let Some(inv) = &view.invitation {
                 invitation_card(ui, inv, &mut ask);
+            }
+            if let Some(req) = &view.read_receipt {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("Người gửi yêu cầu xác nhận đã đọc (gửi tới {}).", req.to.addr));
+                    if req.differs_from_sender {
+                        ui.colored_label(Color32::from_rgb(190, 40, 40), "Địa chỉ này không phải người gửi.");
+                    }
+                    if ui.small_button("Gửi xác nhận").clicked() {
+                        ask(ReadIntent::ReadReceipt { send: true });
+                    }
+                    if ui.small_button("Không gửi").clicked() {
+                        ask(ReadIntent::ReadReceipt { send: false });
+                    }
+                });
             }
             if let Some(files) = files.filter(|f| !f.is_empty()) {
                 for file in files {
@@ -663,6 +679,7 @@ mod tests {
             auth_warnings: Vec::new(),
             unsubscribe: None,
             invitation: None,
+            read_receipt: None,
         }
     }
 

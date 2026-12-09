@@ -1,6 +1,6 @@
 //! Reading a message into owned values.
 
-use mail_parser::{Address, HeaderValue, MessageParser, MessagePart, MimeHeaders, PartType};
+use mail_parser::{Address, HeaderName, HeaderValue, MessageParser, MessagePart, MimeHeaders, PartType};
 use vietmail_core_types::{EmailAddress, ErrorCode, InputField, LimitKind, UtcTimestamp};
 
 use crate::ids::{MAX_REFERENCES, keep_last_valid};
@@ -48,6 +48,8 @@ pub struct ParsedMessage {
     pub subject: Option<String>,
     pub from: Vec<EmailAddress>,
     pub reply_to: Vec<EmailAddress>,
+    /// `Disposition-Notification-To` (RFC 8098): where the sender wants a read receipt.
+    pub disposition_notification_to: Vec<EmailAddress>,
     pub to: Vec<EmailAddress>,
     pub cc: Vec<EmailAddress>,
     pub date: Option<UtcTimestamp>,
@@ -104,6 +106,7 @@ pub fn parse(raw: &[u8], limits: &ParseLimits) -> Result<ParsedMessage, ErrorCod
         subject: msg.subject().map(str::to_owned),
         from: addresses(msg.from()),
         reply_to: addresses(msg.reply_to()),
+        disposition_notification_to: msg.header_raw(HeaderName::DispositionNotificationTo).map(address_header).unwrap_or_default(),
         to: addresses(msg.to()),
         cc: addresses(msg.cc()),
         date: msg.date().map(|d| UtcTimestamp::from_unix_seconds(d.to_timestamp())),
@@ -149,6 +152,17 @@ fn id_list(v: &HeaderValue<'_>) -> Vec<String> {
         HeaderValue::Text(s) => vec![s.to_string()],
         _ => Vec::new(),
     }
+}
+
+/// The addresses of a header the parser left raw, read with the same address parser as `To`.
+fn address_header(raw: &str) -> Vec<EmailAddress> {
+    /// More than any real address list; a longer value is ignored.
+    const MAX: usize = 4096;
+    if raw.len() > MAX {
+        return Vec::new();
+    }
+    let one = format!("To:{raw}\r\n\r\n");
+    MessageParser::default().parse_headers(one.as_bytes()).map(|m| addresses(m.to())).unwrap_or_default()
 }
 
 fn addresses(a: Option<&Address<'_>>) -> Vec<EmailAddress> {

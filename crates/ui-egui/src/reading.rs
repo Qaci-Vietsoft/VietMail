@@ -92,6 +92,11 @@ pub enum ReadIntent {
     Snooze { choice: SnoozeChoice },
     /// Answer the sender's read receipt request.
     ReadReceipt { send: bool },
+    /// Clear this sender's mail out of the folder into Thùng rác.
+    Sweep { mode: vietmail_model::SweepMode },
+    /// Always show this sender in that tab of Hộp thư đến.
+    FocusSender { focus: vietmail_model::Focus },
+    QuickStep { name: String },
 }
 
 /// The wake times offered by the "Tạm ẩn" menu.
@@ -146,6 +151,8 @@ pub struct ReadContext {
     pub labels: Vec<String>,
     /// The account is a shared mailbox: show the work status menu.
     pub shared: bool,
+    /// Names of the account's Quick Steps.
+    pub quick_steps: Vec<String>,
 }
 
 const DANGER: Color32 = Color32::from_rgb(190, 40, 40);
@@ -204,6 +211,40 @@ pub fn message(
         if ui.button("Chưa đọc").clicked() {
             ask(ReadIntent::MarkUnread);
         }
+        if !context.quick_steps.is_empty() {
+            ui.menu_button("⚡ Thao tác nhanh", |ui| {
+                for name in &context.quick_steps {
+                    if ui.button(name).clicked() {
+                        ask(ReadIntent::QuickStep { name: name.clone() });
+                        ui.close();
+                    }
+                }
+            });
+        }
+        ui.menu_button("🧹 Dọn thư", |ui| {
+            use vietmail_model::{Focus, SweepMode};
+            ui.label(RichText::new(format!("Thư từ {} trong thư mục này:", summary.from)).weak());
+            for (mode, label) in [
+                (SweepMode::MoveAll, "Xóa tất cả"),
+                (SweepMode::MoveAllAndFuture, "Xóa tất cả và cả thư sau này"),
+                (SweepMode::KeepLatest, "Chỉ giữ thư mới nhất"),
+                (SweepMode::KeepRecent { days: 10 }, "Xóa thư cũ hơn 10 ngày"),
+            ] {
+                if ui.button(label).clicked() {
+                    ask(ReadIntent::Sweep { mode });
+                    ui.close();
+                }
+            }
+            ui.separator();
+            if ui.button("Luôn đưa người gửi này vào Ưu tiên").clicked() {
+                ask(ReadIntent::FocusSender { focus: Focus::Focused });
+                ui.close();
+            }
+            if ui.button("Luôn đưa người gửi này vào Khác").clicked() {
+                ask(ReadIntent::FocusSender { focus: Focus::Other });
+                ui.close();
+            }
+        });
         ui.menu_button("⏰ Tạm ẩn", |ui| {
             for choice in SnoozeChoice::ALL {
                 if ui.button(choice.label()).clicked() {

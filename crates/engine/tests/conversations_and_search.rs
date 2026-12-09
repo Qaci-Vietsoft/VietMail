@@ -32,7 +32,7 @@ fn text(from: &str, subject: &str, id: &str, in_reply_to: Option<&str>, body: &s
 
 async fn threads(h: &Harness, account: AccountId, sort: ThreadSort, pinned_first: bool, page: Page) -> (Vec<ThreadView>, u64) {
     let mailbox = h.role(account, MailboxRole::Inbox);
-    match h.query(Query::Threads { account, mailbox, sort, pinned_first, page }).await {
+    match h.query(Query::Threads { account, mailbox, sort, pinned_first, page, focus: None }).await {
         QueryResult::Threads { threads, total } => (threads, total),
         other => panic!("{other:?}"),
     }

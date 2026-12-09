@@ -7,6 +7,7 @@
 //! - [`ical`]: iCalendar invitations and the RSVP reply writer (task 3.4).
 //! - [`compose`]: forgotten-attachment reminder and salutation check on the new text (task 3.2).
 //! - [`student_templates`]: the built-in Vietnamese student template pack (task 3.2).
+//! - [`triage`]: Sweep targets, Quick Step checks and the Focused / Other split.
 #![forbid(unsafe_code)]
 
 pub mod auth_results;
@@ -17,6 +18,7 @@ pub mod phishing;
 pub mod rules;
 pub mod student_templates;
 pub mod thread;
+pub mod triage;
 
 pub use auth_results::{AuthResult, AuthSummary, evaluate_authentication_results};
 pub use compose::{SalutationPart, attachment_mention, missing_salutation_parts, unquoted_text};
@@ -30,6 +32,10 @@ pub use rules::{
     run_client_rules, sieve_redirects, with_include, with_rules_include,
 };
 pub use student_templates::{STUDENT_TEMPLATES, StudentTemplate, TemplateField, student_template};
+pub use triage::{
+    Focus, FocusSignals, MAX_QUICK_ACTIONS, MAX_QUICK_STEPS, QuickAction, QuickStep, SweepMode, classify, sweep_targets,
+    validate_quick_steps,
+};
 pub use thread::{
     MAX_MSG_ID_BYTES, MAX_REFERENCES, Thread, ThreadIndex, ThreadInput, normalize_subject, parse_msg_ids,
 };

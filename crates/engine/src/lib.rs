@@ -28,6 +28,7 @@ mod facade;
 mod folders;
 mod forwarding;
 mod receipts;
+mod triage;
 mod messages;
 mod outbox;
 mod print;

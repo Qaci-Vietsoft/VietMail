@@ -8,6 +8,18 @@ const MAX_UNSUBSCRIBE_URIS: usize = 16;
 /// The exact `List-Unsubscribe-Post` value RFC 8058 defines.
 const ONE_CLICK: &str = "List-Unsubscribe=One-Click";
 
+/// Mass mail: a mailing list (`List-Id`, `List-Unsubscribe`, RFC 2919/2369), `Precedence:
+/// bulk|list|junk`, or an automatic sender (`Auto-Submitted` other than `no`, RFC 3834).
+#[must_use]
+pub fn is_bulk(raw: &[u8]) -> bool {
+    let has = |name: &str| !header_values(raw, name).is_empty();
+    let precedence = header_values(raw, "Precedence")
+        .iter()
+        .any(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "bulk" | "list" | "junk"));
+    let automatic = header_values(raw, "Auto-Submitted").iter().any(|v| !v.trim().eq_ignore_ascii_case("no"));
+    has("List-Id") || has("List-Unsubscribe") || precedence || automatic
+}
+
 /// Every value of the header `name` (case-insensitive), unfolded, top of the message first.
 #[must_use]
 pub fn header_values(raw: &[u8], name: &str) -> Vec<String> {

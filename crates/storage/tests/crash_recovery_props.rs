@@ -31,6 +31,7 @@ fn msg(mailbox: MailboxId, i: i64) -> MessageRecord {
         size: 0,
         has_attachment: false,
         encrypted: false,
+        bulk: false,
         body: None,
     }
 }

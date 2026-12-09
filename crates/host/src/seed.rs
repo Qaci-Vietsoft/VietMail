@@ -125,6 +125,7 @@ impl Seed {
             size: u64::try_from(m.raw.len()).unwrap_or(u64::MAX),
             has_attachment: parsed.as_ref().is_some_and(|p| p.attachments.iter().any(|a| !a.inline)),
             encrypted: false,
+            bulk: vietmail_mime_codec::is_bulk(m.raw),
             body: Some(body),
         };
         self.store.apply(account, vec![StoreMutation::UpsertMessage { message: record }])?;

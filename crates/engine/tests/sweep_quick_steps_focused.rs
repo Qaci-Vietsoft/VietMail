@@ -1,0 +1,134 @@
+//! folders-labels-rules › Sweep and Quick Steps Automation; email-threading › Focused Inbox.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
+mod support;
+
+use support::{DAY_MS, FakeServer, Flavor, HOUR_MS, Harness, T0, mail};
+use vietmail_core_types::{AccountId, EmailAddress, Keyword, MailboxRole, UtcTimestamp};
+use vietmail_engine::{Command, CommandResult, Query, QueryResult, ThreadSort};
+use vietmail_model::{Focus, QuickAction, QuickStep, SweepMode};
+use vietmail_ports::Page;
+
+const ME: &str = "me@company.example";
+
+async fn setup() -> (Harness, std::sync::Arc<FakeServer>, AccountId) {
+    let h = Harness::new();
+    let server = FakeServer::new(Flavor::Jmap, ME);
+    let a = h.add(ME, Flavor::Jmap.provider(), &server).await;
+    (h, server, a)
+}
+
+fn at(ms: i64) -> UtcTimestamp {
+    UtcTimestamp::from_millis(ms)
+}
+
+/// Dọn thư theo người gửi bằng Sweep giữ lại thư mới nhất.
+#[tokio::test(flavor = "multi_thread")]
+async fn sweep_keeps_the_latest_and_moves_the_rest_to_trash_through_pending_ops() {
+    let (h, server, a) = setup().await;
+    for i in 0..5 {
+        server.deliver(mail("promo@shop.example", ME, &format!("Khuyến mãi {i}"), &format!("p{i}@shop"), "Giảm giá"), &["Inbox"], at(T0 - (5 - i) * DAY_MS));
+    }
+    server.deliver(mail("boss@company.example", ME, "Họp", "b1@c", "9h"), &["Inbox"], at(T0 - DAY_MS));
+    h.sync(a).await;
+    let (inbox, trash) = (h.role(a, MailboxRole::Inbox), h.role(a, MailboxRole::Trash));
+    let mode = SweepMode::KeepLatest;
+    let sender = EmailAddress::new("Promo@Shop.example");
+    assert_eq!(h.exec(Command::Sweep { account: a, mailbox: inbox, sender, mode, to: trash }).await, CommandResult::Swept { moved: 4 });
+
+    let left: Vec<String> = h.messages(a, inbox).into_iter().map(|m| m.subject).collect();
+    assert!(left.contains(&"Khuyến mãi 4".to_owned()) && left.contains(&"Họp".to_owned()) && left.len() == 2, "{left:?}");
+    assert_eq!(h.messages(a, trash).len(), 4);
+    assert_eq!(h.pending(a), 4, "queued, one op per message");
+    h.sync(a).await;
+    assert_eq!(server.msgs_in("Trash").len(), 4);
+    assert_eq!(h.pending(a), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sweep_now_and_in_the_future_saves_a_rule() {
+    let (h, server, a) = setup().await;
+    server.deliver(mail("news@shop.example", ME, "Bản tin", "n1@shop", "x"), &["Inbox"], at(T0 - DAY_MS));
+    h.sync(a).await;
+    let (inbox, trash) = (h.role(a, MailboxRole::Inbox), h.role(a, MailboxRole::Trash));
+    let sender = EmailAddress::new("news@shop.example");
+    h.exec(Command::Sweep { account: a, mailbox: inbox, sender, mode: SweepMode::MoveAllAndFuture, to: trash }).await;
+    let QueryResult::Rules { rules } = h.query(Query::Rules { account: a }).await else { panic!() };
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].actions, [vietmail_model::Action::MoveTo { mailbox: trash }]);
+    // Sweeping into the same folder, or with no address, is refused.
+    let same = Command::Sweep { account: a, mailbox: inbox, sender: EmailAddress::new("x@y.example"), mode: SweepMode::MoveAll, to: inbox };
+    assert!(h.try_exec(same).await.is_err());
+}
+
+/// Chạy chuỗi thao tác một nút bằng Quick Steps.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quick_step_labels_marks_read_and_archives_in_one_go() {
+    let (h, server, a) = setup().await;
+    server.deliver(mail("team@company.example", ME, "Báo cáo tuần", "r1@c", "Đính kèm"), &["Inbox"], at(T0 - HOUR_MS));
+    h.sync(a).await;
+    let inbox = h.role(a, MailboxRole::Inbox);
+    let report = h.by_subject(a, inbox, "Báo cáo tuần").id;
+    let step = QuickStep {
+        name: "Hoàn tất báo cáo".into(),
+        actions: vec![QuickAction::AddLabel { label: "Đã xử lý".into() }, QuickAction::MarkRead, QuickAction::Archive],
+    };
+    h.exec(Command::SaveQuickSteps { account: a, steps: vec![step.clone()] }).await;
+    assert_eq!(h.query(Query::QuickSteps { account: a }).await, QueryResult::QuickSteps { steps: vec![step] });
+    // A move before the last step is refused when saved.
+    let bad = QuickStep { name: "Sai".into(), actions: vec![QuickAction::Delete, QuickAction::MarkRead] };
+    assert!(h.try_exec(Command::SaveQuickSteps { account: a, steps: vec![bad] }).await.is_err());
+
+    h.exec(Command::RunQuickStep { account: a, name: "hoàn tất báo cáo".into(), message: report, mailbox: inbox }).await;
+    let m = h.message(a, report).unwrap();
+    assert!(!m.mailboxes.contains(&inbox), "archived");
+    assert!(m.keywords.iter().any(|k| k.as_str() == Keyword::SEEN));
+    let labelled = m.mailboxes.iter().any(|id| h.mailboxes(a).iter().any(|b| b.id == *id && b.name == "Đã xử lý"));
+    assert!(labelled, "{:?}", m.mailboxes);
+    assert!(h.pending(a) >= 3, "all three changes queued for the server");
+    h.sync(a).await;
+    assert_eq!(h.pending(a), 0);
+    assert!(server.msgs_in("Inbox").is_empty());
+}
+
+async fn tab(h: &Harness, a: AccountId, focus: Focus) -> Vec<String> {
+    let inbox = h.role(a, MailboxRole::Inbox);
+    let q = Query::Threads {
+        account: a,
+        mailbox: inbox,
+        sort: ThreadSort::DateDesc,
+        pinned_first: false,
+        page: Page { offset: 0, limit: 50 },
+        focus: Some(focus),
+    };
+    let QueryResult::Threads { threads, .. } = h.query(q).await else { panic!() };
+    threads.into_iter().map(|t| t.subject).collect()
+}
+
+/// Phân loại hộp thư Ưu tiên và Khác kèm ghi đè người gửi.
+#[tokio::test(flavor = "multi_thread")]
+async fn colleagues_are_focused_newsletters_are_other_and_the_user_can_move_a_sender() {
+    let (h, server, a) = setup().await;
+    // The user wrote to the colleague before.
+    server.deliver(mail(ME, "dong.nghiep@company.example", "Re: Kế hoạch", "s1@c", "OK"), &["Sent"], at(T0 - 2 * DAY_MS));
+    server.deliver(mail("dong.nghiep@company.example", ME, "Kế hoạch", "c1@c", "Anh xem"), &["Inbox"], at(T0 - HOUR_MS));
+    let promo = String::from_utf8(mail("deals@shop.example", ME, "Siêu sale", "d1@shop", "Giảm 50%")).unwrap().replacen(
+        "Subject:",
+        "List-Unsubscribe: <https://shop.example/u>\r\nPrecedence: bulk\r\nSubject:",
+        1,
+    );
+    server.deliver(promo.clone().into_bytes(), &["Inbox"], at(T0 - 2 * HOUR_MS));
+    h.sync(a).await;
+    assert_eq!(tab(&h, a, Focus::Focused).await, ["Kế hoạch"]);
+    assert_eq!(tab(&h, a, Focus::Other).await, ["Siêu sale"]);
+
+    let sender = EmailAddress::new("deals@shop.example");
+    h.exec(Command::SetFocusOverride { account: a, sender, focus: Some(Focus::Focused) }).await;
+    // Current and future mail of that sender.
+    let next = promo.replace("Siêu sale", "Sale cuối tuần").replace("d1@shop", "d2@shop");
+    server.deliver(next.into_bytes(), &["Inbox"], at(T0 - 30 * 60_000));
+    h.sync(a).await;
+    let focused = tab(&h, a, Focus::Focused).await;
+    assert!(focused.contains(&"Siêu sale".to_owned()) && focused.contains(&"Sale cuối tuần".to_owned()), "{focused:?}");
+    assert!(tab(&h, a, Focus::Other).await.is_empty());
+}

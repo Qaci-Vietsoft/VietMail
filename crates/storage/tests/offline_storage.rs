@@ -72,6 +72,7 @@ fn message(mailbox: MailboxId, received: i64, body: Option<BlobRef>) -> MessageR
         size: 0,
         has_attachment: false,
         encrypted: false,
+        bulk: false,
         body,
     }
 }

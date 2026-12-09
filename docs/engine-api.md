@@ -55,6 +55,8 @@ Thao tác trên thư được ghi cục bộ trước và đưa vào hàng đợ
 | Thư mục | `create_folder`, `rename_folder`, `move_folder`, `delete_folder` | `mailbox` / `done` |
 | Bộ lọc | `save_rules` (Sieve nếu server hỗ trợ, ngược lại chạy ở client) | `rules_saved {on_server}` |
 | Tạm ẩn | `snooze {message, wake_at}`, `unsnooze {message}` | `done` |
+| Dọn thư | `sweep {mailbox, sender, mode: move_all\|move_all_and_future\|keep_latest\|keep_recent {days}, to}`, `set_focus_override {sender, focus: focused\|other\|null}` | `swept {moved}` / `done` |
+| Thao tác nhanh | `save_quick_steps {steps}`, `run_quick_step {name, message, mailbox}` | `done` |
 | Xác nhận đã đọc | `send_read_receipt {message}`, `decline_read_receipt {message}` | `outbox` / `done` |
 | Trả lời tự động | `set_auto_reply {reply: AutoReply}` (script Sieve `vacation` riêng `vietmail-vacation`, được `include` cùng bộ lọc) | `done` |
 | Chuyển tiếp ra ngoài | `confirm_forwarding {target}`, `disable_forwarding {target}` | `done` |
@@ -72,6 +74,8 @@ Quy tắc Frontend phải tôn trọng:
 - **Xung đột**: `conflict` / `ConflictDetected` nghĩa là không có gì bị ghi đè; hiển thị và để người dùng chọn.
 - **Lời mời họp**: `MessageView.invitation` (chỉ thư không mã hóa) có `method` (`request`/`cancel`), `event` (giờ đã quy đổi trong `start.utc` khi biết múi giờ), `approval: trusted|pending_approval`, `my_status`, `answered`, `can_respond`. Không gì được đưa vào `VietCalendar` khi thư tới; chỉ khi người dùng bấm trả lời (`respond_to_invitation`) hoặc xóa cuộc họp đã hủy. Lời mời `pending_approval` (người lạ, hoặc thư có cảnh báo) phải hiện cảnh báo rõ. Phản hồi iMIP `METHOD:REPLY` luôn được gửi qua Outbox kể cả khi `calendar` là `missing`/`failed`. `.ics` hỏng hoặc > 1 MiB / > 50 sự kiện: không có `invitation`, thư vẫn hiển thị.
 - **Trả lời trực tiếp tới / xác nhận đã đọc** (RFC 8098): `DraftContent.reply_to` ghi header `Reply-To`; `request_read_receipt: true` ghi `Disposition-Notification-To` là địa chỉ gửi. Khi nhận, `MessageView.read_receipt {to, differs_from_sender}` chỉ **đề nghị** — engine không bao giờ tự gửi. Người dùng chọn `send_read_receipt` (thư `multipart/report` qua Outbox) hoặc `decline_read_receipt`; cả hai đặt keyword `$MDNSent` (RFC 3503) để không thiết bị nào hỏi lại. Không đề nghị trong `Junk` hay với thư của chính mình; `differs_from_sender` phải được cảnh báo (xác nhận sẽ tới bên thứ ba).
+- **Dọn thư / Thao tác nhanh**: mọi thay đổi đi qua đúng các lệnh thư thường (ghi cục bộ trước, vào `pending-ops`). `move_all_and_future` lưu thêm một bộ lọc `From is <sender>` → chuyển thư mục. Một Quick Step có 1–10 bước (`add_label`, `mark_read`, `mark_unread`, `flag`, `pin`, `move_to`, `archive`, `delete`); bước chuyển/lưu trữ/xóa chỉ được là bước cuối; tên không trùng (không phân biệt hoa thường). Chạy dừng ở bước đầu tiên bị từ chối, các bước trước vẫn giữ.
+- **Ưu tiên / Khác**: phân loại cục bộ cho `Inbox` (`threads {…, focus}`): ghi đè theo người gửi trước; người dùng từng viết tới (người nhận trong `Sent`, người gửi thư đã trả lời) là `focused`; thư hàng loạt (`List-Id`, `List-Unsubscribe`, `Precedence: bulk|list|junk`, `Auto-Submitted`) là `other`; còn lại `focused`. `focus: null` trả toàn bộ.
 - **Tạm ẩn**: `snooze` đặt keyword `vm-snoozed` (cần quyền `may_set_keywords`; `wake_at` phải ở tương lai) và giấu thư khỏi `Inbox` trong `messages`/`threads`. Thư tự trở lại (chưa đọc, sự kiện `snooze_woke_up`) khi tới giờ: lúc đồng bộ, mỗi nhịp Outbox, và khi engine khởi động lại.
 - **Trả lời tự động**: chỉ chạy trên server (`AccountCapabilities.vacation_sieve`); không có thì `capability_missing {auto_reply}` — client không bao giờ tự trả lời. Ngày bắt đầu/kết thúc tính theo giờ Việt Nam (`currentdate :zone "+0700"`); `internal_only` chỉ trả lời người gửi thuộc tên miền tổ chức. Script đang hoạt động của người dùng không bị thay: VietMail chỉ thêm `include`.
 - **Chuyển tiếp ra ngoài tổ chức**: lưu bộ lọc có `forward` tới tên miền ngoài `organization_domains` (trống thì lấy tên miền của tài khoản), hoặc thấy `redirect` lạ trong script Sieve trên server (kiểm tra sau đồng bộ, tối đa 10 phút/lần), sinh `external_forwarding_detected {target_address, source: local_rule|server_sieve}` một lần và giữ cảnh báo trong `forwarding_alerts` tới khi người dùng `confirm_forwarding` hoặc `disable_forwarding` (gỡ hành động `forward` khỏi bộ lọc, hoặc thay `redirect` trên server bằng `keep`). UI phải hiện dải đỏ cho tới khi xử lý.
@@ -85,7 +89,8 @@ Quy tắc Frontend phải tôn trọng:
 | `accounts` | `accounts` (`AccountView`: `record`, `status: active\|auth_required\|offline`, `unread`) | `record.capabilities` điều khiển UI |
 | `mailboxes {account}` | `mailboxes` (đếm, quyền `rights`) | |
 | `messages {account, mailbox, page}` | `messages` (`MessageRecord`) | |
-| `threads {account, mailbox, sort, pinned_first, page}` | `threads {threads, total}` | `sort`: `date_desc`, `date_asc`, `sender`, `subject` |
+| `threads {account, mailbox, sort, pinned_first, page, focus?}` | `threads {threads, total}` | `sort`: `date_desc`, `date_asc`, `sender`, `subject`; `focus` (`focused`/`other`) chỉ áp cho `Inbox` |
+| `quick_steps {account}` | `quick_steps {steps}` | |
 | `message`, `draft`, `drafts`, `outbox`, `signatures`, `templates`, `label_names` | tương ứng | |
 | `search {account, query, mailbox}` | `messages` | Offline, không dấu (`bao cao` khớp `báo cáo`); toán tử `from:` `to:` `subject:` `has:attachment` `is:unread` `after:` `before:` |
 | `search_server {…, page}` | `server_hits` | Phần server tìm thêm, trừ kết quả đã có cục bộ |

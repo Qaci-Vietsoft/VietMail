@@ -12,7 +12,7 @@ use vietmail_core_types::{
     ErrorCode, ForwardingAlert, ForwardingSource, ItipMethod, Keyword, MailboxId, MessageId, OutboxItemId, OutboxState, PartStat, PendingOpId,
     PhishingWarning, PrintDocument, RsvpResponse, SafeFileName, SignatureReport, SuiteApp, ThreadId, UtcTimestamp,
 };
-use vietmail_model::{AutoReply, Rule, SalutationPart};
+use vietmail_model::{AutoReply, Focus, QuickStep, Rule, SalutationPart, SweepMode};
 use vietmail_ports::{
     BlobRef, CertMetadata, KeyHandle, MailboxRecord, MailboxRights, MessageRecord, OutboxItem, Page, RemoteMessage,
     SecretString, SpellDiagnostic,
@@ -71,6 +71,14 @@ pub enum Command {
     /// Hides the message from `Inbox` until `wake_at` (later than now), when it comes back
     /// unread at the top and [`DomainEvent::SnoozeWokeUp`] is emitted. Works offline.
     Snooze { account: AccountId, message: MessageId, wake_at: UtcTimestamp },
+    /// Clears `sender`'s mail out of `mailbox` into `to` ([`SweepMode`]).
+    Sweep { account: AccountId, mailbox: MailboxId, sender: EmailAddress, mode: SweepMode, to: MailboxId },
+    /// Replaces the account's Quick Steps (checked as a whole).
+    SaveQuickSteps { account: AccountId, steps: Vec<QuickStep> },
+    /// Runs the Quick Step `name` on `message`, shown in `mailbox`.
+    RunQuickStep { account: AccountId, name: String, message: MessageId, mailbox: MailboxId },
+    /// "Always move this sender to Focused / Other"; `None` removes the choice.
+    SetFocusOverride { account: AccountId, sender: EmailAddress, focus: Option<Focus> },
     /// Brings a snoozed message back now (no event).
     Unsnooze { account: AccountId, message: MessageId },
 
@@ -258,6 +266,8 @@ pub enum CommandResult {
     SignaturesSaved { pushed: bool },
     /// Rules were installed on the server (`true`) or will run on this client.
     RulesSaved { on_server: bool },
+    /// How many messages a Sweep moved.
+    Swept { moved: u32 },
     /// Someone else changed the message first; nothing was overwritten.
     Conflict { conflict: Conflict },
     /// A message ready to read.
@@ -414,7 +424,17 @@ pub enum Query {
     SearchServer { account: AccountId, query: String, mailbox: Option<MailboxId>, page: Page },
     /// The mailbox as conversations. With `pinned_first`, conversations holding a pinned
     /// message come first, each group in `sort` order.
-    Threads { account: AccountId, mailbox: MailboxId, sort: ThreadSort, pinned_first: bool, page: Page },
+    /// `focus` shows one tab of `Inbox` (ignored for any other folder).
+    Threads {
+        account: AccountId,
+        mailbox: MailboxId,
+        sort: ThreadSort,
+        pinned_first: bool,
+        page: Page,
+        #[serde(default)]
+        focus: Option<Focus>,
+    },
+    QuickSteps { account: AccountId },
     /// The account's sender-checking settings, defaults filled in.
     SecurityPolicy { account: AccountId },
     /// The built-in Vietnamese student templates and their quick-fill fields.
@@ -515,6 +535,7 @@ pub enum QueryResult {
     ServerHits { hits: Vec<RemoteMessage>, total: Option<u64> },
     /// One page of conversations and how many the mailbox holds in all.
     Threads { threads: Vec<ThreadView>, total: u64 },
+    QuickSteps { steps: Vec<QuickStep> },
     SecurityPolicy { policy: SecurityPolicy },
     StudentTemplates { templates: Vec<TemplateInfo> },
     /// Spans are byte ranges of the draft's `subject` and `text` respectively.

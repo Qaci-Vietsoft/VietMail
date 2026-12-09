@@ -23,9 +23,14 @@ impl Core {
         sort: ThreadSort,
         pinned_first: bool,
         page: Page,
+        focus: Option<vietmail_model::Focus>,
     ) -> Result<QueryResult, ErrorCode> {
         let mut messages = self.messages_in(account, mailbox)?;
         let inbox = self.is_inbox(account, mailbox);
+        if inbox && let Some(tab) = focus {
+            let ctx = self.focus_context(account)?;
+            messages.retain(|m| ctx.focus_of(m) == tab);
+        }
         let woken: HashMap<MessageId, UtcTimestamp> =
             if inbox { self.woken(account)?.into_iter().collect() } else { HashMap::new() };
         if inbox {

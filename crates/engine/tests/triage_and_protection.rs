@@ -73,7 +73,7 @@ async fn pin_goes_first_and_archive_leaves_the_inbox_without_reaching_trash() {
         // Locally at once: pinned first, the archived message out of the Inbox.
         let inbox = h.role(a, MailboxRole::Inbox);
         let QueryResult::Threads { threads, .. } = h
-            .query(Query::Threads { account: a, mailbox: inbox, sort: ThreadSort::DateDesc, pinned_first: true, page: Page { offset: 0, limit: 10 } })
+            .query(Query::Threads { account: a, mailbox: inbox, sort: ThreadSort::DateDesc, pinned_first: true, page: Page { offset: 0, limit: 10 }, focus: None })
             .await
         else {
             panic!()

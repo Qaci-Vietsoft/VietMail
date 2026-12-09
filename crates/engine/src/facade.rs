@@ -203,6 +203,10 @@ impl Core {
             Command::SetPinned { account, message, pinned } => self.cmd_set_pinned(account, message, pinned),
             Command::Snooze { account, message, wake_at } => self.cmd_snooze(account, message, wake_at),
             Command::Unsnooze { account, message } => self.cmd_unsnooze(account, message),
+            Command::Sweep { account, mailbox, sender, mode, to } => self.cmd_sweep(account, mailbox, &sender, mode, to).await,
+            Command::SaveQuickSteps { account, steps } => self.cmd_save_quick_steps(account, steps),
+            Command::RunQuickStep { account, name, message, mailbox } => self.cmd_run_quick_step(account, &name, message, mailbox).await,
+            Command::SetFocusOverride { account, sender, focus } => self.cmd_set_focus_override(account, &sender, focus),
             Command::SendReadReceipt { account, message } => self.cmd_send_read_receipt(account, message).await,
             Command::DeclineReadReceipt { account, message } => self.cmd_decline_read_receipt(account, message).await,
             Command::SetAutoReply { account, reply } => self.cmd_set_auto_reply(account, reply).await,
@@ -281,9 +285,10 @@ impl Core {
             Query::SearchServer { account, query, mailbox, page } => {
                 self.query_search_server(account, &query, mailbox, page).await
             }
-            Query::Threads { account, mailbox, sort, pinned_first, page } => {
-                self.query_threads(account, mailbox, sort, pinned_first, page)
+            Query::Threads { account, mailbox, sort, pinned_first, page, focus } => {
+                self.query_threads(account, mailbox, sort, pinned_first, page, focus)
             }
+            Query::QuickSteps { account } => self.query_quick_steps(account),
             Query::SecurityPolicy { account } => Ok(QueryResult::SecurityPolicy { policy: self.security_policy(account)? }),
             Query::StudentTemplates => Ok(Core::query_student_templates()),
             Query::SpellCheck { account, draft } => self.query_spell_check(account, draft),

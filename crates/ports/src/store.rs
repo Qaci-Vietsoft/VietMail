@@ -139,6 +139,9 @@ pub struct MessageRecord {
     /// lives in RAM while viewed, never on disk nor in the search index).
     #[serde(default)]
     pub encrypted: bool,
+    /// Mass mail (mailing list, bulk or automatic sender), for the Focused / Other split.
+    #[serde(default)]
+    pub bulk: bool,
     /// The raw RFC 5322 message; `None` when only metadata is kept (outside the sync window).
     #[serde(default)]
     pub body: Option<BlobRef>,

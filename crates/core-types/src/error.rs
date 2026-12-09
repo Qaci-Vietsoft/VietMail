@@ -378,6 +378,8 @@ pub enum InputField {
     Rule,
     /// Automatic reply settings (empty or oversized text, days of 0, dates, domains).
     AutoReply,
+    /// A Quick Step (name, action order) or a Sweep (sender, mode).
+    QuickStep,
     /// A URL to open (only `http`/`https` without embedded credentials).
     Url,
     /// An undo-send delay outside 5–30 s, or a send time in the past.

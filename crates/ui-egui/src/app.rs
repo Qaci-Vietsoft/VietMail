@@ -77,8 +77,10 @@ pub enum Tag {
     /// A server hit downloaded: open it.
     ServerOpened,
     FolderMade,
+    Swept,
     Snoozed(AccountId),
     Forwarding(AccountId),
+    QuickSteps(AccountId),
     /// Any other change: the toast to show when it worked.
     Changed { toast: String, reread: Option<MessageId> },
 }
@@ -139,6 +141,9 @@ pub struct DesktopApp {
     hits: Option<Vec<MessageRecord>>,
     sort: ThreadSort,
     pinned_first: bool,
+    /// The Hộp thư đến tab; `None` shows everything.
+    focus: Option<vietmail_model::Focus>,
+    quick_steps: Vec<vietmail_model::QuickStep>,
     pane: Pane,
     density: Density,
     templates: Vec<TemplateInfo>,
@@ -187,6 +192,8 @@ impl DesktopApp {
             hits: None,
             sort: ThreadSort::DateDesc,
             pinned_first: true,
+            focus: None,
+            quick_steps: Vec::new(),
             pane: Pane::Right,
             density: Density::Comfortable,
             templates: Vec::new(),
@@ -241,6 +248,7 @@ impl DesktopApp {
             self.query(Tag::LabelNames(account), Query::LabelNames { account });
             self.query(Tag::UserTemplates(account), Query::Templates { account });
             self.query(Tag::Snoozed(account), Query::Snoozed { account });
+            self.query(Tag::QuickSteps(account), Query::QuickSteps { account });
             self.query(Tag::Forwarding(account), Query::ForwardingAlerts { account });
             if let Some(mailbox) = self.mailbox {
                 self.load_mailbox(account, mailbox);
@@ -251,7 +259,7 @@ impl DesktopApp {
     fn load_mailbox(&self, account: AccountId, mailbox: MailboxId) {
         self.query(
             Tag::Threads(account, mailbox),
-            Query::Threads { account, mailbox, sort: self.sort, pinned_first: self.pinned_first, page: PAGE },
+            Query::Threads { account, mailbox, sort: self.sort, pinned_first: self.pinned_first, page: PAGE, focus: self.focus },
         );
         self.query(Tag::Records(account, mailbox), Query::Messages { account, mailbox, page: PAGE });
     }
@@ -477,6 +485,18 @@ impl DesktopApp {
                 self.threads.clear();
                 self.open.clear();
                 self.toast("Đã gỡ tài khoản.", false);
+                self.dirty = true;
+            }
+            (Tag::QuickSteps(account), Done::Query(QueryResult::QuickSteps { steps })) if Some(account) == self.account => {
+                if let Some(st) = &mut self.settings
+                    && st.account == account
+                {
+                    st.set_quick_steps(&steps);
+                }
+                self.quick_steps = steps;
+            }
+            (Tag::Swept, Done::Command(CommandResult::Swept { moved })) => {
+                self.toast(format!("Đã dọn {moved} thư vào Thùng rác."), false);
                 self.dirty = true;
             }
             (Tag::Snoozed(account), Done::Query(QueryResult::Snoozed { items })) if Some(account) == self.account => {
@@ -711,6 +731,29 @@ impl DesktopApp {
                 let assignee = if assign_me { self.my_address() } else { None };
                 self.changed("Đã cập nhật trạng thái xử lý.", Some(message), Command::SetWorkflow { account, message, status, assignee });
             }
+            ReadIntent::Sweep { mode } => {
+                let sender = self.records.get(&message).and_then(|r| r.from.first().cloned());
+                let trash = self.mailboxes.iter().find(|m| m.record.role == Some(MailboxRole::Trash)).map(|m| m.record.id);
+                if let (Some(sender), Some(to), Some(mailbox)) = (sender, trash, self.mailbox) {
+                    self.open.clear();
+                    self.command(Tag::Swept, Command::Sweep { account, mailbox, sender, mode, to });
+                }
+            }
+            ReadIntent::FocusSender { focus } => {
+                if let Some(sender) = self.records.get(&message).and_then(|r| r.from.first().cloned()) {
+                    let toast = match focus {
+                        vietmail_model::Focus::Focused => "Thư của người gửi này sẽ vào Ưu tiên.",
+                        vietmail_model::Focus::Other => "Thư của người gửi này sẽ vào Khác.",
+                    };
+                    self.changed(toast, None, Command::SetFocusOverride { account, sender, focus: Some(focus) });
+                }
+            }
+            ReadIntent::QuickStep { name } => {
+                if let Some(mailbox) = self.mailbox {
+                    let toast = format!("Đã chạy \"{name}\".");
+                    self.changed(&toast, Some(message), Command::RunQuickStep { account, name, message, mailbox });
+                }
+            }
             ReadIntent::ReadReceipt { send } => {
                 if send {
                     self.changed("Đã gửi xác nhận đã đọc.", Some(message), Command::SendReadReceipt { account, message });
@@ -841,6 +884,7 @@ impl DesktopApp {
             known_labels: self.label_names.iter().map(|(_, n)| n.clone()).collect(),
             labels,
             shared,
+            quick_steps: self.quick_steps.iter().map(|s| s.name.clone()).collect(),
         }
     }
 
@@ -852,6 +896,7 @@ impl DesktopApp {
         self.query(Tag::Settings, Query::Signatures { account });
         self.query(Tag::Settings, Query::SecurityPolicy { account });
         self.query(Tag::Settings, Query::AutoReply { account });
+        self.query(Tag::QuickSteps(account), Query::QuickSteps { account });
     }
 
     fn on_settings_intent(&mut self, intent: SettingsIntent) {
@@ -861,6 +906,9 @@ impl DesktopApp {
         st.busy = true;
         match intent {
             SettingsIntent::SaveRules(rules) => self.command(saved(""), Command::SaveRules { account, rules }),
+            SettingsIntent::SaveQuickSteps(steps) => {
+                self.command(saved("Đã lưu thao tác nhanh."), Command::SaveQuickSteps { account, steps });
+            }
             SettingsIntent::SaveAutoReply(reply) => {
                 let note = if reply.enabled { "Đã bật trả lời tự động trên máy chủ." } else { "Đã tắt trả lời tự động." };
                 self.command(saved(note), Command::SetAutoReply { account, reply });
@@ -1130,6 +1178,21 @@ impl DesktopApp {
         let mut open_hit = None;
         let mut search_server = false;
         let mut fetch_hit = None;
+        let inbox_open = self.mailboxes.iter().any(|m| Some(m.record.id) == self.mailbox && m.record.role == Some(MailboxRole::Inbox));
+        if inbox_open && self.hits.is_none() {
+            let before = self.focus;
+            ui.horizontal(|ui| {
+                use vietmail_model::Focus;
+                ui.selectable_value(&mut self.focus, Some(Focus::Focused), "Ưu tiên");
+                ui.selectable_value(&mut self.focus, Some(Focus::Other), "Khác");
+                ui.selectable_value(&mut self.focus, None, "Tất cả");
+            });
+            if before != self.focus
+                && let (Some(account), Some(mailbox)) = (self.account, self.mailbox)
+            {
+                self.load_mailbox(account, mailbox);
+            }
+        }
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             if let Some(hits) = &self.hits {
                 ui.label(RichText::new(format!("{} kết quả cho \"{}\"", hits.len(), self.search)).weak());

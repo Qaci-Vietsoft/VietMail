@@ -28,7 +28,7 @@ mod secure;
 
 pub use build::{Attachment, Body, CalendarBody, DispositionReport, InlineImage, OutgoingMessage, REPORTING_UA, build};
 pub use forward::{ForwardMode, ForwardSeed, forward_seed};
-pub use headers::{ListUnsubscribe, Mailto, header_values, list_unsubscribe, parse_mailto};
+pub use headers::{ListUnsubscribe, Mailto, header_values, is_bulk, list_unsubscribe, parse_mailto};
 pub use ids::{MAX_MSG_ID_LEN, MAX_REFERENCES, is_valid_msg_id, new_message_id};
 pub use parse::{AttachmentPart, DEFAULT_MAX_MESSAGE_BYTES, MAX_CALENDAR_PARTS, ParseLimits, ParsedMessage, calendar_parts, parse};
 pub use reply::{ReplyMode, ReplySeed, quote_text, reply_seed};

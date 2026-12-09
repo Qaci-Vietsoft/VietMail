@@ -8,7 +8,7 @@
 
 use vietmail_core_types::{AccountId, EmailAddress, MailboxId, RuleId, UtcTimestamp};
 use vietmail_engine::{SecurityPolicy, SignatureBlock, Signatures};
-use vietmail_model::{Action, AutoReply, Condition, MatchMode, Rule, RuleField, TextOp};
+use vietmail_model::{Action, AutoReply, Condition, MatchMode, QuickAction, QuickStep, Rule, RuleField, TextOp};
 
 use crate::texts;
 
@@ -16,6 +16,7 @@ use crate::texts;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Rules,
+    QuickSteps,
     AutoReply,
     Signatures,
     Security,
@@ -27,6 +28,7 @@ pub enum Tab {
 pub enum SettingsIntent {
     SaveRules(Vec<Rule>),
     SaveAutoReply(AutoReply),
+    SaveQuickSteps(Vec<QuickStep>),
     SaveSignatures(Signatures),
     SavePolicy(SecurityPolicy),
     /// Pick a `.pfx` / `.p12` file and import it with this password.
@@ -47,6 +49,7 @@ pub struct Settings {
     /// `None` until the engine answered.
     pub rules: Option<Vec<Rule>>,
     pub auto_reply: Option<AutoReplyForm>,
+    pub quick_steps: Option<Vec<QuickStep>>,
     pub signatures: Option<(String, String)>,
     pub policy: Option<(String, String)>,
     pfx_password: String,
@@ -65,6 +68,7 @@ impl Settings {
             tab: Tab::Rules,
             rules: None,
             auto_reply: None,
+            quick_steps: None,
             signatures: None,
             policy: None,
             pfx_password: String::new(),
@@ -78,6 +82,10 @@ impl Settings {
     pub fn set_signatures(&mut self, s: &Signatures) {
         let text = |b: &Option<SignatureBlock>| b.as_ref().map(|b| b.text.clone()).unwrap_or_default();
         self.signatures = Some((text(&s.new_message), text(&s.reply_forward)));
+    }
+
+    pub fn set_quick_steps(&mut self, steps: &[QuickStep]) {
+        self.quick_steps = Some(steps.to_vec());
     }
 
     pub fn set_auto_reply(&mut self, reply: Option<&AutoReply>, available: bool) {
@@ -101,6 +109,7 @@ impl Settings {
         egui::Window::new(format!("Cài đặt — {}", self.address)).open(open).default_size([640.0, 480.0]).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Rules, "Bộ lọc");
+                ui.selectable_value(&mut self.tab, Tab::QuickSteps, "Thao tác nhanh");
                 ui.selectable_value(&mut self.tab, Tab::AutoReply, "Trả lời tự động");
                 ui.selectable_value(&mut self.tab, Tab::Signatures, "Chữ ký");
                 ui.selectable_value(&mut self.tab, Tab::Security, "Bảo mật");
@@ -109,6 +118,7 @@ impl Settings {
             ui.separator();
             egui::ScrollArea::vertical().max_height(ui.available_height() - 40.0).show(ui, |ui| match self.tab {
                 Tab::Rules => intent = self.rules_tab(ui, folders, now),
+                Tab::QuickSteps => intent = self.quick_steps_tab(ui, folders),
                 Tab::AutoReply => intent = self.auto_reply_tab(ui),
                 Tab::Signatures => intent = self.signatures_tab(ui),
                 Tab::Security => intent = self.security_tab(ui),
@@ -245,6 +255,77 @@ impl Settings {
         intent
     }
 
+    fn quick_steps_tab(&mut self, ui: &mut eframe::egui::Ui, folders: &[(MailboxId, String)]) -> Option<SettingsIntent> {
+        use eframe::egui::{self, RichText};
+        let Some(steps) = &mut self.quick_steps else {
+            ui.spinner();
+            return None;
+        };
+        ui.label(RichText::new("Mỗi thao tác nhanh chạy lần lượt các bước trên thư đang đọc. Chuyển, lưu trữ hay xóa chỉ được là bước cuối.").weak());
+        let mut remove = None;
+        for (i, step) in steps.iter_mut().enumerate() {
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Tên");
+                    ui.text_edit_singleline(&mut step.name);
+                    if ui.small_button("Xóa thao tác").clicked() {
+                        remove = Some(i);
+                    }
+                });
+                let mut drop = None;
+                for (j, action) in step.actions.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{}.", j + 1));
+                        egui::ComboBox::from_id_salt(("qs", i, j)).selected_text(quick_action_name(action)).show_ui(ui, |ui| {
+                            for choice in action_choices(folders) {
+                                let label = quick_action_name(&choice);
+                                if ui.selectable_label(std::mem::discriminant(&choice) == std::mem::discriminant(action), label).clicked() {
+                                    *action = choice;
+                                }
+                            }
+                        });
+                        match action {
+                            QuickAction::AddLabel { label } => {
+                                ui.add(egui::TextEdit::singleline(label).hint_text("tên nhãn").desired_width(140.0));
+                            }
+                            QuickAction::MoveTo { mailbox } => {
+                                let shown = folders.iter().find(|(id, _)| id == mailbox).map_or("(chọn)", |(_, n)| n.as_str());
+                                egui::ComboBox::from_id_salt(("qs-to", i, j)).selected_text(shown).show_ui(ui, |ui| {
+                                    for (id, name) in folders {
+                                        ui.selectable_value(mailbox, *id, name);
+                                    }
+                                });
+                            }
+                            _ => {}
+                        }
+                        if ui.small_button("×").clicked() {
+                            drop = Some(j);
+                        }
+                    });
+                }
+                if let Some(j) = drop {
+                    step.actions.remove(j);
+                }
+                if step.actions.len() < vietmail_model::MAX_QUICK_ACTIONS && ui.small_button("+ Thêm bước").clicked() {
+                    step.actions.push(QuickAction::MarkRead);
+                }
+            });
+        }
+        if let Some(i) = remove {
+            steps.remove(i);
+        }
+        let mut intent = None;
+        ui.horizontal(|ui| {
+            if ui.button("+ Thao tác nhanh mới").clicked() {
+                steps.push(QuickStep { name: format!("Thao tác {}", steps.len() + 1), actions: vec![QuickAction::MarkRead] });
+            }
+            if ui.button("Lưu").clicked() {
+                intent = Some(SettingsIntent::SaveQuickSteps(steps.clone()));
+            }
+        });
+        intent
+    }
+
     fn auto_reply_tab(&mut self, ui: &mut eframe::egui::Ui) -> Option<SettingsIntent> {
         use eframe::egui::{self, RichText};
         let Some(form) = &mut self.auto_reply else {
@@ -363,6 +444,35 @@ impl AutoReplyForm {
             internal_only: self.internal_only,
         })
     }
+}
+
+fn quick_action_name(a: &QuickAction) -> &'static str {
+    match a {
+        QuickAction::AddLabel { .. } => "Gắn nhãn",
+        QuickAction::MarkRead => "Đánh dấu đã đọc",
+        QuickAction::MarkUnread => "Đánh dấu chưa đọc",
+        QuickAction::Flag => "Gắn cờ",
+        QuickAction::Pin => "Ghim",
+        QuickAction::MoveTo { .. } => "Chuyển tới thư mục",
+        QuickAction::Archive => "Lưu trữ",
+        QuickAction::Delete => "Xóa",
+    }
+}
+
+/// One of each action, the folder ones pointing at the first folder.
+fn action_choices(folders: &[(MailboxId, String)]) -> Vec<QuickAction> {
+    let mut all = vec![
+        QuickAction::AddLabel { label: String::new() },
+        QuickAction::MarkRead,
+        QuickAction::MarkUnread,
+        QuickAction::Flag,
+        QuickAction::Pin,
+    ];
+    if let Some((first, _)) = folders.first() {
+        all.push(QuickAction::MoveTo { mailbox: *first });
+    }
+    all.extend([QuickAction::Archive, QuickAction::Delete]);
+    all
 }
 
 fn field_name(f: RuleField) -> &'static str {

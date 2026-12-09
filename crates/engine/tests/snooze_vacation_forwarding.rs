@@ -30,7 +30,7 @@ async fn a_snoozed_message_leaves_inbox_and_wakes_after_a_restart() {
     h.sync(a).await;
     let inbox = h.role(a, MailboxRole::Inbox);
     let contract = h.by_subject(a, inbox, "Hợp đồng cần ký");
-    let threads = || Query::Threads { account: a, mailbox: inbox, sort: ThreadSort::DateDesc, pinned_first: false, page: Page { offset: 0, limit: 50 } };
+    let threads = || Query::Threads { account: a, mailbox: inbox, sort: ThreadSort::DateDesc, pinned_first: false, page: Page { offset: 0, limit: 50 }, focus: None };
 
     // A wake time in the past is refused.
     assert_eq!(

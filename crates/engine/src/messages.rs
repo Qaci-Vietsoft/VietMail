@@ -102,6 +102,7 @@ pub(crate) fn local_record(mailboxes: BTreeSet<MailboxId>, received_at: vietmail
         size: 0,
         has_attachment: false,
         encrypted: false,
+        bulk: false,
         body: None,
     }
 }
@@ -114,6 +115,7 @@ pub(crate) fn record_from_remote(remote: &RemoteMessage, mailboxes: BTreeSet<Mai
     record.size = remote.size;
     if let Some(headers) = &remote.headers {
         record.encrypted = looks_encrypted(headers);
+        record.bulk = vietmail_mime_codec::is_bulk(headers);
         if let Ok(parsed) = vietmail_mime_codec::parse(headers, &ParseLimits::default()) {
             fill_envelope(&mut record, &parsed);
         }
@@ -124,6 +126,7 @@ pub(crate) fn record_from_remote(remote: &RemoteMessage, mailboxes: BTreeSet<Mai
 /// Adds the full message to a record: envelope, attachment flag, encryption flag, body blob.
 pub(crate) fn attach_body(core: &Core, account: AccountId, record: &mut MessageRecord, raw: &[u8]) -> Result<(), ErrorCode> {
     record.encrypted = looks_encrypted(header_block(raw));
+    record.bulk = vietmail_mime_codec::is_bulk(raw);
     if let Ok(parsed) = vietmail_mime_codec::parse(raw, &ParseLimits::default()) {
         fill_envelope(record, &parsed);
         record.has_attachment = parsed.attachments.iter().any(|a| !a.inline);

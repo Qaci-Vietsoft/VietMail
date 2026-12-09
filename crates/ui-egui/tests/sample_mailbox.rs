@@ -51,7 +51,7 @@ async fn the_sample_mailbox_exercises_conversations_search_and_every_warning() {
 
     // The Sprint 12 conversation: two Inbox messages in one thread; pinned mail first.
     let threads = match engine
-        .query(Query::Threads { account, mailbox: inbox, sort: ThreadSort::DateDesc, pinned_first: true, page: PAGE })
+        .query(Query::Threads { account, mailbox: inbox, sort: ThreadSort::DateDesc, pinned_first: true, page: PAGE, focus: None })
         .await
         .unwrap()
     {
@@ -61,6 +61,14 @@ async fn the_sample_mailbox_exercises_conversations_search_and_every_warning() {
     assert!(threads[0].pinned, "pinned first: {:?}", threads[0].subject);
     let sprint = threads.iter().find(|t| t.subject.contains("Kế hoạch Sprint 12")).unwrap();
     assert_eq!(sprint.messages.len(), 2, "both Inbox replies in one conversation");
+
+    // Focused / Other: the newsletter is in Khác, the colleagues in Ưu tiên.
+    let tab = |focus| Query::Threads { account, mailbox: inbox, sort: ThreadSort::DateDesc, pinned_first: false, page: PAGE, focus: Some(focus) };
+    let QueryResult::Threads { threads: other, .. } = engine.query(tab(vietmail_model::Focus::Other)).await.unwrap() else { panic!() };
+    assert!(other.iter().any(|t| t.subject == "Bản tin công nghệ tháng 12"), "{other:?}");
+    let QueryResult::Threads { threads: focused, .. } = engine.query(tab(vietmail_model::Focus::Focused)).await.unwrap() else { panic!() };
+    assert!(focused.iter().any(|t| t.subject.contains("Kế hoạch Sprint 12")));
+    assert!(focused.iter().all(|t| t.subject != "Bản tin công nghệ tháng 12"));
 
     // Search without accents.
     let QueryResult::Messages { messages: hits } =

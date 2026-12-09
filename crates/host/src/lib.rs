@@ -246,6 +246,7 @@ impl Host {
                 timeout: NETWORK_TIMEOUT,
                 mailboxes: Arc::new(StoreDirectory { store: Arc::clone(&self.store), account: record.id }),
                 clock: Arc::clone(&self.clock),
+                shared_root: None,
             })),
         })
     }
@@ -257,19 +258,26 @@ struct StoreDirectory {
     account: AccountId,
 }
 
+impl StoreDirectory {
+    /// The account's mailboxes and those of its mounted shared trees (IMAP NAMESPACE): one
+    /// server, so a mailbox name is unique across them.
+    fn all_mailboxes(&self) -> Vec<vietmail_ports::MailboxRecord> {
+        let mut accounts = vec![self.account];
+        if let Ok(all) = self.store.accounts() {
+            accounts.extend(all.into_iter().filter(|a| a.shared.as_ref().is_some_and(|s| s.parent == self.account)).map(|a| a.id));
+        }
+        accounts.into_iter().filter_map(|a| self.store.mailboxes(a).ok()).flatten().collect()
+    }
+}
+
 impl MailboxDirectory for StoreDirectory {
     fn name_of(&self, id: MailboxId) -> Option<String> {
-        let mailbox = self.store.mailboxes(self.account).ok()?.into_iter().find(|m| m.id == id)?;
+        let mailbox = self.all_mailboxes().into_iter().find(|m| m.id == id)?;
         imap_name(mailbox.server.as_ref()?).map(str::to_owned)
     }
 
     fn id_of(&self, name: &str) -> Option<MailboxId> {
-        self.store
-            .mailboxes(self.account)
-            .ok()?
-            .into_iter()
-            .find(|m| m.server.as_ref().and_then(imap_name) == Some(name))
-            .map(|m| m.id)
+        self.all_mailboxes().into_iter().find(|m| m.server.as_ref().and_then(imap_name) == Some(name)).map(|m| m.id)
     }
 }
 

@@ -187,6 +187,8 @@ pub enum Protocol {
 #[serde(rename_all = "snake_case")]
 pub enum RequiredCapability {
     Sieve,
+    /// Server-side automatic replies (Sieve `vacation`).
+    AutoReply,
     DelayedSend,
     /// Cancelling a server-held submission (JMAP `undoStatus`; SMTP has no cancel).
     CancelSubmission,
@@ -357,6 +359,8 @@ pub enum EntityKind {
     Draft,
     /// An OpenPGP public key or an S/MIME certificate.
     Key,
+    /// A Sieve script on the server.
+    SieveScript,
 }
 
 /// The argument that was malformed.
@@ -372,6 +376,8 @@ pub enum InputField {
     PendingOp,
     /// A filter rule (condition value, mailbox reference).
     Rule,
+    /// Automatic reply settings (empty or oversized text, days of 0, dates, domains).
+    AutoReply,
     /// A URL to open (only `http`/`https` without embedded credentials).
     Url,
     /// An undo-send delay outside 5–30 s, or a send time in the past.

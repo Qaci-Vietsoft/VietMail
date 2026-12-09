@@ -114,7 +114,69 @@ pub enum Untagged {
     Fetch(Fetch),
     Search { ids: Vec<u32>, modseq: Option<u64> },
     MyRights { mailbox: String, rights: String },
+    Namespace(Namespaces),
     Other(String),
+}
+
+/// One namespace: its mailbox name prefix and hierarchy delimiter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamespacePrefix {
+    pub prefix: String,
+    pub delimiter: Option<char>,
+}
+
+/// The `NAMESPACE` response (RFC 2342): the user's own mailboxes, other users' mailboxes
+/// shared with the user, and mailboxes shared with everyone.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Namespaces {
+    pub personal: Vec<NamespacePrefix>,
+    pub other_users: Vec<NamespacePrefix>,
+    pub shared: Vec<NamespacePrefix>,
+}
+
+impl Namespaces {
+    fn foreign(&self) -> impl Iterator<Item = &NamespacePrefix> {
+        self.other_users.iter().chain(&self.shared).filter(|n| !n.prefix.is_empty())
+    }
+
+    /// Whether `name` lies in another user's or a shared namespace (its container included).
+    #[must_use]
+    pub fn is_foreign(&self, name: &str) -> bool {
+        self.foreign().any(|n| {
+            name.starts_with(&n.prefix) || n.delimiter.is_some_and(|d| n.prefix.strip_suffix(d) == Some(name))
+        })
+    }
+
+    /// The shared tree `name` belongs to: the namespace prefix plus its first level, e.g.
+    /// `Other Users/support` for `Other Users/support/Sent`. `None` for the user's own
+    /// mailboxes and for a namespace container itself.
+    #[must_use]
+    pub fn shared_root(&self, name: &str) -> Option<String> {
+        self.foreign().find_map(|n| {
+            let rest = name.strip_prefix(&n.prefix).filter(|r| !r.is_empty())?;
+            let first = n.delimiter.and_then(|d| rest.split(d).next()).unwrap_or(rest);
+            Some(format!("{}{first}", n.prefix))
+        })
+    }
+}
+
+fn namespace_list(v: &Value) -> Result<Vec<NamespacePrefix>, ErrorCode> {
+    match v {
+        Value::Nil => Ok(Vec::new()),
+        Value::List(items) => items
+            .iter()
+            .map(|item| {
+                let parts = item.list().ok_or(ERR)?;
+                let prefix = mailbox_name(parts.first().ok_or(ERR)?)?;
+                let delimiter = match parts.get(1).ok_or(ERR)? {
+                    Value::Nil => None,
+                    d => d.text().and_then(|t| t.chars().next()),
+                };
+                Ok(NamespacePrefix { prefix, delimiter })
+            })
+            .collect(),
+        _ => Err(ERR),
+    }
 }
 
 /// One response.
@@ -273,6 +335,11 @@ fn parse_untagged(c: &mut Cursor<'_>) -> Result<Untagged, ErrorCode> {
             }
             Untagged::Vanished { earlier, uids: UidSet::parse(v.text().ok_or(ERR)?, P)? }
         }
+        "NAMESPACE" => Untagged::Namespace(Namespaces {
+            personal: namespace_list(&c.value()?)?,
+            other_users: namespace_list(&c.value()?)?,
+            shared: namespace_list(&c.value()?)?,
+        }),
         "MYRIGHTS" => {
             let mailbox = mailbox_name(&c.value()?)?;
             let rights = c.value()?.text().ok_or(ERR)?.to_owned();
@@ -405,6 +472,32 @@ INTERNALDATE \"17-Jul-1996 02:44:25 -0700\" RFC822.SIZE 4286 BODY[HEADER] {9}\r\
             parse(b"* MYRIGHTS \"Shared/support\" lrs\r\n"),
             Response::Untagged(Untagged::MyRights { mailbox: "Shared/support".into(), rights: "lrs".into() })
         );
+    }
+
+    #[test]
+    fn namespaces_of_dovecot_and_cyrus() {
+        let ns = |prefix: &str, d: char| NamespacePrefix { prefix: prefix.into(), delimiter: Some(d) };
+        assert_eq!(
+            parse(b"* NAMESPACE ((\"\" \"/\")) ((\"Other Users/\" \"/\")) ((\"Shared/\" \"/\" \"X-PARAM\" (\"FLAG\")))\r\n"),
+            Response::Untagged(Untagged::Namespace(Namespaces {
+                personal: vec![ns("", '/')],
+                other_users: vec![ns("Other Users/", '/')],
+                shared: vec![ns("Shared/", '/')],
+            }))
+        );
+        assert_eq!(
+            parse(b"* NAMESPACE ((\"INBOX.\" \".\")) NIL NIL\r\n"),
+            Response::Untagged(Untagged::Namespace(Namespaces { personal: vec![ns("INBOX.", '.')], ..Namespaces::default() }))
+        );
+        assert!(Response::parse(b"* NAMESPACE (\"x\") NIL NIL\r\n").is_err());
+
+        let dovecot = Namespaces { personal: vec![ns("", '/')], other_users: vec![ns("Other Users/", '/')], shared: vec![ns("Shared/", '/')] };
+        assert_eq!(dovecot.shared_root("Other Users/support/Sent").as_deref(), Some("Other Users/support"));
+        assert_eq!(dovecot.shared_root("Other Users/support").as_deref(), Some("Other Users/support"));
+        assert_eq!(dovecot.shared_root("Shared/helpdesk").as_deref(), Some("Shared/helpdesk"));
+        assert_eq!(dovecot.shared_root("Other Users"), None);
+        assert_eq!(dovecot.shared_root("INBOX/Other Users"), None);
+        assert!(dovecot.is_foreign("Other Users") && dovecot.is_foreign("Shared/helpdesk/x") && !dovecot.is_foreign("Sent"));
     }
 
     #[test]

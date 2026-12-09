@@ -15,7 +15,12 @@ use serde::{Deserialize, Serialize};
 use vietmail_core_types::{EmailAddress, Keyword, MailboxId, RuleId, UtcTimestamp};
 
 pub use client::{ClientMessage, ClientRunOutcome, RULE_BUDGET, run_client_rules};
-pub use sieve::{RULES_SCRIPT_NAME, SieveMailbox, compile_sieve, with_rules_include};
+mod redirects;
+mod vacation;
+
+pub use redirects::{disable_redirect, sieve_redirects};
+pub use vacation::{AutoReply, VACATION_SCRIPT_NAME, compile_vacation};
+pub use sieve::{RULES_SCRIPT_NAME, SieveMailbox, compile_sieve, with_include, with_rules_include};
 
 /// A filter rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

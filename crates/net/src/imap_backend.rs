@@ -14,11 +14,11 @@ use vietmail_core_types::{
 use vietmail_ports::{
     ChangeSet, ChangesOutcome, ChangesRequest, Clock, ConcurrencyGuard, MailBackend, MailboxRights, OpOutcome, Page,
     PushSignal, RemoteIdentity, RemoteMailbox, RemoteMessage, RemoteOp, RemoteSharedAccount, SearchCriterion,
-    SearchPage, ServerSearch, SubmitError, SubmitOutcome, SubmitPhase, SubmitRequest, SyncCursor, SyncScope,
+    SearchPage, ServerSearch, SieveScriptText, SubmitError, SubmitOutcome, SubmitPhase, SubmitRequest, SyncCursor, SyncScope,
 };
 use vietmail_proto_imap_smtp::imap::{
     Code, Fetch, ListEntry, MailboxSyncPlan, Section, StoreOp, UidSet, Untagged, flag_to_keyword, keyword_to_flag,
-    plan_mailbox_sync, rights_from_acl,
+    Namespaces, plan_mailbox_sync, rights_from_acl,
 };
 use vietmail_proto_imap_smtp::smtp::plan_hold;
 
@@ -41,6 +41,7 @@ pub trait MailboxDirectory: Send + Sync {
 }
 
 /// Everything an IMAP/SMTP account needs.
+#[derive(Clone)]
 pub struct ImapConfig {
     pub account: AccountId,
     /// Decides who stores the copy of a sent message: Gmail and Outlook save it themselves on
@@ -56,6 +57,10 @@ pub struct ImapConfig {
     pub timeout: Duration,
     pub mailboxes: Arc<dyn MailboxDirectory>,
     pub clock: Arc<dyn Clock>,
+    /// A shared tree of another user or of everyone (RFC 2342 namespace prefix plus its first
+    /// level, e.g. `Other Users/support`): this backend sees only its mailboxes. `None`: the
+    /// user's own mailboxes, without the shared trees.
+    pub shared_root: Option<String>,
 }
 
 /// One IMAP/SMTP account.
@@ -69,6 +74,8 @@ struct Session {
     client: ImapClient,
     qresync: bool,
     list: Vec<ListEntry>,
+    /// Asked once per session; empty where the server has no `NAMESPACE`.
+    namespaces: Option<Namespaces>,
 }
 
 /// A message located on the server.
@@ -78,6 +85,17 @@ struct Located {
 }
 
 impl ImapSmtpBackend {
+    fn sieve_target(&self) -> Result<sieve_client::SieveTarget<'_>, ErrorCode> {
+        let endpoint = self.cfg.managesieve.as_ref().ok_or(ErrorCode::CapabilityMissing { capability: RequiredCapability::Sieve })?;
+        Ok(sieve_client::SieveTarget {
+            endpoint,
+            tls: self.cfg.tls.clone(),
+            timeout: self.cfg.timeout,
+            creds: &self.cfg.credentials,
+            account: self.cfg.account,
+        })
+    }
+
     #[must_use]
     pub fn new(cfg: ImapConfig) -> Self {
         Self { cfg, session: Mutex::new(None), idle: Mutex::new(None) }
@@ -87,7 +105,7 @@ impl ImapSmtpBackend {
         let mut client = ImapClient::connect(&self.cfg.imap, self.cfg.tls.clone(), self.cfg.timeout).await?;
         client.authenticate(&self.cfg.credentials, self.cfg.account).await?;
         let qresync = client.enable_qresync().await?;
-        Ok(Session { client, qresync, list: Vec::new() })
+        Ok(Session { client, qresync, list: Vec::new(), namespaces: None })
     }
 
     /// Runs `f` on the shared session, reconnecting first if needed and dropping the session
@@ -124,7 +142,42 @@ impl ImapSmtpBackend {
         let cmd = s.client.encoder().list_all(special);
         let out = s.client.ok(cmd).await?;
         s.list = out.untagged.into_iter().filter_map(|u| if let Untagged::List(e) = u { Some(e) } else { None }).collect();
+        if s.namespaces.is_none() {
+            let mut ns = Namespaces::default();
+            if s.client.capabilities().has("NAMESPACE") {
+                let cmd = s.client.encoder().namespace();
+                if let Ok(out) = s.client.ok(cmd).await {
+                    ns = out.untagged.into_iter().find_map(|u| if let Untagged::Namespace(n) = u { Some(n) } else { None }).unwrap_or_default();
+                }
+            }
+            s.namespaces = Some(ns);
+        }
         Ok(())
+    }
+
+    /// Whether mailbox `name` belongs to this backend's view (own mailboxes, or one shared tree).
+    fn in_scope(root: Option<&str>, ns: &Namespaces, name: &str) -> bool {
+        match root {
+            Some(root) => ns.shared_root(name).as_deref() == Some(root),
+            None => !ns.is_foreign(name),
+        }
+    }
+
+    /// The rights granted on `name` (`MYRIGHTS`), full rights without ACL support.
+    async fn rights_of(s: &mut Session, name: &str) -> Result<MailboxRights, ErrorCode> {
+        if !s.client.capabilities().has("ACL") {
+            return Ok(MailboxRights::OWNER);
+        }
+        let cmd = s.client.encoder().myrights(name);
+        match s.client.ok(cmd).await {
+            Ok(o) => Ok(o
+                .untagged
+                .iter()
+                .find_map(|u| if let Untagged::MyRights { rights, .. } = u { Some(rights_from_acl(rights)) } else { None })
+                .unwrap_or(MailboxRights::OWNER)),
+            Err(ErrorCode::ServerRejected { .. }) => Ok(MailboxRights::OWNER),
+            Err(err) => Err(err),
+        }
     }
 
     /// Stores a just-submitted message in the server's `\Sent` mailbox (RFC 6154 SPECIAL-USE),
@@ -515,40 +568,38 @@ impl MailBackend for ImapSmtpBackend {
             server_threading: gmail,
             push_mode: if caps.has("IDLE") { PushMode::ImapIdle } else { PushMode::None },
             cloud_upload_limit: None,
+            // ManageSieve servers announce `vacation` only once connected; a script the server
+            // cannot run is refused when installed.
+            vacation_sieve: self.cfg.managesieve.is_some(),
         })
     }
 
     async fn list_mailboxes(&self) -> Result<Vec<RemoteMailbox>, ErrorCode> {
-        self.with(|_, s| {
+        let root = self.cfg.shared_root.clone();
+        self.with(move |_, s| {
             Box::pin(async move {
                 Self::refresh_list(s).await?;
-                let acl = s.client.capabilities().has("ACL");
-                let entries: Vec<ListEntry> = s.list.iter().filter(|e| e.selectable()).cloned().collect();
+                let ns = s.namespaces.clone().unwrap_or_default();
+                let entries: Vec<ListEntry> =
+                    s.list.iter().filter(|e| e.selectable() && Self::in_scope(root.as_deref(), &ns, &e.name)).cloned().collect();
                 let mut out = Vec::with_capacity(entries.len());
                 for e in entries {
-                    let rights = if acl {
-                        let cmd = s.client.encoder().myrights(&e.name);
-                        match s.client.ok(cmd).await {
-                            Ok(o) => o
-                                .untagged
-                                .iter()
-                                .find_map(|u| if let Untagged::MyRights { rights, .. } = u { Some(rights_from_acl(rights)) } else { None })
-                                .unwrap_or(MailboxRights::OWNER),
-                            Err(ErrorCode::ServerRejected { .. }) => MailboxRights::OWNER,
-                            Err(err) => return Err(err),
-                        }
-                    } else {
-                        MailboxRights::OWNER
-                    };
-                    let parent = e.delimiter.and_then(|d| e.name.rsplit_once(d)).map(|(p, _)| p.to_owned());
-                    let parent = parent
-                        .filter(|p| s.list.iter().any(|x| &x.name == p))
+                    let rights = Self::rights_of(s, &e.name).await?;
+                    let raw_parent = e.delimiter.and_then(|d| e.name.rsplit_once(d)).map(|(p, _)| p.to_owned());
+                    let leaf = e.delimiter.and_then(|d| e.name.rsplit(d).next()).unwrap_or(&e.name).to_owned();
+                    // In a shared tree the root itself (or its `INBOX`) is that mailbox's inbox.
+                    let shared_inbox = root.as_deref().is_some_and(|r| {
+                        e.name == r || (leaf.eq_ignore_ascii_case("INBOX") && raw_parent.as_deref() == Some(r))
+                    });
+                    let parent = raw_parent
+                        .filter(|p| s.list.iter().any(|x| &x.name == p && x.selectable()))
                         .map(|p| ServerMailboxRef::Imap { name: p, delimiter: e.delimiter });
+                    let (name, role) = if shared_inbox { ("INBOX".to_owned(), Some(MailboxRole::Inbox)) } else { (leaf, e.role()) };
                     out.push(RemoteMailbox {
                         server: ServerMailboxRef::Imap { name: e.name.clone(), delimiter: e.delimiter },
-                        name: e.delimiter.and_then(|d| e.name.rsplit(d).next()).unwrap_or(&e.name).to_owned(),
-                        parent,
-                        role: e.role(),
+                        name,
+                        parent: if shared_inbox { None } else { parent },
+                        role,
                         rights,
                     });
                 }
@@ -731,14 +782,57 @@ impl MailBackend for ImapSmtpBackend {
     }
 
     async fn install_rules(&self, script: &str) -> Result<(), ErrorCode> {
-        let endpoint = self.cfg.managesieve.as_ref().ok_or(ErrorCode::CapabilityMissing { capability: RequiredCapability::Sieve })?;
-        sieve_client::install_rules(endpoint, self.cfg.tls.clone(), self.cfg.timeout, &self.cfg.credentials, self.cfg.account, script)
-            .await
+        sieve_client::install_rules(&self.sieve_target()?, script).await
+    }
+
+    async fn install_included(&self, name: &str, script: &str) -> Result<(), ErrorCode> {
+        sieve_client::install_included(&self.sieve_target()?, name, script).await
+    }
+
+    async fn sieve_scripts(&self) -> Result<Vec<SieveScriptText>, ErrorCode> {
+        sieve_client::scripts(&self.sieve_target()?).await
+    }
+
+    async fn put_sieve_script(&self, name: &str, content: &str) -> Result<(), ErrorCode> {
+        sieve_client::put_script(&self.sieve_target()?, name, content).await
     }
 
     async fn shared_accounts(&self) -> Result<Vec<RemoteSharedAccount>, ErrorCode> {
-        // IMAP ACL shares appear as mailboxes (with their rights) in `list_mailboxes`.
-        Ok(Vec::new())
+        if self.cfg.shared_root.is_some() {
+            return Ok(Vec::new());
+        }
+        // Each other-user / shared tree of the NAMESPACE response is one shared account; its
+        // rights are those of its first mailbox (each mailbox keeps its own rights anyway).
+        self.with(|_, s| {
+            Box::pin(async move {
+                Self::refresh_list(s).await?;
+                let ns = s.namespaces.clone().unwrap_or_default();
+                let mut roots: Vec<(String, String)> = Vec::new();
+                for e in s.list.iter().filter(|e| e.selectable()) {
+                    if let Some(root) = ns.shared_root(&e.name)
+                        && !roots.iter().any(|(r, _)| *r == root)
+                    {
+                        roots.push((root, e.name.clone()));
+                    }
+                }
+                let mut out = Vec::with_capacity(roots.len());
+                for (root, first) in roots {
+                    let rights = Self::rights_of(s, &first).await?;
+                    let name = root.rsplit(['/', '.']).next().unwrap_or(&root).to_owned();
+                    let read_only = !(rights.may_add_items || rights.may_remove_items || rights.may_set_keywords);
+                    out.push(RemoteSharedAccount { account_id: root, name, read_only });
+                }
+                Ok(out)
+            })
+        })
+        .await
+    }
+
+    fn open_shared(&self, shared: &RemoteSharedAccount) -> Result<Arc<dyn MailBackend>, ErrorCode> {
+        if shared.account_id.is_empty() || shared.account_id.chars().any(char::is_control) || self.cfg.shared_root.is_some() {
+            return Err(ErrorCode::InvalidInput { field: InputField::Account });
+        }
+        Ok(Arc::new(Self::new(ImapConfig { shared_root: Some(shared.account_id.clone()), ..self.cfg.clone() })))
     }
 
     async fn wait_for_change(&self, timeout: Duration) -> Result<PushSignal, ErrorCode> {

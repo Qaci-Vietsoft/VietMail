@@ -42,11 +42,16 @@ struct ScopePass {
 impl Core {
     /// One full sync pass. Errors of this account never affect another account.
     pub(crate) async fn sync_account(&self, account: AccountId) -> Result<SyncReport, ErrorCode> {
+        // Local work, done even when the server is out of reach.
+        let _ = self.wake_snoozed(account);
         let result = async {
             let backend = self.backend(account)?;
             let lock = self.sync_lock(account)?;
             let _one_at_a_time = lock.lock().await;
-            self.sync_pass(account, backend.as_ref()).await
+            let report = self.sync_pass(account, backend.as_ref()).await?;
+            // A failed audit never fails the sync; it is tried again next time.
+            let _ = self.audit_server_forwarding(account, backend.as_ref()).await;
+            Ok(report)
         }
         .await;
         match &result {

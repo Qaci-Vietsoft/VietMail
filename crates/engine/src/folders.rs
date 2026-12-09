@@ -183,6 +183,7 @@ impl Core {
             backend.install_rules(&script).await.inspect_err(|e| self.on_server_error(account, e))?;
         }
         self.commit(account, vec![put_setting(RULES.into(), &rules, Vec::new())?])?;
+        self.audit_rules(account, &rules)?;
         Ok(CommandResult::RulesSaved { on_server: rec.capabilities.sieve })
     }
 }

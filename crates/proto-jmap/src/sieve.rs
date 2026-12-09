@@ -59,18 +59,30 @@ pub struct RulesInstallPlan {
 /// Plans the installation.
 #[must_use]
 pub fn plan_rules_install(scripts: &[SieveScript]) -> RulesInstallPlan {
-    let rules_script = scripts.iter().find(|s| s.name == RULES_SCRIPT).map(|s| s.id.clone());
-    // If the rules script itself was somehow made active, a main script must take over.
-    let active_script = scripts.iter().find(|s| s.is_active && s.name != RULES_SCRIPT).cloned();
+    plan_install(scripts, RULES_SCRIPT)
+}
+
+/// Plans installing the personal script `name` (`rules_script`: its id when it exists).
+#[must_use]
+pub fn plan_install(scripts: &[SieveScript], name: &str) -> RulesInstallPlan {
+    let rules_script = scripts.iter().find(|s| s.name == name).map(|s| s.id.clone());
+    // If one of VietMail's own scripts was somehow made active, a main script must take over.
+    let active_script = scripts.iter().find(|s| s.is_active && s.name != name && s.name != RULES_SCRIPT).cloned();
     RulesInstallPlan { rules_script, active_script }
 }
 
 /// `SieveScript/set` writing the rules script content (uploaded as `blob_id`).
 #[must_use]
 pub fn set_rules_script(account: &str, existing: Option<&str>, blob_id: &str) -> Value {
+    set_named_script(account, existing, RULES_SCRIPT, blob_id)
+}
+
+/// `SieveScript/set` writing script `name` (updated when `existing`, else created inactive).
+#[must_use]
+pub fn set_named_script(account: &str, existing: Option<&str>, name: &str, blob_id: &str) -> Value {
     match existing {
         Some(id) => json!({ "accountId": account, "update": { id: { "blobId": blob_id } } }),
-        None => json!({ "accountId": account, "create": { "rules": { "name": RULES_SCRIPT, "blobId": blob_id } } }),
+        None => json!({ "accountId": account, "create": { "script": { "name": name, "blobId": blob_id } } }),
     }
 }
 
@@ -110,7 +122,7 @@ mod tests {
         assert!(upd.get("onSuccessActivateScript").is_none() && upd.get("onSuccessDeactivateScript").is_none());
         assert_eq!(
             set_rules_script("a1", None, "Brules"),
-            json!({"accountId": "a1", "create": {"rules": {"name": "vietmail-rules", "blobId": "Brules"}}})
+            json!({"accountId": "a1", "create": {"script": {"name": "vietmail-rules", "blobId": "Brules"}}})
         );
     }
 

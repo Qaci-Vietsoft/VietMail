@@ -10,10 +10,10 @@ use vietmail_core_types::{
     AccountCapabilities, AccountId, EmailAddress, EntityKind, ErrorCode, InputField, JmapEmailId, Keyword, LimitKind,
     MailboxRole, Protocol, RequiredCapability, ServerMailboxRef, ServerMessageRef,
 };
-use vietmail_model::with_rules_include;
+use vietmail_model::with_include;
 use vietmail_ports::{
     ChangeSet, ChangesOutcome, ChangesRequest, Clock, ConcurrencyGuard, MailBackend, OpOutcome, Page, PushSignal,
-    RemoteIdentity, RemoteMailbox, RemoteMessage, RemoteOp, RemoteSharedAccount, SearchPage, ServerSearch, SubmitError,
+    RemoteIdentity, RemoteMailbox, RemoteMessage, RemoteOp, RemoteSharedAccount, SearchPage, ServerSearch, SieveScriptText, SubmitError,
     SubmitOutcome, SubmitPhase, SubmitRequest, SyncCursor, SyncScope,
 };
 use vietmail_proto_jmap::mail::{self, SetItem, SubmissionArgs};
@@ -416,6 +416,24 @@ impl JmapBackend {
         mail::parse_identities(resp.expect(&c, "Identity/get")?)
     }
 
+    /// The account's Sieve scripts (`capability_missing { sieve }` without JMAP Sieve).
+    async fn scripts(&self) -> Result<(String, Vec<sieve::SieveScript>), ErrorCode> {
+        let (session, account) = self.account_id().await?;
+        if !session.account_capabilities(&account).sieve {
+            return Err(ErrorCode::CapabilityMissing { capability: RequiredCapability::Sieve });
+        }
+        let mut req = Request::new(false, true);
+        let c = req.call("SieveScript/get", sieve::script_get(&account));
+        let resp = self.call(&req).await?;
+        let scripts = sieve::parse_scripts(resp.expect(&c, "SieveScript/get")?)?;
+        Ok((account, scripts))
+    }
+
+    async fn script_text(&self, account: &str, script: &sieve::SieveScript) -> Result<String, ErrorCode> {
+        let bytes = self.download(account, &script.blob_id, MAX_SCRIPT).await?;
+        String::from_utf8(bytes).map_err(|_| ErrorCode::ProtocolViolation { protocol: P })
+    }
+
     async fn sieve_set(&self, args: Value) -> Result<Map<String, Value>, ErrorCode> {
         let mut req = Request::new(false, true);
         let c = req.call("SieveScript/set", args);
@@ -596,23 +614,18 @@ impl MailBackend for JmapBackend {
     }
 
     async fn install_rules(&self, script: &str) -> Result<(), ErrorCode> {
-        let (session, account) = self.account_id().await?;
-        if !session.account_capabilities(&account).sieve {
-            return Err(ErrorCode::CapabilityMissing { capability: RequiredCapability::Sieve });
-        }
-        let mut req = Request::new(false, true);
-        let c = req.call("SieveScript/get", sieve::script_get(&account));
-        let resp = self.call(&req).await?;
-        let scripts = sieve::parse_scripts(resp.expect(&c, "SieveScript/get")?)?;
-        let plan = sieve::plan_rules_install(&scripts);
+        self.install_included(sieve::RULES_SCRIPT, script).await
+    }
 
-        let rules_blob = self.upload(&account, script.as_bytes().to_vec(), "application/sieve").await?;
-        self.sieve_set(sieve::set_rules_script(&account, plan.rules_script.as_deref(), &rules_blob)).await?;
+    async fn install_included(&self, name: &str, script: &str) -> Result<(), ErrorCode> {
+        let (account, scripts) = self.scripts().await?;
+        let plan = sieve::plan_install(&scripts, name);
+        let blob = self.upload(&account, script.as_bytes().to_vec(), "application/sieve").await?;
+        self.sieve_set(sieve::set_named_script(&account, plan.rules_script.as_deref(), name, &blob)).await?;
         match plan.active_script {
             Some(active) => {
-                let current = self.download(&account, &active.blob_id, MAX_SCRIPT).await?;
-                let current = String::from_utf8(current).map_err(|_| ErrorCode::ProtocolViolation { protocol: P })?;
-                let patched = with_rules_include(Some(&current));
+                let current = self.script_text(&account, &active).await?;
+                let patched = with_include(Some(&current), name);
                 if patched != current {
                     // Same script, still active (vacation keeps working): only the include is added.
                     let blob = self.upload(&account, patched.into_bytes(), "application/sieve").await?;
@@ -620,10 +633,27 @@ impl MailBackend for JmapBackend {
                 }
             }
             None => {
-                let blob = self.upload(&account, with_rules_include(None).into_bytes(), "application/sieve").await?;
+                let blob = self.upload(&account, with_include(None, name).into_bytes(), "application/sieve").await?;
                 self.sieve_set(sieve::create_main_script(&account, &blob)).await?;
             }
         }
+        Ok(())
+    }
+
+    async fn sieve_scripts(&self) -> Result<Vec<SieveScriptText>, ErrorCode> {
+        let (account, scripts) = self.scripts().await?;
+        let mut out = Vec::with_capacity(scripts.len());
+        for s in &scripts {
+            out.push(SieveScriptText { name: s.name.clone(), active: s.is_active, content: self.script_text(&account, s).await? });
+        }
+        Ok(out)
+    }
+
+    async fn put_sieve_script(&self, name: &str, content: &str) -> Result<(), ErrorCode> {
+        let (account, scripts) = self.scripts().await?;
+        let script = scripts.iter().find(|s| s.name == name).ok_or(ErrorCode::NotFound { entity: EntityKind::SieveScript })?;
+        let blob = self.upload(&account, content.as_bytes().to_vec(), "application/sieve").await?;
+        self.sieve_set(sieve::update_script_content(&account, &script.id, &blob)).await?;
         Ok(())
     }
 

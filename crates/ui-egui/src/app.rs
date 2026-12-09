@@ -10,11 +10,12 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
 use vietmail_core_types::{
-    AccountId, DraftId, ErrorCode, Keyword, MailboxId, MailboxRole, MessageId, OutboxItemId, OutboxState, UtcTimestamp,
+    AccountId, DraftId, ErrorCode, ForwardingAlert, ForwardingSource, Keyword, MailboxId, MailboxRole, MessageId, OutboxItemId,
+    OutboxState, UtcTimestamp,
 };
 use vietmail_engine::{
     AccountStatus, AccountView, AttachmentView, CalendarSync, Command, CommandResult, DraftKind, MailboxView, MessageView,
-    Query, QueryResult, ReportKind, ReviewResolution, SendSchedule, TemplateInfo, ThreadSort, ThreadView,
+    Query, QueryResult, ReportKind, ReviewResolution, SendSchedule, SnoozedView, TemplateInfo, ThreadSort, ThreadView,
 };
 use vietmail_host::Host;
 use vietmail_ports::{BrowserLauncher, Clock, MessageRecord, OutboxItem, Page, RemoteMessage, SystemClock};
@@ -76,6 +77,8 @@ pub enum Tag {
     /// A server hit downloaded: open it.
     ServerOpened,
     FolderMade,
+    Snoozed(AccountId),
+    Forwarding(AccountId),
     /// Any other change: the toast to show when it worked.
     Changed { toast: String, reread: Option<MessageId> },
 }
@@ -142,6 +145,10 @@ pub struct DesktopApp {
     outbox: Vec<OutboxItem>,
     draft_subjects: HashMap<DraftId, String>,
     show_outbox: bool,
+    snoozed: Vec<SnoozedView>,
+    show_snoozed: bool,
+    /// Forwarding outside the organisation waiting for the user's decision.
+    alerts: Vec<ForwardingAlert>,
     compose: Option<Compose>,
     account_form: Option<AccountForm>,
     settings: Option<Settings>,
@@ -186,6 +193,9 @@ impl DesktopApp {
             outbox: Vec::new(),
             draft_subjects: HashMap::new(),
             show_outbox: false,
+            snoozed: Vec::new(),
+            show_snoozed: false,
+            alerts: Vec::new(),
             compose: None,
             account_form: None,
             settings: None,
@@ -230,6 +240,8 @@ impl DesktopApp {
             self.query(Tag::Outbox(account), Query::Outbox { account });
             self.query(Tag::LabelNames(account), Query::LabelNames { account });
             self.query(Tag::UserTemplates(account), Query::Templates { account });
+            self.query(Tag::Snoozed(account), Query::Snoozed { account });
+            self.query(Tag::Forwarding(account), Query::ForwardingAlerts { account });
             if let Some(mailbox) = self.mailbox {
                 self.load_mailbox(account, mailbox);
             }
@@ -263,6 +275,8 @@ impl DesktopApp {
             self.records.clear();
             self.open.clear();
             self.hits = None;
+            self.snoozed.clear();
+            self.alerts.clear();
         }
         self.refresh();
     }
@@ -292,8 +306,14 @@ impl DesktopApp {
         for update in self.bridge.drain() {
             match update {
                 Update::Event(event) => {
-                    if let vietmail_engine::DomainEvent::SyncFailed { error, .. } = &event {
-                        self.toast(format!("Đồng bộ thất bại: {}", texts::error(error)), true);
+                    match &event {
+                        vietmail_engine::DomainEvent::SyncFailed { error, .. } => {
+                            self.toast(format!("Đồng bộ thất bại: {}", texts::error(error)), true);
+                        }
+                        vietmail_engine::DomainEvent::ExternalForwardingDetected { target_address, .. } => {
+                            self.toast(format!("Cảnh báo: thư đang được tự động chuyển tiếp tới {target_address}"), true);
+                        }
+                        _ => {}
                     }
                     self.dirty = true;
                 }
@@ -458,6 +478,17 @@ impl DesktopApp {
                 self.open.clear();
                 self.toast("Đã gỡ tài khoản.", false);
                 self.dirty = true;
+            }
+            (Tag::Snoozed(account), Done::Query(QueryResult::Snoozed { items })) if Some(account) == self.account => {
+                self.snoozed = items;
+            }
+            (Tag::Forwarding(account), Done::Query(QueryResult::ForwardingAlerts { alerts })) if Some(account) == self.account => {
+                self.alerts = alerts;
+            }
+            (Tag::Settings, Done::Query(QueryResult::AutoReply { reply, available })) => {
+                if let Some(st) = &mut self.settings {
+                    st.set_auto_reply(reply.as_ref(), available);
+                }
             }
             (Tag::LabelNames(account), Done::Query(QueryResult::LabelNames { labels })) if Some(account) == self.account => {
                 self.label_names = labels;
@@ -680,6 +711,12 @@ impl DesktopApp {
                 let assignee = if assign_me { self.my_address() } else { None };
                 self.changed("Đã cập nhật trạng thái xử lý.", Some(message), Command::SetWorkflow { account, message, status, assignee });
             }
+            ReadIntent::Snooze { choice } => {
+                let wake_at = choice.wake_at(self.clock.now_utc());
+                self.open.retain(|m| *m != message);
+                let toast = format!("Đã tạm ẩn đến {}.", texts::date_time(wake_at));
+                self.changed(&toast, None, Command::Snooze { account, message, wake_at });
+            }
         }
     }
 
@@ -807,6 +844,7 @@ impl DesktopApp {
         self.query(Tag::Settings, Query::Rules { account });
         self.query(Tag::Settings, Query::Signatures { account });
         self.query(Tag::Settings, Query::SecurityPolicy { account });
+        self.query(Tag::Settings, Query::AutoReply { account });
     }
 
     fn on_settings_intent(&mut self, intent: SettingsIntent) {
@@ -816,6 +854,10 @@ impl DesktopApp {
         st.busy = true;
         match intent {
             SettingsIntent::SaveRules(rules) => self.command(saved(""), Command::SaveRules { account, rules }),
+            SettingsIntent::SaveAutoReply(reply) => {
+                let note = if reply.enabled { "Đã bật trả lời tự động trên máy chủ." } else { "Đã tắt trả lời tự động." };
+                self.command(saved(note), Command::SetAutoReply { account, reply });
+            }
             SettingsIntent::SaveSignatures(signatures) => self.command(saved(""), Command::SetSignatures { account, signatures }),
             SettingsIntent::SavePolicy(policy) => {
                 self.command(saved("Đã lưu chính sách bảo mật."), Command::SetSecurityPolicy { account, policy });
@@ -940,6 +982,9 @@ impl DesktopApp {
             let pending = self.outbox.len();
             if ui.button(format!("📤 Hộp thư đi ({pending})")).clicked() {
                 self.show_outbox = !self.show_outbox;
+            }
+            if !self.snoozed.is_empty() && ui.button(format!("⏰ Tạm ẩn ({})", self.snoozed.len())).clicked() {
+                self.show_snoozed = !self.show_snoozed;
             }
             if ui.button("+ Tài khoản").clicked() {
                 self.account_form = Some(AccountForm::default());
@@ -1178,6 +1223,63 @@ impl DesktopApp {
         }
     }
 
+    fn snoozed_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_snoozed;
+        let mut wake = None;
+        egui::Window::new("Thư tạm ẩn").open(&mut open).default_size([480.0, 240.0]).show(ctx, |ui| {
+            if self.snoozed.is_empty() {
+                ui.label(RichText::new("Không có thư nào đang tạm ẩn.").weak());
+            }
+            for item in &self.snoozed {
+                ui.horizontal_wrapped(|ui| {
+                    let subject = if item.message.subject.is_empty() { "(không tiêu đề)" } else { item.message.subject.as_str() };
+                    ui.label(RichText::new(subject).strong());
+                    ui.label(RichText::new(format!("hiện lại {}", texts::date_time(item.wake_at))).weak());
+                    if ui.small_button("Hiện lại ngay").clicked() {
+                        wake = Some(item.message.id);
+                    }
+                });
+                ui.separator();
+            }
+        });
+        self.show_snoozed = open;
+        if let (Some(message), Some(account)) = (wake, self.account) {
+            self.changed("Thư đã trở lại Hộp thư đến.", None, Command::Unsnooze { account, message });
+        }
+    }
+
+    /// The red band over everything while mail is forwarded outside the organisation.
+    fn forwarding_banner(&mut self, ui: &mut egui::Ui) {
+        let mut act = None;
+        for alert in &self.alerts {
+            ui.horizontal_wrapped(|ui| {
+                let source = match alert.source {
+                    ForwardingSource::LocalRule => "bộ lọc trong VietMail",
+                    ForwardingSource::ServerSieve => "quy tắc trên máy chủ (không do VietMail tạo)",
+                };
+                ui.label(
+                    RichText::new(format!("⚠ Thư của bạn đang tự động chuyển tiếp ra ngoài tổ chức tới {} — {source}.", alert.target_address))
+                        .strong()
+                        .color(Color32::WHITE),
+                );
+                if ui.button("Tắt chuyển tiếp").clicked() {
+                    act = Some((alert.target_address.clone(), false));
+                }
+                if ui.button("Tôi đã đặt, giữ nguyên").clicked() {
+                    act = Some((alert.target_address.clone(), true));
+                }
+            });
+        }
+        if let (Some((target, keep)), Some(account)) = (act, self.account) {
+            self.alerts.retain(|a| a.target_address != target);
+            if keep {
+                self.changed("Đã xác nhận chuyển tiếp.", None, Command::ConfirmForwarding { account, target });
+            } else {
+                self.changed("Đã tắt chuyển tiếp.", None, Command::DisableForwarding { account, target });
+            }
+        }
+    }
+
     fn outbox_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_outbox;
         let mut act = None;
@@ -1313,6 +1415,11 @@ impl eframe::App for DesktopApp {
             self.toolbar(ui);
             ui.add_space(2.0);
         });
+        if !self.alerts.is_empty() {
+            egui::Panel::top("forwarding")
+                .frame(egui::Frame::default().fill(Color32::from_rgb(170, 30, 30)).inner_margin(6.0))
+                .show(ui, |ui| self.forwarding_banner(ui));
+        }
         egui::Panel::left("folders").resizable(true).default_size(240.0).show(ui, |ui| self.folders(ui));
         match self.pane {
             Pane::Right => {
@@ -1353,6 +1460,9 @@ impl eframe::App for DesktopApp {
             } else if submit {
                 self.add_account();
             }
+        }
+        if self.show_snoozed {
+            self.snoozed_window(&ctx);
         }
         if self.show_outbox {
             self.outbox_window(&ctx);

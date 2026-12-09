@@ -88,6 +88,49 @@ pub enum ReadIntent {
     RemoveLabel { label: String },
     /// Shared mailbox work status (`None` clears it); `assign_me` takes the message.
     Workflow { status: Option<String>, assign_me: bool },
+    /// Hide from Hộp thư đến until the chosen time.
+    Snooze { choice: SnoozeChoice },
+}
+
+/// The wake times offered by the "Tạm ẩn" menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnoozeChoice {
+    /// In three hours.
+    LaterToday,
+    /// 08:00 tomorrow (Vietnam time).
+    Tomorrow,
+    /// 08:00 next Monday.
+    NextWeek,
+}
+
+impl SnoozeChoice {
+    pub const ALL: [Self; 3] = [Self::LaterToday, Self::Tomorrow, Self::NextWeek];
+
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LaterToday => "Ba giờ nữa",
+            Self::Tomorrow => "8:00 sáng mai",
+            Self::NextWeek => "8:00 thứ Hai tuần sau",
+        }
+    }
+
+    /// The wake time after `now`.
+    #[must_use]
+    pub fn wake_at(self, now: UtcTimestamp) -> UtcTimestamp {
+        const DAY: i64 = 86_400_000;
+        let shift = crate::texts::ICT_OFFSET_MINUTES * 60_000;
+        let local = now.as_millis().saturating_add(shift);
+        let today = local.div_euclid(DAY) * DAY;
+        let eight = 8 * 3_600_000;
+        let days = match self {
+            Self::LaterToday => return now.saturating_add_millis(3 * 3_600_000),
+            Self::Tomorrow => 1,
+            // 1970-01-01 was a Thursday: day 0 → weekday 3 counting from Monday.
+            Self::NextWeek => 7 - (local.div_euclid(DAY) + 3).rem_euclid(7),
+        };
+        UtcTimestamp::from_millis(today + days * DAY + eight - shift)
+    }
 }
 
 /// What the reading pane needs besides the message: where it can go and how it is labelled.
@@ -159,6 +202,14 @@ pub fn message(
         if ui.button("Chưa đọc").clicked() {
             ask(ReadIntent::MarkUnread);
         }
+        ui.menu_button("⏰ Tạm ẩn", |ui| {
+            for choice in SnoozeChoice::ALL {
+                if ui.button(choice.label()).clicked() {
+                    ask(ReadIntent::Snooze { choice });
+                    ui.close();
+                }
+            }
+        });
         if ui.button("🗄 Lưu trữ").clicked() {
             ask(ReadIntent::Archive);
         }
@@ -581,6 +632,20 @@ fn inline_row(ui: &mut Ui, inlines: &[Inline], size: Option<f32>) -> Option<Stri
 #[cfg(test)]
 mod tests {
     #![allow(clippy::indexing_slicing)]
+
+    #[test]
+    fn snooze_times_are_counted_in_vietnam_time() {
+        let at = |t: &str| crate::texts::parse_local_time(t).unwrap();
+        // Wednesday 09/12/2026 23:30 ICT (already Wednesday 16:30 UTC).
+        let now = at("09/12/2026 23:30");
+        assert_eq!(super::SnoozeChoice::LaterToday.wake_at(now), at("10/12/2026 02:30"));
+        assert_eq!(super::SnoozeChoice::Tomorrow.wake_at(now), at("10/12/2026 08:00"));
+        assert_eq!(super::SnoozeChoice::NextWeek.wake_at(now), at("14/12/2026 08:00"));
+        // On a Monday, next week is seven days on.
+        assert_eq!(super::SnoozeChoice::NextWeek.wake_at(at("14/12/2026 07:00")), at("21/12/2026 08:00"));
+        // 00:30 ICT is still the previous day in UTC.
+        assert_eq!(super::SnoozeChoice::Tomorrow.wake_at(at("10/12/2026 00:30")), at("11/12/2026 08:00"));
+    }
 
     use vietmail_core_types::{SignatureCoverage, SignatureReport, SignatureStatus};
     use vietmail_engine::{SecureProtocol, SignatureView};

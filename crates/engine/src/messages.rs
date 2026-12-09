@@ -144,13 +144,25 @@ fn server_mailbox(all: &[MailboxRecord], id: MailboxId) -> Option<vietmail_core_
 
 impl Core {
     /// Commits a local change and queues its server counterpart, atomically.
-    pub(crate) fn queue(&self, account: AccountId, mut record: MessageRecord, kinds: Vec<PendingOpKind>) -> Result<(), ErrorCode> {
-        let mut txn = Vec::with_capacity(kinds.len() + 1);
+    pub(crate) fn queue(&self, account: AccountId, record: MessageRecord, kinds: Vec<PendingOpKind>) -> Result<(), ErrorCode> {
+        self.queue_with(account, record, kinds, Vec::new())
+    }
+
+    /// [`Core::queue`] with more mutations (e.g. a setting) in the same transaction.
+    pub(crate) fn queue_with(
+        &self,
+        account: AccountId,
+        mut record: MessageRecord,
+        kinds: Vec<PendingOpKind>,
+        extra: Vec<StoreMutation>,
+    ) -> Result<(), ErrorCode> {
+        let mut txn = Vec::with_capacity(kinds.len() + 1 + extra.len());
         for kind in kinds {
             apply_local(&mut record, &kind);
             txn.push(enqueue(self, kind));
         }
         txn.insert(0, StoreMutation::UpsertMessage { message: record });
+        txn.extend(extra);
         self.commit(account, txn)?;
         self.kick(account);
         Ok(())

@@ -57,6 +57,14 @@ pub struct RemoteMessage {
     pub headers: Option<Vec<u8>>,
 }
 
+/// A Sieve script stored on the server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SieveScriptText {
+    pub name: String,
+    pub active: bool,
+    pub content: String,
+}
+
 /// Ask for what changed since a cursor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangesRequest {
@@ -254,6 +262,24 @@ pub trait MailBackend: Send + Sync {
     /// Installs compiled Sieve rules as their own script, included from the active one without
     /// replacing it; `capability_missing { sieve }` where unsupported.
     async fn install_rules(&self, script: &str) -> Result<(), ErrorCode>;
+    /// Installs `script` as the personal script `name`, included from the active script (which
+    /// stays active and otherwise unchanged), like [`MailBackend::install_rules`] does for the
+    /// rules. Default: `capability_missing { sieve }`.
+    async fn install_included(&self, name: &str, script: &str) -> Result<(), ErrorCode> {
+        let _ = (name, script);
+        Err(ErrorCode::CapabilityMissing { capability: RequiredCapability::Sieve })
+    }
+    /// Every Sieve script on the server with its content (to audit `redirect`s). Default:
+    /// `capability_missing { sieve }`.
+    async fn sieve_scripts(&self) -> Result<Vec<SieveScriptText>, ErrorCode> {
+        Err(ErrorCode::CapabilityMissing { capability: RequiredCapability::Sieve })
+    }
+    /// Replaces the content of an existing script `name`, leaving which script is active alone.
+    /// Default: `capability_missing { sieve }`.
+    async fn put_sieve_script(&self, name: &str, content: &str) -> Result<(), ErrorCode> {
+        let _ = (name, content);
+        Err(ErrorCode::CapabilityMissing { capability: RequiredCapability::Sieve })
+    }
     /// Shared accounts the user may mount.
     async fn shared_accounts(&self) -> Result<Vec<RemoteSharedAccount>, ErrorCode>;
     /// Blocks until the server pushes a change (IMAP IDLE / JMAP EventSource) or `timeout`.

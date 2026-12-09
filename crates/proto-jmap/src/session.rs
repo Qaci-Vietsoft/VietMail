@@ -137,6 +137,11 @@ impl Session {
             push_mode,
             // No JMAP capability announces organisation file storage yet.
             cloud_upload_limit: None,
+            vacation_sieve: caps
+                .and_then(|c| c.get(SIEVE))
+                .and_then(|s| s.get("sieveExtensions"))
+                .and_then(Value::as_array)
+                .is_some_and(|list| list.iter().any(|e| e.as_str().is_some_and(|e| e.eq_ignore_ascii_case("vacation")))),
         }
     }
 

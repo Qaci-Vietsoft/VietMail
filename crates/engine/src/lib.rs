@@ -26,12 +26,14 @@ mod core;
 mod crypto;
 mod facade;
 mod folders;
+mod forwarding;
 mod messages;
 mod outbox;
 mod print;
 mod protection;
 mod search;
 mod shared;
+mod snooze;
 mod suite;
 mod sync;
 mod threads;
@@ -39,7 +41,7 @@ mod threads;
 pub use api::{
     AccountStatus, AccountView, AttachmentView, CalendarReply, CalendarSync, CloudLink, Command, CommandResult, Conflict,
     DomainEvent, Draft, DraftAttachment, DraftContent, DraftKind, DraftOrigin, EngineError, InvitationApproval,
-    InvitationView, MailboxView, MessageView, OriginAction, Pkcs12Password, Query, QueryResult, ReportKind,
+    InvitationView, MailboxView, MessageView, SnoozedView, OriginAction, Pkcs12Password, Query, QueryResult, ReportKind,
     ReviewResolution, SecureProtocol, SecurityOptions, SecurityPolicy, SendSchedule, SignatureBlock, SignatureView,
     Signatures, SyncReport, TemplateFieldInfo, TemplateInfo, ThreadSort, ThreadView, UnsubscribeOption,
 };

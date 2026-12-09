@@ -270,6 +270,7 @@ fn backend_with(pki: &Pki, imap_port: u16, smtp_port: u16, inbox: MailboxId, pro
         timeout: T,
         mailboxes: Arc::new(OneInbox(inbox)),
         clock: Arc::new(SystemClock::new()),
+        shared_root: None,
     })
 }
 
@@ -443,4 +444,53 @@ async fn providers_that_save_sent_mail_themselves_get_no_appended_copy() {
         assert!(!connected.load(std::sync::atomic::Ordering::SeqCst), "{provider:?} opened IMAP");
         assert!(appended.lock().unwrap().message.is_empty());
     }
+}
+
+/// shared-mailbox › Hộp thư dùng chung qua IMAP NAMESPACE + ACL: a separate tree per shared
+/// root, read-only where the server grants only `lrs`, absent from the user's own folders.
+#[tokio::test]
+async fn imap_namespace_shares_become_their_own_read_only_accounts() {
+    use vietmail_ports::MailBackend;
+    let pki = Pki::new();
+    let acceptor = pki.acceptor(&[]);
+    let (listener, port) = listen().await;
+    let rules = [
+        rule("CAPABILITY", "* CAPABILITY IMAP4rev1 AUTH=PLAIN NAMESPACE ACL\r\n", "OK done"),
+        rule("AUTHENTICATE PLAIN", "", "OK signed in"),
+        rule(
+            "LIST",
+            "* LIST (\\HasNoChildren) \"/\" INBOX\r\n\
+             * LIST (\\HasNoChildren \\Sent) \"/\" Sent\r\n\
+             * LIST (\\Noselect \\HasChildren) \"/\" \"Other Users\"\r\n\
+             * LIST (\\Noselect \\HasChildren) \"/\" \"Other Users/support\"\r\n\
+             * LIST (\\HasNoChildren) \"/\" \"Other Users/support/INBOX\"\r\n\
+             * LIST (\\HasNoChildren) \"/\" \"Other Users/support/Đã xử lý\"\r\n",
+            "OK listed",
+        ),
+        rule("NAMESPACE", "* NAMESPACE ((\"\" \"/\")) ((\"Other Users/\" \"/\")) NIL\r\n", "OK ns"),
+        rule("MYRIGHTS", "* MYRIGHTS \"Other Users/support/INBOX\" lrs\r\n", "OK rights"),
+        rule("LOGOUT", "* BYE\r\n", "OK bye"),
+    ];
+    tokio::spawn(async move {
+        // The user's session, then the shared tree's own session.
+        for _ in 0..2 {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            write(&mut tls, "* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN] ready\r\n").await;
+            let rules = rules.iter().map(|r| rule(r.prefix, &r.untagged, r.tagged)).collect::<Vec<_>>();
+            tokio::spawn(async move { serve_imap(&mut tls, &rules, &Transcript::default()).await });
+        }
+    });
+    let main = backend(&pki, port, MailboxId::new());
+    let own: Vec<String> = main.list_mailboxes().await.unwrap().into_iter().map(|m| m.name).collect();
+    assert_eq!(own, ["INBOX", "Sent"]);
+    let shared = main.shared_accounts().await.unwrap();
+    assert_eq!(shared.len(), 1);
+    assert_eq!((shared[0].account_id.as_str(), shared[0].name.as_str(), shared[0].read_only), ("Other Users/support", "support", true));
+
+    let support = main.open_shared(&shared[0]).unwrap();
+    let boxes = support.list_mailboxes().await.unwrap();
+    let shown: Vec<_> = boxes.iter().map(|m| (m.name.as_str(), m.role)).collect();
+    assert_eq!(shown, [("INBOX", Some(vietmail_core_types::MailboxRole::Inbox)), ("Đã xử lý", None)]);
+    assert!(boxes.iter().all(|m| !m.rights.may_remove_items && !m.rights.may_add_items && m.rights.may_read_items));
 }

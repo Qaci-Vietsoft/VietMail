@@ -76,6 +76,8 @@ impl EngineFacade {
         self.run(|core| async move {
             for account in core.blocking(|| core.store.accounts())? {
                 core.recover_outbox(account.id)?;
+                // A wake time that passed while the application was closed.
+                core.wake_snoozed(account.id)?;
             }
             if core.config.background {
                 tokio::spawn(outbox_loop(Arc::clone(&core)));
@@ -199,6 +201,11 @@ impl Core {
             Command::AllowRemoteImages { account, sender, allow } => self.cmd_allow_remote_images(account, &sender, allow),
             Command::SetSecurityPolicy { account, policy } => self.cmd_set_security_policy(account, policy),
             Command::SetPinned { account, message, pinned } => self.cmd_set_pinned(account, message, pinned),
+            Command::Snooze { account, message, wake_at } => self.cmd_snooze(account, message, wake_at),
+            Command::Unsnooze { account, message } => self.cmd_unsnooze(account, message),
+            Command::SetAutoReply { account, reply } => self.cmd_set_auto_reply(account, reply).await,
+            Command::ConfirmForwarding { account, target } => self.cmd_confirm_forwarding(account, &target),
+            Command::DisableForwarding { account, target } => self.cmd_disable_forwarding(account, &target).await,
             Command::ArchiveMessage { account, message } => self.cmd_archive(account, message).await,
             Command::ReportMessage { account, message, kind } => self.cmd_report(account, message, kind),
             Command::Unsubscribe { account, message } => self.cmd_unsubscribe(account, message).await,
@@ -245,7 +252,11 @@ impl Core {
                 Ok(QueryResult::Mailboxes { mailboxes })
             }
             Query::Messages { account, mailbox, page } => {
-                Ok(QueryResult::Messages { messages: self.blocking(|| self.store.messages_in_mailbox(account, mailbox, page))? })
+                let mut messages = self.blocking(|| self.store.messages_in_mailbox(account, mailbox, page))?;
+                if self.is_inbox(account, mailbox) {
+                    messages.retain(|m| !crate::snooze::is_snoozed(m));
+                }
+                Ok(QueryResult::Messages { messages })
             }
             Query::Message { account, message } => {
                 Ok(QueryResult::Message { message: self.blocking(|| self.store.message(account, message))? })
@@ -277,6 +288,9 @@ impl Core {
             Query::SalutationCheck { account, draft } => self.query_salutation(account, draft),
             Query::MessageText { account, message } => self.query_message_text(account, message),
             Query::Attachments { account, message } => self.query_attachments(account, message),
+            Query::Snoozed { account } => self.query_snoozed(account),
+            Query::AutoReply { account } => self.query_auto_reply(account),
+            Query::ForwardingAlerts { account } => self.query_forwarding_alerts(account),
             Query::Rules { account } => {
                 self.record(account)?;
                 Ok(QueryResult::Rules { rules: self.setting(account, crate::sync::RULES)?.unwrap_or_default() })

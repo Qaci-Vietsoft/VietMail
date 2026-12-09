@@ -1,6 +1,6 @@
-//! The settings window of one account: filter rules, signatures, security (organisation domains,
-//! S/MIME certificate, OpenPGP public keys) and the account itself (shared mailboxes, sign-in
-//! again, removal).
+//! The settings window of one account: filter rules, automatic replies, signatures, security
+//! (organisation domains, S/MIME certificate, OpenPGP public keys) and the account itself
+//! (shared mailboxes, sign-in again, removal).
 //!
 //! Like the compose window it edits copies and hands whole values back to the engine
 //! ([`Command::SaveRules`], [`Command::SetSignatures`], [`Command::SetSecurityPolicy`]), which
@@ -8,12 +8,15 @@
 
 use vietmail_core_types::{AccountId, EmailAddress, MailboxId, RuleId, UtcTimestamp};
 use vietmail_engine::{SecurityPolicy, SignatureBlock, Signatures};
-use vietmail_model::{Action, Condition, MatchMode, Rule, RuleField, TextOp};
+use vietmail_model::{Action, AutoReply, Condition, MatchMode, Rule, RuleField, TextOp};
+
+use crate::texts;
 
 /// The tabs of the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Rules,
+    AutoReply,
     Signatures,
     Security,
     Account,
@@ -23,6 +26,7 @@ pub enum Tab {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingsIntent {
     SaveRules(Vec<Rule>),
+    SaveAutoReply(AutoReply),
     SaveSignatures(Signatures),
     SavePolicy(SecurityPolicy),
     /// Pick a `.pfx` / `.p12` file and import it with this password.
@@ -42,6 +46,7 @@ pub struct Settings {
     pub tab: Tab,
     /// `None` until the engine answered.
     pub rules: Option<Vec<Rule>>,
+    pub auto_reply: Option<AutoReplyForm>,
     pub signatures: Option<(String, String)>,
     pub policy: Option<(String, String)>,
     pfx_password: String,
@@ -59,6 +64,7 @@ impl Settings {
             address,
             tab: Tab::Rules,
             rules: None,
+            auto_reply: None,
             signatures: None,
             policy: None,
             pfx_password: String::new(),
@@ -72,6 +78,10 @@ impl Settings {
     pub fn set_signatures(&mut self, s: &Signatures) {
         let text = |b: &Option<SignatureBlock>| b.as_ref().map(|b| b.text.clone()).unwrap_or_default();
         self.signatures = Some((text(&s.new_message), text(&s.reply_forward)));
+    }
+
+    pub fn set_auto_reply(&mut self, reply: Option<&AutoReply>, available: bool) {
+        self.auto_reply = Some(AutoReplyForm::new(reply, available));
     }
 
     pub fn set_policy(&mut self, p: &SecurityPolicy) {
@@ -91,6 +101,7 @@ impl Settings {
         egui::Window::new(format!("Cài đặt — {}", self.address)).open(open).default_size([640.0, 480.0]).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Rules, "Bộ lọc");
+                ui.selectable_value(&mut self.tab, Tab::AutoReply, "Trả lời tự động");
                 ui.selectable_value(&mut self.tab, Tab::Signatures, "Chữ ký");
                 ui.selectable_value(&mut self.tab, Tab::Security, "Bảo mật");
                 ui.selectable_value(&mut self.tab, Tab::Account, "Tài khoản");
@@ -98,6 +109,7 @@ impl Settings {
             ui.separator();
             egui::ScrollArea::vertical().max_height(ui.available_height() - 40.0).show(ui, |ui| match self.tab {
                 Tab::Rules => intent = self.rules_tab(ui, folders, now),
+                Tab::AutoReply => intent = self.auto_reply_tab(ui),
                 Tab::Signatures => intent = self.signatures_tab(ui),
                 Tab::Security => intent = self.security_tab(ui),
                 Tab::Account => intent = self.account_tab(ui),
@@ -233,6 +245,49 @@ impl Settings {
         intent
     }
 
+    fn auto_reply_tab(&mut self, ui: &mut eframe::egui::Ui) -> Option<SettingsIntent> {
+        use eframe::egui::{self, RichText};
+        let Some(form) = &mut self.auto_reply else {
+            ui.spinner();
+            return None;
+        };
+        if !form.available {
+            ui.label("Máy chủ của tài khoản này không hỗ trợ trả lời tự động (Sieve vacation).");
+            ui.label(RichText::new("VietMail không tự trả lời từ máy này: hai thiết bị cùng mở sẽ gửi lặp.").weak());
+            return None;
+        }
+        ui.label(RichText::new("Máy chủ trả lời, kể cả khi máy này tắt. Mỗi người gửi nhận tối đa một thư trong số ngày đã chọn.").weak());
+        ui.checkbox(&mut form.enabled, "Bật trả lời tự động");
+        ui.add_enabled_ui(form.enabled, |ui| {
+            egui::Grid::new("auto_reply").num_columns(2).show(ui, |ui| {
+                ui.label("Tiêu đề");
+                ui.text_edit_singleline(&mut form.subject);
+                ui.end_row();
+                ui.label("Từ");
+                ui.add(egui::TextEdit::singleline(&mut form.start).hint_text("dd/mm/yyyy hh:mm (trống: ngay)"));
+                ui.end_row();
+                ui.label("Đến");
+                ui.add(egui::TextEdit::singleline(&mut form.end).hint_text("dd/mm/yyyy hh:mm (trống: đến khi tắt)"));
+                ui.end_row();
+                ui.label("Mỗi người gửi, cách");
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut form.days).desired_width(40.0));
+                    ui.label("ngày");
+                });
+                ui.end_row();
+            });
+            ui.checkbox(&mut form.internal_only, "Chỉ trả lời người trong tổ chức");
+            ui.add(egui::TextEdit::multiline(&mut form.body).desired_rows(6).hint_text("Nội dung trả lời"));
+        });
+        if ui.button("Lưu lên máy chủ").clicked() {
+            match form.value() {
+                Ok(reply) => return Some(SettingsIntent::SaveAutoReply(reply)),
+                Err(note) => self.note = Some((note.to_owned(), true)),
+            }
+        }
+        None
+    }
+
     fn account_tab(&mut self, ui: &mut eframe::egui::Ui) -> Option<SettingsIntent> {
         use eframe::egui::{Color32, RichText};
         let mut intent = None;
@@ -249,6 +304,64 @@ impl Settings {
             intent = Some(SettingsIntent::RemoveAccount { purge: self.purge });
         }
         intent
+    }
+}
+
+/// The automatic reply being edited: dates and days as typed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoReplyForm {
+    pub available: bool,
+    pub enabled: bool,
+    pub subject: String,
+    pub body: String,
+    pub start: String,
+    pub end: String,
+    pub days: String,
+    pub internal_only: bool,
+}
+
+impl AutoReplyForm {
+    fn new(reply: Option<&AutoReply>, available: bool) -> Self {
+        let when = |t: Option<UtcTimestamp>| t.map(texts::date_time).unwrap_or_default();
+        match reply {
+            Some(r) => Self {
+                available,
+                enabled: r.enabled,
+                subject: r.subject.clone(),
+                body: r.body.clone(),
+                start: when(r.start_at),
+                end: when(r.end_at),
+                days: r.days.to_string(),
+                internal_only: r.internal_only,
+            },
+            None => Self {
+                available,
+                enabled: false,
+                subject: "Trả lời tự động".into(),
+                body: String::new(),
+                start: String::new(),
+                end: String::new(),
+                days: "1".into(),
+                internal_only: false,
+            },
+        }
+    }
+
+    /// The value to save, or what is wrong with the form.
+    pub fn value(&self) -> Result<AutoReply, &'static str> {
+        let when = |s: &str| -> Result<Option<UtcTimestamp>, &'static str> {
+            if s.trim().is_empty() { Ok(None) } else { texts::parse_local_time(s).map(Some).ok_or("Ngày giờ phải có dạng dd/mm/yyyy hh:mm.") }
+        };
+        let days = self.days.trim().parse::<u32>().ok().filter(|d| (1..=30).contains(d)).ok_or("Số ngày phải từ 1 đến 30.")?;
+        Ok(AutoReply {
+            enabled: self.enabled,
+            subject: self.subject.trim().to_owned(),
+            body: self.body.clone(),
+            start_at: when(&self.start)?,
+            end_at: when(&self.end)?,
+            days,
+            internal_only: self.internal_only,
+        })
     }
 }
 
@@ -357,4 +470,30 @@ fn action_rows(ui: &mut eframe::egui::Ui, rule: usize, actions: &mut Vec<Action>
             actions.push(Action::Forward { to: EmailAddress::new("") });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_auto_reply_form_round_trips_and_checks_its_fields() {
+        let reply = AutoReply {
+            enabled: true,
+            subject: "Nghỉ phép".into(),
+            body: "Tôi nghỉ đến 25/12.".into(),
+            start_at: texts::parse_local_time("20/12/2026 00:00"),
+            end_at: texts::parse_local_time("25/12/2026 23:59"),
+            days: 3,
+            internal_only: true,
+        };
+        let form = AutoReplyForm::new(Some(&reply), true);
+        assert_eq!(form.start, "20/12/2026 00:00");
+        assert_eq!(form.value(), Ok(reply));
+        assert!(AutoReplyForm { days: "0".into(), ..form.clone() }.value().is_err());
+        assert!(AutoReplyForm { end: "25-12-2026".into(), ..form.clone() }.value().is_err());
+        let open_ended = AutoReplyForm { start: String::new(), end: " ".into(), ..form }.value().unwrap();
+        assert_eq!((open_ended.start_at, open_ended.end_at), (None, None));
+        assert!(!AutoReplyForm::new(None, false).enabled);
+    }
 }

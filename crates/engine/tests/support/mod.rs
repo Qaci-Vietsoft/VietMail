@@ -24,7 +24,7 @@ use vietmail_ports::{
     RemoteMailbox, RemoteMessage, RemoteOp, RemoteSharedAccount, SearchCriterion, SearchPage, SecretBytes, SecretKey,
     SecretKind, SecretStore, ServerSearch, SubmitError, SubmitOutcome, SubmitRequest, SyncCursor, SyncScope,
     UnsubscribeClient, CloudAttachmentUploader, PrintService, SpellChecker, AttachmentFileWriter, CalendarBridge,
-    SuiteAppLauncher,
+    SuiteAppLauncher, SieveScriptText,
 };
 use vietmail_storage::FileMailStore;
 
@@ -160,6 +160,8 @@ pub struct State {
     pub applied: Vec<RemoteOp>,
     pub cancelled: Vec<String>,
     pub installed_rules: Vec<String>,
+    /// The Sieve scripts on the server (rules and vacation land here too).
+    pub sieve: Vec<SieveScriptText>,
     pub signatures: Vec<(String, String, String)>,
     pub identities: Vec<RemoteIdentity>,
     pub shared: Vec<(RemoteSharedAccount, Arc<FakeServer>)>,
@@ -207,6 +209,7 @@ impl FakeServer {
                     server_threading: true,
                     push_mode: PushMode::JmapEventSource,
                     cloud_upload_limit: None,
+                    vacation_sieve: true,
                 },
                 vec![
                     mbox(flavor, "Inbox", Some(MailboxRole::Inbox)),
@@ -225,6 +228,7 @@ impl FakeServer {
                     server_threading: true,
                     push_mode: PushMode::ImapIdle,
                     cloud_upload_limit: None,
+                    vacation_sieve: false,
                 },
                 vec![
                     mbox(flavor, "INBOX", Some(MailboxRole::Inbox)),
@@ -265,6 +269,7 @@ impl FakeServer {
                 applied: Vec::new(),
                 cancelled: Vec::new(),
                 installed_rules: Vec::new(),
+                sieve: Vec::new(),
                 signatures: Vec::new(),
                 identities: vec![RemoteIdentity {
                     id: format!("id-{address}"),
@@ -770,6 +775,44 @@ impl MailBackend for FakeServer {
     async fn install_rules(&self, script: &str) -> Result<(), ErrorCode> {
         self.gate(self.account_id())?;
         self.st().installed_rules.push(script.into());
+        self.install_included(vietmail_model::RULES_SCRIPT_NAME, script).await
+    }
+
+    async fn install_included(&self, name: &str, script: &str) -> Result<(), ErrorCode> {
+        self.gate(self.account_id())?;
+        let mut st = self.st();
+        if !st.caps.sieve {
+            return Err(ErrorCode::CapabilityMissing { capability: vietmail_core_types::RequiredCapability::Sieve });
+        }
+        match st.sieve.iter_mut().find(|s| s.name == name) {
+            Some(s) => s.content = script.into(),
+            None => st.sieve.push(SieveScriptText { name: name.into(), active: false, content: script.into() }),
+        }
+        match st.sieve.iter_mut().find(|s| s.active) {
+            Some(active) => active.content = vietmail_model::with_include(Some(&active.content), name),
+            None => st.sieve.push(SieveScriptText {
+                name: "vietmail-main".into(),
+                active: true,
+                content: vietmail_model::with_include(None, name),
+            }),
+        }
+        Ok(())
+    }
+
+    async fn sieve_scripts(&self) -> Result<Vec<SieveScriptText>, ErrorCode> {
+        self.gate(self.account_id())?;
+        let st = self.st();
+        if !st.caps.sieve {
+            return Err(ErrorCode::CapabilityMissing { capability: vietmail_core_types::RequiredCapability::Sieve });
+        }
+        Ok(st.sieve.clone())
+    }
+
+    async fn put_sieve_script(&self, name: &str, content: &str) -> Result<(), ErrorCode> {
+        self.gate(self.account_id())?;
+        let mut st = self.st();
+        let script = st.sieve.iter_mut().find(|s| s.name == name).ok_or(ErrorCode::NotFound { entity: vietmail_core_types::EntityKind::SieveScript })?;
+        script.content = content.into();
         Ok(())
     }
 

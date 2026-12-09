@@ -316,6 +316,11 @@ impl Encoder {
         b.finish()
     }
 
+    /// `NAMESPACE` (RFC 2342).
+    pub fn namespace(&mut self) -> Encoded {
+        self.begin("NAMESPACE").finish()
+    }
+
     pub fn myrights(&mut self, mailbox: &str) -> Encoded {
         let mut b = self.begin("MYRIGHTS");
         b.mailbox(mailbox);

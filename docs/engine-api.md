@@ -54,6 +54,9 @@ Thao tác trên thư được ghi cục bộ trước và đưa vào hàng đợ
 | In | `export_print` (không cần dịch vụ in), `print_message` (qua `PrintService`) | `print {document, html}` |
 | Thư mục | `create_folder`, `rename_folder`, `move_folder`, `delete_folder` | `mailbox` / `done` |
 | Bộ lọc | `save_rules` (Sieve nếu server hỗ trợ, ngược lại chạy ở client) | `rules_saved {on_server}` |
+| Tạm ẩn | `snooze {message, wake_at}`, `unsnooze {message}` | `done` |
+| Trả lời tự động | `set_auto_reply {reply: AutoReply}` (script Sieve `vacation` riêng `vietmail-vacation`, được `include` cùng bộ lọc) | `done` |
+| Chuyển tiếp ra ngoài | `confirm_forwarding {target}`, `disable_forwarding {target}` | `done` |
 | Soạn | `put_attachment`, `create_draft`, `create_agent_draft`, `update_draft`, `change_draft_from`, `discard_draft`, `set_signatures`, `save_template`, `convert_attachments_to_links` | `attachment` / `draft` / `signatures_saved` |
 | Gửi | `send {schedule, acknowledge_no_attachment}`, `undo_send`, `cancel_scheduled`, `retry_send`, `resolve_review`, `process_outbox` | `outbox` / `draft` / `done` |
 | Bảo mật | `import_pkcs12`, `set_pgp_identity`, `import_public_key`, `confirm_key_fingerprint`, `allow_remote_images`, `set_security_policy` | `certificate` / `keys` / `done` |
@@ -67,6 +70,10 @@ Quy tắc Frontend phải tôn trọng:
 - **Ảnh từ xa**: không bao giờ tự tải. `ImageState::remote_allowed` chỉ xuất hiện khi người dùng cho phép người gửi (`allow_remote_images`), và không bao giờ cho thư trong `Junk` hay thư có phần đã giải mã.
 - **Xung đột**: `conflict` / `ConflictDetected` nghĩa là không có gì bị ghi đè; hiển thị và để người dùng chọn.
 - **Lời mời họp**: `MessageView.invitation` (chỉ thư không mã hóa) có `method` (`request`/`cancel`), `event` (giờ đã quy đổi trong `start.utc` khi biết múi giờ), `approval: trusted|pending_approval`, `my_status`, `answered`, `can_respond`. Không gì được đưa vào `VietCalendar` khi thư tới; chỉ khi người dùng bấm trả lời (`respond_to_invitation`) hoặc xóa cuộc họp đã hủy. Lời mời `pending_approval` (người lạ, hoặc thư có cảnh báo) phải hiện cảnh báo rõ. Phản hồi iMIP `METHOD:REPLY` luôn được gửi qua Outbox kể cả khi `calendar` là `missing`/`failed`. `.ics` hỏng hoặc > 1 MiB / > 50 sự kiện: không có `invitation`, thư vẫn hiển thị.
+- **Tạm ẩn**: `snooze` đặt keyword `vm-snoozed` (cần quyền `may_set_keywords`; `wake_at` phải ở tương lai) và giấu thư khỏi `Inbox` trong `messages`/`threads`. Thư tự trở lại (chưa đọc, sự kiện `snooze_woke_up`) khi tới giờ: lúc đồng bộ, mỗi nhịp Outbox, và khi engine khởi động lại.
+- **Trả lời tự động**: chỉ chạy trên server (`AccountCapabilities.vacation_sieve`); không có thì `capability_missing {auto_reply}` — client không bao giờ tự trả lời. Ngày bắt đầu/kết thúc tính theo giờ Việt Nam (`currentdate :zone "+0700"`); `internal_only` chỉ trả lời người gửi thuộc tên miền tổ chức. Script đang hoạt động của người dùng không bị thay: VietMail chỉ thêm `include`.
+- **Chuyển tiếp ra ngoài tổ chức**: lưu bộ lọc có `forward` tới tên miền ngoài `organization_domains` (trống thì lấy tên miền của tài khoản), hoặc thấy `redirect` lạ trong script Sieve trên server (kiểm tra sau đồng bộ, tối đa 10 phút/lần), sinh `external_forwarding_detected {target_address, source: local_rule|server_sieve}` một lần và giữ cảnh báo trong `forwarding_alerts` tới khi người dùng `confirm_forwarding` hoặc `disable_forwarding` (gỡ hành động `forward` khỏi bộ lọc, hoặc thay `redirect` trên server bằng `keep`). UI phải hiện dải đỏ cho tới khi xử lý.
+- **Hộp thư dùng chung IMAP**: `refresh_shared_mailboxes` trên tài khoản IMAP gắn mỗi cây `Other Users/<x>` / `Shared/<x>` của `NAMESPACE` (RFC 2342) thành một tài khoản riêng; quyền lấy từ `MYRIGHTS` (ACL RFC 4314), quyền chỉ đọc làm mọi thao tác ghi trả `permission_denied`. Các cây này không xuất hiện trong thư mục của tài khoản chính.
 - **Mở tệp Office**: `open_attachment` kiểm tra tệp nguy hiểm, macro (`vbaProject.bin`, ODF `Basic/`) và magic bytes (`content_mismatch`), ghi bản sao kèm Mark-of-the-Web vào thư mục cách ly rồi mới gọi `SuiteAppLauncher`. Ứng dụng chưa cài → `capability_missing {suite_app {app}}`; không bao giờ mở qua shell hay liên kết tệp của hệ điều hành.
 
 ## 4. Query (chỉ đọc)
@@ -86,6 +93,9 @@ Quy tắc Frontend phải tôn trọng:
 | `salutation_check {account, draft}` | `salutation {missing}` | |
 | `message_text {account, message}` | `message_text {text}` | Văn bản sạch, **không giải mã**; `null` nếu thư có bất kỳ phần mã hóa nào. Dành cho agent / AI |
 | `rules {account}` | `rules` (`Rule`) | Bộ lọc đã lưu bằng `save_rules` (để màn hình cài đặt đọc lại) |
+| `snoozed {account}` | `snoozed {items: [{message, wake_at}]}` | Sớm nhất trước |
+| `auto_reply {account}` | `auto_reply {reply, available}` | `reply` là bản đã lưu lần cuối; `available` theo `vacation_sieve` |
+| `forwarding_alerts {account}` | `forwarding_alerts {alerts: [{target_address, source, detected_at}]}` | Các chuyển tiếp ra ngoài chưa được xác nhận |
 | `attachments {account, message}` | `attachments` (`AttachmentView`: `index`, `name`, `size`, `content_type`, `blocked`, `suite_app`) | Rỗng khi chưa tải thân thư hoặc thư mã hóa. `suite_app` chỉ có khi tệp an toàn và đúng định dạng |
 
 ## 5. DomainEvent
@@ -93,7 +103,8 @@ Quy tắc Frontend phải tôn trọng:
 `account_added`, `account_removed`, `sync_completed {report}`, `sync_failed {error}`, `mailboxes_changed`,
 `message_arrived`, `outbox_state_changed {item, state}`, `outbox_needs_review`, `conflict_detected`,
 `auth_required` (mở luồng đăng nhập lại rồi `resume_account`), `operation_rejected {op, error}`,
-`message_reported {kind}`.
+`message_reported {kind}`, `snooze_woke_up {message}`,
+`external_forwarding_detected {target_address, source}` (mức nghiêm trọng cao).
 
 ## 6. ErrorCode
 
@@ -107,7 +118,7 @@ Mã không phụ thuộc ngôn ngữ; Frontend tự dịch. Nhóm chính:
 
 ## 7. AccountCapabilities
 
-`sieve`, `delayed_send {max_seconds}`, `sharing`, `label_model` (`gmail_labels` / `imap_keywords` / `jmap_multi_mailbox`), `server_threading`, `push_mode`, `cloud_upload_limit`. UI ẩn hoặc làm mờ tính năng theo bảng này thay vì đoán theo nhà cung cấp.
+`sieve`, `vacation_sieve` (trả lời tự động trên server), `delayed_send {max_seconds}`, `sharing`, `label_model` (`gmail_labels` / `imap_keywords` / `jmap_multi_mailbox`), `server_threading`, `push_mode`, `cloud_upload_limit`. UI ẩn hoặc làm mờ tính năng theo bảng này thay vì đoán theo nhà cung cấp.
 
 ## 8. `vietmail-cli` — CLI headless
 

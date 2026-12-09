@@ -25,8 +25,9 @@ pub use phishing::{
     KnownCorrespondents, OrganizationDomains, analyze_message, check_external_sender, check_link, check_links, check_sender,
 };
 pub use rules::{
-    Action, ClientMessage, ClientRunOutcome, Condition, LabelTarget, MatchMode, RULE_BUDGET, RULES_SCRIPT_NAME, Rule,
-    RuleField, SieveMailbox, TextOp, compile_sieve, run_client_rules, with_rules_include,
+    Action, AutoReply, ClientMessage, ClientRunOutcome, Condition, LabelTarget, MatchMode, RULE_BUDGET, RULES_SCRIPT_NAME,
+    Rule, RuleField, SieveMailbox, TextOp, VACATION_SCRIPT_NAME, compile_sieve, compile_vacation, disable_redirect,
+    run_client_rules, sieve_redirects, with_include, with_rules_include,
 };
 pub use student_templates::{STUDENT_TEMPLATES, StudentTemplate, TemplateField, student_template};
 pub use thread::{

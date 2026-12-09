@@ -113,9 +113,16 @@ fn comment(s: &str) -> String {
 /// Idempotent: a script that already includes the rules is returned unchanged.
 #[must_use]
 pub fn with_rules_include(active_script: Option<&str>) -> String {
-    let include = format!("require \"include\";\ninclude :personal \"{RULES_SCRIPT_NAME}\";\n");
+    with_include(active_script, RULES_SCRIPT_NAME)
+}
+
+/// [`with_rules_include`] for any personal script `name` (VietMail's own script names only:
+/// ASCII, no quotes).
+#[must_use]
+pub fn with_include(active_script: Option<&str>, name: &str) -> String {
+    let include = format!("require \"include\";\ninclude :personal \"{name}\";\n");
     let Some(script) = active_script else { return include };
-    if script.contains(&format!("\"{RULES_SCRIPT_NAME}\"")) {
+    if script.contains(&format!("\"{name}\"")) {
         return script.to_owned();
     }
     let at = end_of_leading_requires(script);

@@ -9,10 +9,10 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use vietmail_core_types::{
     AccountId, AccountRecord, AttachmentBlockReason, AuthWarning, CalendarEvent, DisplayBlock, DraftId, EmailAddress,
-    ErrorCode, ItipMethod, Keyword, MailboxId, MessageId, OutboxItemId, OutboxState, PartStat, PendingOpId,
+    ErrorCode, ForwardingAlert, ForwardingSource, ItipMethod, Keyword, MailboxId, MessageId, OutboxItemId, OutboxState, PartStat, PendingOpId,
     PhishingWarning, PrintDocument, RsvpResponse, SafeFileName, SignatureReport, SuiteApp, ThreadId, UtcTimestamp,
 };
-use vietmail_model::{Rule, SalutationPart};
+use vietmail_model::{AutoReply, Rule, SalutationPart};
 use vietmail_ports::{
     BlobRef, CertMetadata, KeyHandle, MailboxRecord, MailboxRights, MessageRecord, OutboxItem, Page, RemoteMessage,
     SecretString, SpellDiagnostic,
@@ -67,6 +67,20 @@ pub enum Command {
     RenameFolder { account: AccountId, mailbox: MailboxId, name: String },
     MoveFolder { account: AccountId, mailbox: MailboxId, parent: Option<MailboxId> },
     DeleteFolder { account: AccountId, mailbox: MailboxId },
+
+    /// Hides the message from `Inbox` until `wake_at` (later than now), when it comes back
+    /// unread at the top and [`DomainEvent::SnoozeWokeUp`] is emitted. Works offline.
+    Snooze { account: AccountId, message: MessageId, wake_at: UtcTimestamp },
+    /// Brings a snoozed message back now (no event).
+    Unsnooze { account: AccountId, message: MessageId },
+
+    /// Automatic replies, installed on the server as their own Sieve script (`vacation`);
+    /// `capability_missing { auto_reply }` without server Sieve vacation.
+    SetAutoReply { account: AccountId, reply: AutoReply },
+    /// Accepts a forwarding outside the organisation ([`ForwardingAlert`]): no alert again.
+    ConfirmForwarding { account: AccountId, target: String },
+    /// Turns that forwarding off (the rule action, or the server `redirect`, becomes `keep`).
+    DisableForwarding { account: AccountId, target: String },
 
     // ---- rules ---------------------------------------------------------------------------
     /// Sieve-capable accounts get a compiled script installed beside the active one; the others
@@ -414,6 +428,12 @@ pub enum Query {
     Attachments { account: AccountId, message: MessageId },
     /// The account's filter rules as last saved ([`Command::SaveRules`]).
     Rules { account: AccountId },
+    /// The snoozed messages, soonest wake time first.
+    Snoozed { account: AccountId },
+    /// The automatic reply as last saved, and whether the account supports one.
+    AutoReply { account: AccountId },
+    /// Forwarding outside the organisation waiting for the user's decision.
+    ForwardingAlerts { account: AccountId },
 }
 
 /// A built-in template, for the template picker.
@@ -492,6 +512,9 @@ pub enum QueryResult {
     MessageText { text: Option<String> },
     Attachments { attachments: Vec<AttachmentView> },
     Rules { rules: Vec<Rule> },
+    Snoozed { items: Vec<SnoozedView> },
+    AutoReply { reply: Option<AutoReply>, available: bool },
+    ForwardingAlerts { alerts: Vec<ForwardingAlert> },
 }
 
 /// One account with its live status.
@@ -596,6 +619,13 @@ pub struct DraftContent {
     /// text and before the signature in both bodies.
     #[serde(default)]
     pub cloud_links: Vec<CloudLink>,
+}
+
+/// A snoozed message and when it comes back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnoozedView {
+    pub message: MessageRecord,
+    pub wake_at: UtcTimestamp,
 }
 
 /// An attachment uploaded to cloud storage instead of travelling inside the message.
@@ -725,6 +755,11 @@ pub enum DomainEvent {
     /// The user reported a message as spam or phishing (a security event, for audit and
     /// statistics).
     MessageReported { account: AccountId, message: MessageId, kind: ReportKind },
+    /// Mail is forwarded automatically outside the organisation (a new rule, or a `redirect`
+    /// found on the server). High severity: offer [`Command::DisableForwarding`] at once.
+    ExternalForwardingDetected { account: AccountId, target_address: String, source: ForwardingSource },
+    /// A snoozed message is back in `Inbox` (unread).
+    SnoozeWokeUp { account: AccountId, message: MessageId },
 }
 
 /// Failures of the engine are the language-neutral [`ErrorCode`]s.

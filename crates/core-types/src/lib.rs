@@ -42,4 +42,4 @@ pub use print::PrintDocument;
 pub use server_ids::{GmailMsgId, JmapEmailId, ServerMailboxRef, ServerMessageRef};
 pub use signature::{SignatureCoverage, SignatureReport, SignatureStatus, UnverifiableReason};
 pub use time::{CivilDateTime, UtcTimestamp, days_in_month};
-pub use warning::{AuthWarning, PhishingWarning};
+pub use warning::{AuthWarning, ForwardingAlert, ForwardingSource, PhishingWarning};

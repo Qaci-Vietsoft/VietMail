@@ -23,6 +23,9 @@ pub struct AccountCapabilities {
     /// travel inside the message only).
     #[serde(default)]
     pub cloud_upload_limit: Option<u64>,
+    /// Server-side automatic replies: Sieve with the `vacation` extension.
+    #[serde(default)]
+    pub vacation_sieve: bool,
 }
 
 impl Default for AccountCapabilities {
@@ -36,6 +39,7 @@ impl Default for AccountCapabilities {
             server_threading: false,
             push_mode: PushMode::None,
             cloud_upload_limit: None,
+            vacation_sieve: false,
         }
     }
 }

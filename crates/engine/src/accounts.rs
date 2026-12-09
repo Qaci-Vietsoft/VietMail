@@ -143,6 +143,9 @@ async fn account_loop(core: Arc<Core>, account: AccountId, backend: Arc<dyn Mail
 pub(crate) async fn outbox_loop(core: Arc<Core>) {
     loop {
         tokio::time::sleep(core.config.outbox_tick).await;
+        for account in core.blocking(|| core.store.accounts()).unwrap_or_default() {
+            let _ = core.wake_snoozed(account.id);
+        }
         for account in core.attached() {
             // Failures are recorded on the items themselves (and as events).
             let _ = core.run_outbox(account).await;

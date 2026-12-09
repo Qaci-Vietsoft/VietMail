@@ -21,7 +21,7 @@ mod web;
 pub use backend::{
     ChangeSet, ChangesOutcome, ChangesRequest, ConcurrencyGuard, MailBackend, MailboxRights, OpOutcome, PushSignal,
     RemoteIdentity, RemoteMailbox, RemoteMessage, RemoteOp, RemoteSharedAccount, SearchCriterion, SearchPage,
-    ServerSearch, SubmitError, SubmitOutcome, SubmitPhase, SubmitRequest,
+    ServerSearch, SieveScriptText, SubmitError, SubmitOutcome, SubmitPhase, SubmitRequest,
 };
 pub use compose::{
     CloudAttachmentUploader, CloudFile, LOCALE_VI_VN, SharedLink, SpellChecker, SpellDiagnostic, SpellTier, TextSpan,

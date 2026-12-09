@@ -48,3 +48,24 @@ pub enum PhishingWarning {
         actual_domain: String,
     },
 }
+
+/// Where an automatic forwarding to an outside address was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForwardingSource {
+    /// A filter rule saved in VietMail (`Forward` action).
+    LocalRule,
+    /// A `redirect` in a Sieve script on the server that VietMail did not write (e.g. added by
+    /// someone signed in to the webmail).
+    ServerSieve,
+}
+
+/// Mail of the account is forwarded automatically outside its organisation domains, and the
+/// user has not confirmed it yet. High severity: shown until confirmed or disabled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardingAlert {
+    /// Lowercase.
+    pub target_address: String,
+    pub source: ForwardingSource,
+    pub detected_at: crate::UtcTimestamp,
+}

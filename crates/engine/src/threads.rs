@@ -24,12 +24,25 @@ impl Core {
         pinned_first: bool,
         page: Page,
     ) -> Result<QueryResult, ErrorCode> {
-        let messages = self.messages_in(account, mailbox)?;
+        let mut messages = self.messages_in(account, mailbox)?;
+        let inbox = self.is_inbox(account, mailbox);
+        let woken: HashMap<MessageId, UtcTimestamp> =
+            if inbox { self.woken(account)?.into_iter().collect() } else { HashMap::new() };
+        if inbox {
+            // Snoozed mail is away until its wake time.
+            messages.retain(|m| !crate::snooze::is_snoozed(m));
+        }
         let inputs: Vec<ThreadInput> = messages.iter().map(|m| thread_input(account, m)).collect();
         let index = ThreadIndex::build(&inputs);
         let by_id: HashMap<MessageId, &MessageRecord> = messages.iter().map(|m| (m.id, m)).collect();
         let mut rows: Vec<(ThreadView, &MessageRecord)> =
             index.threads().iter().filter_map(|t| thread_view(t, &by_id)).collect();
+        // A message back from snooze sorts as if it had just arrived.
+        for (view, _) in &mut rows {
+            if let Some(at) = view.messages.iter().filter_map(|m| woken.get(m)).max() {
+                view.latest_at = view.latest_at.max(*at);
+            }
+        }
         rows.sort_by(|(a, la), (b, lb)| {
             let pinned = if pinned_first { b.pinned.cmp(&a.pinned) } else { Ordering::Equal };
             pinned.then_with(|| sort_order(sort, a, la, b, lb)).then_with(|| a.id.cmp(&b.id))

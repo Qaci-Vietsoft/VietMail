@@ -23,7 +23,8 @@ Toolchain được pin trong `rust-toolchain.toml` (stable MSVC). Crate nằm tr
 | L2 | `mime-codec`, `smime`, `openpgp`, `proto-jmap`, `proto-imap-smtp` |
 | L3 | `net`, `storage` |
 | L4 | `engine` |
-| L5 | `platform-win` (crate duy nhất được dùng `unsafe`, cô lập và kèm `// SAFETY:`) |
+| L5 | `platform-win` (crate duy nhất được dùng `unsafe`, cô lập và kèm `// SAFETY:`), `host` (composition root dùng chung cho CLI và MCP) |
+| Apps | `vietmail-cli` (CLI headless JSON), `vietmail-mcp` (cổng MCP stdio) — xem [`docs/engine-api.md`](docs/engine-api.md) |
 
 Cổng chất lượng (chạy trước mỗi commit):
 

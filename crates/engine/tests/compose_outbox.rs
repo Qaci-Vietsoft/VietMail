@@ -327,3 +327,34 @@ async fn sending_a_reply_or_forward_flags_the_original() {
     assert!(server.keywords(k2).contains(&Keyword::FORWARDED.to_owned()));
     assert!(h.by_subject(a, inbox, "Q1").keywords.contains(&kw(Keyword::ANSWERED)));
 }
+
+/// ai-and-mcp › Agent bên ngoài tạo bản nháp trả lời qua MCP: the engine side of the mark.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_draft_keeps_its_mark_through_edits_and_a_user_draft_has_none() {
+    let (h, server, a) = setup(Flavor::Jmap, "an@company.edu.vn").await;
+    server.deliver(
+        mail("binh@company.edu.vn", "an@company.edu.vn", "Lich hop", "lich@x", "Họp lúc 9 giờ thứ Năm nhé."),
+        &["Inbox"],
+        at(T0 - HOUR_MS),
+    );
+    h.sync(a).await;
+    let original = h.by_subject(a, h.role(a, MailboxRole::Inbox), "Lich hop").id;
+    assert_eq!(
+        h.query(Query::MessageText { account: a, message: original }).await,
+        QueryResult::MessageText { text: Some("Họp lúc 9 giờ thứ Năm nhé.\r\n".into()) }
+    );
+
+    let CommandResult::Draft { draft: agent } =
+        h.exec(Command::CreateAgentDraft { account: a, kind: DraftKind::Reply { message: original, all: false } }).await
+    else {
+        panic!()
+    };
+    assert!(agent.created_by_agent);
+    let content = DraftContent { text: "Em xác nhận tham dự.".into(), ..agent.content.clone() };
+    h.exec(Command::UpdateDraft { account: a, draft: agent.id, content }).await;
+    let stored = draft(&h, a, agent.id).await.unwrap();
+    assert!(stored.created_by_agent && stored.content.text == "Em xác nhận tham dự.", "edits keep the mark");
+    assert!(stored.message.is_some(), "saved in Drafts for the user to review");
+
+    assert!(!create(&h, a, DraftKind::New).await.created_by_agent, "a user's own draft is not marked");
+}

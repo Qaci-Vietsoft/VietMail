@@ -23,6 +23,10 @@ vietmail-smime = { path = "crates/smime" }                  # L2
 vietmail-openpgp = { path = "crates/openpgp" }              # L2
 vietmail-html-blocks = { path = "crates/html-blocks" }      # L1
 vietmail-storage = { path = "crates/storage" }              # L3
+vietmail-net = { path = "crates/net" }                      # L3
+vietmail-engine = { path = "crates/engine" }                # L4
+vietmail-platform-win = { path = "crates/platform-win" }    # L5
+vietmail-host = { path = "crates/host" }                    # L5
 
 # external (licences: MIT OR Apache-2.0 unless noted; checked by `cargo deny check`)
 serde = { version = "1", features = ["derive"] }

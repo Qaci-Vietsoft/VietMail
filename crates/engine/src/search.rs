@@ -48,6 +48,21 @@ impl Core {
         vietmail_mime_codec::parse(&raw, &ParseLimits::default()).ok()
     }
 
+    /// Nothing at all for a message holding an encrypted part anywhere, not just the clear parts
+    /// around it: whoever asks (an agent, a cloud AI) gets no text of a confidential message.
+    pub(crate) fn query_message_text(&self, account: AccountId, message: MessageId) -> Result<QueryResult, ErrorCode> {
+        let record = self.message(account, message)?;
+        let raw = match record.body.as_ref() {
+            Some(body) if !record.encrypted => self.read_blob(account, body)?,
+            _ => return Ok(QueryResult::MessageText { text: None }),
+        };
+        if crate::crypto::encrypted_protocol(&raw).is_some() {
+            return Ok(QueryResult::MessageText { text: None });
+        }
+        let text = vietmail_mime_codec::parse(&raw, &ParseLimits::default()).ok().as_ref().and_then(body_text);
+        Ok(QueryResult::MessageText { text })
+    }
+
     /// Keeps a built index in step with committed changes (unbuilt indexes are left alone).
     pub(crate) fn reindex(&self, account: AccountId, touched: &[(MessageId, bool)]) {
         let built = lock(&self.indexes).is_ok_and(|map| map.contains_key(&account));

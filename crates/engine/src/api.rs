@@ -76,6 +76,9 @@ pub enum Command {
     /// Stores attachment content; the returned reference goes into [`DraftContent`].
     PutAttachment { account: AccountId, data: Vec<u8> },
     CreateDraft { account: AccountId, kind: DraftKind },
+    /// [`Command::CreateDraft`] on behalf of an outside agent (the MCP gateway): the draft carries
+    /// [`Draft::created_by_agent`] until it is sent, so the user reviews it and sends it by hand.
+    CreateAgentDraft { account: AccountId, kind: DraftKind },
     UpdateDraft { account: AccountId, draft: DraftId, content: DraftContent },
     /// Moves the draft to another sending account (the signature follows unless edited).
     ChangeDraftFrom { account: AccountId, draft: DraftId, to_account: AccountId },
@@ -311,6 +314,11 @@ pub enum Query {
     /// The parts of the formal Vietnamese structure (`Kính gửi` / `Em là` / `Trân trọng`) the
     /// draft's new text lacks.
     SalutationCheck { account: AccountId, draft: DraftId },
+    /// The readable text of a stored message (its `text/plain` part, else the visible text of
+    /// its HTML) without decrypting anything: `None` when the message has an encrypted part
+    /// anywhere (the clear parts around it included) or its body is not downloaded. For agents
+    /// and AI, which must never see confidential mail.
+    MessageText { account: AccountId, message: MessageId },
 }
 
 /// A built-in template, for the template picker.
@@ -386,6 +394,7 @@ pub enum QueryResult {
     /// Spans are byte ranges of the draft's `subject` and `text` respectively.
     SpellCheck { subject: Vec<SpellDiagnostic>, body: Vec<SpellDiagnostic> },
     Salutation { missing: Vec<SalutationPart> },
+    MessageText { text: Option<String> },
 }
 
 /// One account with its live status.
@@ -555,6 +564,9 @@ pub struct Draft {
     /// Saved apart because another device changed the same draft on the server.
     pub conflict_copy: bool,
     pub updated_at: UtcTimestamp,
+    /// Written by an outside agent ([`Command::CreateAgentDraft`]); edits keep the mark.
+    #[serde(default)]
+    pub created_by_agent: bool,
 }
 
 /// When to send.

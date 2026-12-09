@@ -3508,6 +3508,18 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "vietmail-cli"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "vietmail-core-types",
+ "vietmail-engine",
+ "vietmail-host",
+ "vietmail-net",
+ "vietmail-ports",
+ "zeroize",
+]
 
 [[package]]
 name = "vietmail-confusables"
@@ -3554,6 +3566,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "vietmail-host"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "vietmail-core-types",
+ "vietmail-engine",
+ "vietmail-host",
+ "vietmail-net",
+ "vietmail-platform-win",
+ "vietmail-ports",
+ "vietmail-storage",
+ "zeroize",
+]
+
+[[package]]
 name = "vietmail-html-blocks"
 version = "0.1.0"
 dependencies = [
@@ -3571,6 +3601,21 @@ dependencies = [
  "proptest",
  "url",
  "vietmail-core-types",
+]
+
+[[package]]
+name = "vietmail-mcp"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "vietmail-core-types",
+ "vietmail-engine",
+ "vietmail-host",
+ "vietmail-net",
+ "vietmail-ports",
 ]
 
 [[package]]

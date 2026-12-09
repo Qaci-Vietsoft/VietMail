@@ -253,7 +253,7 @@ impl Core {
         }
     }
 
-    pub(crate) async fn cmd_create_draft(&self, account: AccountId, kind: DraftKind) -> Result<CommandResult, ErrorCode> {
+    pub(crate) async fn cmd_create_draft(&self, account: AccountId, kind: DraftKind, by_agent: bool) -> Result<CommandResult, ErrorCode> {
         let rec = self.record(account)?;
         let limits = ParseLimits::default();
         let mut content = DraftContent::default();
@@ -274,6 +274,7 @@ impl Core {
             outbox: None,
             conflict_copy: false,
             updated_at: self.now(),
+            created_by_agent: by_agent,
         };
         match kind {
             DraftKind::New => {}
@@ -594,6 +595,7 @@ impl Core {
             outbox: None,
             conflict_copy: false,
             updated_at: self.now(),
+            created_by_agent: false,
         };
         let raw = self.build_draft(&draft)?;
         let mut record = local_record(std::iter::once(templates.id).collect(), self.now());

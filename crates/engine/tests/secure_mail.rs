@@ -363,6 +363,12 @@ async fn printing_decrypted_mail_never_loads_remote_images_and_lists_the_encrypt
     let lower = html.to_ascii_lowercase();
     assert!(!lower.contains("<script") && !lower.contains("<img"), "no code, no remote image: {html}");
     assert!(html.contains("img-src 'none'") && !html.contains("tracker.example") && !html.contains("attacker.example"));
+
+    // Agents and AI get no text of an encrypted message at all.
+    assert_eq!(
+        w.h.query(Query::MessageText { account: w.alice, message: id }).await,
+        QueryResult::MessageText { text: None }
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

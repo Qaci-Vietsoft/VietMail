@@ -161,7 +161,8 @@ impl Core {
             Command::DeleteFolder { account, mailbox } => self.delete_folder(account, mailbox).await,
             Command::SaveRules { account, rules } => self.cmd_save_rules(account, rules).await,
             Command::PutAttachment { account, data } => Ok(CommandResult::Attachment { blob: self.put_blob(account, &data)? }),
-            Command::CreateDraft { account, kind } => self.cmd_create_draft(account, kind).await,
+            Command::CreateDraft { account, kind } => self.cmd_create_draft(account, kind, false).await,
+            Command::CreateAgentDraft { account, kind } => self.cmd_create_draft(account, kind, true).await,
             Command::UpdateDraft { account, draft, content } => self.cmd_update_draft(account, draft, content),
             Command::ChangeDraftFrom { account, draft, to_account } => self.cmd_change_from(account, draft, to_account).await,
             Command::DiscardDraft { account, draft } => self.cmd_discard_draft(account, draft),
@@ -261,6 +262,7 @@ impl Core {
             Query::StudentTemplates => Ok(Core::query_student_templates()),
             Query::SpellCheck { account, draft } => self.query_spell_check(account, draft),
             Query::SalutationCheck { account, draft } => self.query_salutation(account, draft),
+            Query::MessageText { account, message } => self.query_message_text(account, message),
         }
     }
 }

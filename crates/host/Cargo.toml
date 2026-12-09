@@ -1,0 +1,30 @@
+[package]
+name = "vietmail-host"
+description = "Shared composition root: wires storage, net and the Windows adapters into the engine for the CLI and the MCP gateway (task 3.5)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+vietmail-core-types.workspace = true
+vietmail-ports.workspace = true
+vietmail-storage.workspace = true
+vietmail-net.workspace = true
+vietmail-engine.workspace = true
+vietmail-platform-win.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+
+[features]
+# `seed`: offline accounts and mail written straight into a store, for the apps' tests.
+test-support = []
+
+[dev-dependencies]
+vietmail-host = { path = ".", features = ["test-support"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,263 @@
+//! `vietmail-host` (layer L5): the composition root shared by `vietmail-cli` and `vietmail-mcp`.
+//!
+//! It opens the data directory (the append-only store), builds the engine on the ports, and
+//! connects every configured account to its server:
+//! - where each account's server lives is kept in `servers.json` beside the store (host, port,
+//!   TLS mode, user name; never a secret);
+//! - the password lives in the OS secret store under the account's id
+//!   ([`vietmail_ports::SecretKind::Password`]) and is read only to build the backend;
+//! - JMAP accounts get a [`JmapBackend`], the others an [`ImapSmtpBackend`] whose mailbox names
+//!   are resolved through the store.
+//!
+//! Shared mailboxes are not listed here: the engine mounts them under their parent account.
+#![forbid(unsafe_code)]
+
+mod servers;
+#[cfg(feature = "test-support")]
+pub mod seed;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use vietmail_core_types::{AccountId, AccountRecord, EmailAddress, ErrorCode, MailboxId, ProviderKind};
+use vietmail_engine::{Command, CryptoDeps, EngineConfig, EngineDeps, EngineFacade};
+use vietmail_net::auth::Credentials;
+use vietmail_net::http::HttpClient;
+use vietmail_net::imap_backend::{ImapConfig, ImapSmtpBackend, MailboxDirectory};
+use vietmail_net::jmap_backend::{JmapBackend, JmapConfig};
+use vietmail_net::tls::{TrustAnchors, client_config};
+use vietmail_core_types::ServerMailboxRef;
+use vietmail_ports::{Clock, MailBackend, MailStore, SecretKey, SecretKind, SecretStore, SecretString, SystemClock};
+use zeroize::Zeroizing;
+use vietmail_storage::FileMailStore;
+
+pub use servers::{EndpointConfig, ServerConfig, TlsMode};
+
+/// File (beside the store) holding where each account's server lives.
+pub const SERVERS_FILE: &str = "servers.json";
+/// Connect and read timeout of every server connection.
+pub const NETWORK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What the host is built from.
+pub struct HostOptions {
+    pub data_dir: PathBuf,
+    pub secrets: Arc<dyn SecretStore>,
+    /// S/MIME and OpenPGP key services; `None`: secure mail is refused.
+    pub crypto: Option<CryptoDeps>,
+    pub trust: TrustAnchors,
+    /// Run sync, push and the outbox in the background (a long-lived process); off for one-shot
+    /// commands, which act only when told.
+    pub background: bool,
+}
+
+impl HostOptions {
+    /// The Windows set-up: Credential Manager, CNG / CryptoAPI and `gpg-agent` when Gpg4win runs,
+    /// the OS certificate store for TLS.
+    #[cfg(windows)]
+    #[must_use]
+    pub fn windows(data_dir: PathBuf, background: bool) -> Self {
+        use vietmail_platform_win::{cng::WindowsCertStore, credential_manager::CredentialManager, gpg_agent::GpgAgent};
+        let certs = Arc::new(WindowsCertStore::default());
+        let crypto = GpgAgent::discover().map(|agent| CryptoDeps {
+            smime_keys: Arc::clone(&certs) as _,
+            chain: certs as _,
+            pgp_keys: Arc::new(agent),
+            revocation: vietmail_ports::RevocationMode::Online,
+        });
+        Self {
+            data_dir,
+            secrets: Arc::new(CredentialManager::default()),
+            crypto,
+            trust: TrustAnchors::Platform,
+            background,
+        }
+    }
+}
+
+/// An account to add.
+pub struct NewAccount {
+    pub address: EmailAddress,
+    pub provider: ProviderKind,
+    pub server: ServerConfig,
+    pub password: SecretString,
+}
+
+/// The running engine with its accounts connected.
+pub struct Host {
+    engine: EngineFacade,
+    store: Arc<FileMailStore>,
+    secrets: Arc<dyn SecretStore>,
+    clock: Arc<dyn Clock>,
+    trust: TrustAnchors,
+    data_dir: PathBuf,
+    /// Accounts that could not be connected at start-up, and why (they stay usable offline).
+    attach_errors: Vec<(AccountId, ErrorCode)>,
+}
+
+impl Host {
+    /// Opens the data directory and connects every configured account.
+    ///
+    /// # Errors
+    /// Storage errors (another process holds the store), an unreadable `servers.json`.
+    pub async fn open(options: HostOptions) -> Result<Self, ErrorCode> {
+        let HostOptions { data_dir, secrets, crypto, trust, background } = options;
+        let store = Arc::new(FileMailStore::open(&data_dir)?);
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
+        let engine = EngineFacade::new(
+            EngineDeps {
+                store: Arc::clone(&store) as Arc<dyn MailStore>,
+                secrets: Arc::clone(&secrets),
+                clock: Arc::clone(&clock),
+                notifier: None,
+                crypto,
+                unsubscribe: None,
+                spell_checker: None,
+                cloud_uploader: None,
+                print_service: None,
+            },
+            EngineConfig { background, ..EngineConfig::default() },
+        )?;
+        engine.start().await?;
+        let mut host = Self { engine, store, secrets, clock, trust, data_dir, attach_errors: Vec::new() };
+        let servers = servers::load(&host.servers_path())?;
+        for record in host.store.accounts()? {
+            let Some(server) = servers.get(&record.id) else { continue };
+            let attached = match host.backend(&record, server) {
+                Ok(backend) => host.engine.attach_account(record.clone(), backend).await.map(|_| ()),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = attached {
+                host.attach_errors.push((record.id, e));
+            }
+        }
+        Ok(host)
+    }
+
+    #[must_use]
+    pub const fn engine(&self) -> &EngineFacade {
+        &self.engine
+    }
+
+    /// Accounts left unconnected at start-up.
+    #[must_use]
+    pub fn attach_errors(&self) -> &[(AccountId, ErrorCode)] {
+        &self.attach_errors
+    }
+
+    /// Saves the server and the password, then connects: on any failure nothing is kept.
+    ///
+    /// # Errors
+    /// The server's answer (`auth_required`, TLS, …) or storage errors.
+    pub async fn add_account(&self, new: NewAccount) -> Result<AccountRecord, ErrorCode> {
+        let NewAccount { address, provider, server, password } = new;
+        server.validate(provider)?;
+        let record = AccountRecord::new(address, provider);
+        let key = SecretKey { account: record.id, kind: SecretKind::Password };
+        self.secrets.put(&key, password.as_bytes())?;
+        let added = async {
+            servers::update(&self.servers_path(), |all| {
+                all.insert(record.id, server.clone());
+            })?;
+            let backend = self.backend(&record, &server)?;
+            self.engine.attach_account(record.clone(), backend).await
+        }
+        .await;
+        if added.is_err() {
+            // Best effort: the original error is what the user needs to see.
+            let _ = self.secrets.delete_all_for(record.id);
+            let _ = servers::update(&self.servers_path(), |all| {
+                all.remove(&record.id);
+            });
+        }
+        added
+    }
+
+    /// Forgets an account: its secrets and server entry always, its mail when `purge_local_data`.
+    ///
+    /// # Errors
+    /// The engine's error.
+    pub async fn remove_account(&self, account: AccountId, purge_local_data: bool) -> Result<(), ErrorCode> {
+        self.engine.execute(Command::RemoveAccount { account, purge_local_data }).await?;
+        servers::update(&self.servers_path(), |all| {
+            all.remove(&account);
+        })
+    }
+
+    /// The configured server of every account.
+    ///
+    /// # Errors
+    /// An unreadable `servers.json`.
+    pub fn servers(&self) -> Result<std::collections::BTreeMap<AccountId, ServerConfig>, ErrorCode> {
+        servers::load(&self.servers_path())
+    }
+
+    fn servers_path(&self) -> PathBuf {
+        self.data_dir.join(SERVERS_FILE)
+    }
+
+    fn backend(&self, record: &AccountRecord, server: &ServerConfig) -> Result<Arc<dyn MailBackend>, ErrorCode> {
+        let key = SecretKey { account: record.id, kind: SecretKind::Password };
+        let missing = || ErrorCode::AuthRequired { account: record.id };
+        let stored = self.secrets.get(&key)?.ok_or_else(missing)?;
+        let password: SecretString = Zeroizing::new(std::str::from_utf8(&stored).map_err(|_| missing())?.to_owned());
+        Ok(match server {
+            ServerConfig::Jmap { session_url, user } => Arc::new(JmapBackend::new(JmapConfig {
+                account: record.id,
+                session_url: session_url.clone(),
+                credentials: Credentials::Password { user: user.clone(), password },
+                http: HttpClient::new(&self.trust, NETWORK_TIMEOUT)?,
+                clock: Arc::clone(&self.clock),
+                jmap_account: None,
+            })),
+            ServerConfig::Imap { imap, smtp, managesieve, user } => Arc::new(ImapSmtpBackend::new(ImapConfig {
+                account: record.id,
+                provider: record.provider,
+                address: record.address.clone(),
+                imap: imap.endpoint(),
+                smtp: smtp.endpoint(),
+                managesieve: managesieve.as_ref().map(EndpointConfig::endpoint),
+                credentials: Credentials::Password { user: user.clone(), password },
+                tls: client_config(&self.trust, &[])?,
+                timeout: NETWORK_TIMEOUT,
+                mailboxes: Arc::new(StoreDirectory { store: Arc::clone(&self.store), account: record.id }),
+                clock: Arc::clone(&self.clock),
+            })),
+        })
+    }
+}
+
+/// IMAP mailbox names ↔ local ids, as the store knows them.
+struct StoreDirectory {
+    store: Arc<FileMailStore>,
+    account: AccountId,
+}
+
+impl MailboxDirectory for StoreDirectory {
+    fn name_of(&self, id: MailboxId) -> Option<String> {
+        let mailbox = self.store.mailboxes(self.account).ok()?.into_iter().find(|m| m.id == id)?;
+        imap_name(mailbox.server.as_ref()?).map(str::to_owned)
+    }
+
+    fn id_of(&self, name: &str) -> Option<MailboxId> {
+        self.store
+            .mailboxes(self.account)
+            .ok()?
+            .into_iter()
+            .find(|m| m.server.as_ref().and_then(imap_name) == Some(name))
+            .map(|m| m.id)
+    }
+}
+
+fn imap_name(server: &ServerMailboxRef) -> Option<&str> {
+    match server {
+        ServerMailboxRef::Imap { name, .. } => Some(name),
+        ServerMailboxRef::Jmap { .. } => None,
+    }
+}
+
+/// The default data directory: `%LOCALAPPDATA%\VietMail` (else the current directory).
+#[must_use]
+pub fn default_data_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA").map_or_else(|| Path::new("VietMail").to_owned(), |d| Path::new(&d).join("VietMail"))
+}

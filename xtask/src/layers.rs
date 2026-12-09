@@ -35,9 +35,11 @@ pub const TABLE: &[(&str, Class)] = &[
     ("vietmail-storage", Class::Layer(3)),
     ("vietmail-engine", Class::Layer(4)),
     ("vietmail-platform-win", Class::Layer(5)),
+    ("vietmail-host", Class::Layer(5)),
     // L6 is reserved for the swappable frontend (`vietmail-ui-egui`, task 6.2).
     ("vietmail-ui-egui", Class::Layer(6)),
     ("vietmail-cli", Class::Exempt),
+    ("vietmail-mcp", Class::Exempt),
     ("xtask", Class::Exempt),
 ];
 
@@ -48,6 +50,8 @@ pub const SAME_LAYER_EDGES: &[(&str, &str)] = &[
     ("vietmail-confusables", "vietmail-core-types"),
     ("vietmail-smime", "vietmail-mime-codec"),
     ("vietmail-openpgp", "vietmail-mime-codec"),
+    // The shared composition root wires the Windows adapters into the engine.
+    ("vietmail-host", "vietmail-platform-win"),
 ];
 
 /// Highest layer whose crates must forbid `unsafe` (L5 `platform-win` holds the FFI).
@@ -119,7 +123,8 @@ pub fn model_from_metadata(meta: &Value, read_lib: impl Fn(&str) -> Option<Strin
             .into_iter()
             .flatten()
             .filter_map(|d| d.get("name").and_then(Value::as_str))
-            .filter(|d| names.contains(d))
+            // A crate naming itself (a dev-dependency enabling its own test feature) is no edge.
+            .filter(|d| names.contains(d) && *d != name)
             .map(str::to_owned)
             .collect();
         deps.sort();
@@ -195,7 +200,7 @@ mod tests {
     #[test]
     fn model_is_built_from_metadata() {
         let meta = serde_json::json!({"packages": [
-            {"name": "vietmail-ports", "dependencies": [{"name": "vietmail-core-types"}, {"name": "serde"}],
+            {"name": "vietmail-ports", "dependencies": [{"name": "vietmail-core-types"}, {"name": "serde"}, {"name": "vietmail-ports"}],
              "targets": [{"kind": ["lib"], "src_path": "ports/lib.rs"}]},
             {"name": "vietmail-core-types", "dependencies": [],
              "targets": [{"kind": ["lib"], "src_path": "core/lib.rs"}]},

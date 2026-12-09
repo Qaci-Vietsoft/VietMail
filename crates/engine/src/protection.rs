@@ -192,7 +192,7 @@ impl Core {
             UnsubscribeOption::Mailto { uri } => {
                 let mailto = vietmail_mime_codec::parse_mailto(&uri)
                     .ok_or(ErrorCode::UnsubscribeUnavailable { reason: UnsubscribeBlock::NotOffered })?;
-                let CommandResult::Draft { draft } = self.cmd_create_draft(account, DraftKind::New).await? else {
+                let CommandResult::Draft { draft } = self.cmd_create_draft(account, DraftKind::New, false).await? else {
                     return Err(ErrorCode::NotFound { entity: vietmail_core_types::EntityKind::Draft });
                 };
                 let content = DraftContent {

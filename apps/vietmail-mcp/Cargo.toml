@@ -1,0 +1,32 @@
+[package]
+name = "vietmail-mcp"
+description = "MCP gateway (stdio JSON-RPC 2.0) over the engine: read, search and agent drafts only, never send or delete (task 3.5)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "vietmail-mcp"
+path = "src/main.rs"
+
+[dependencies]
+vietmail-core-types.workspace = true
+vietmail-ports.workspace = true
+vietmail-engine.workspace = true
+vietmail-host.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+
+[dev-dependencies]
+vietmail-host = { workspace = true, features = ["test-support"] }
+vietmail-net.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true

@@ -83,6 +83,10 @@ pub enum ErrorCode {
     /// written, e.g. `gửi kèm`): send again with the acknowledgement, or attach the file.
     #[error("possible_missing_attachment")]
     PossibleMissingAttachment { matched_phrase: String },
+    /// An outside agent (MCP) asked for something only the user may do: sending, deleting,
+    /// moving, or changing a draft the agent did not write.
+    #[error("agent_not_allowed")]
+    AgentNotAllowed,
 
     // ---- cryptography -------------------------------------------------------------------
     /// A signature or encryption uses an algorithm below policy (MD5, SHA-1, RSA < 2048).
@@ -359,6 +363,8 @@ pub enum InputField {
     Draft,
     /// The password of a `.p12` / `.pfx` file does not open it.
     Password,
+    /// An account's server settings: host, port, JMAP session URL (HTTPS only), user name.
+    Server,
 }
 
 #[cfg(test)]

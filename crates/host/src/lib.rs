@@ -13,7 +13,7 @@
 #![forbid(unsafe_code)]
 
 mod servers;
-#[cfg(feature = "test-support")]
+#[cfg(feature = "seed")]
 pub mod seed;
 
 use std::path::{Path, PathBuf};
@@ -104,6 +104,8 @@ impl Host {
         let HostOptions { data_dir, secrets, crypto, trust, background } = options;
         let store = Arc::new(FileMailStore::open(&data_dir)?);
         let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
+        // One-click unsubscribe (RFC 8058) is an HTTPS POST through the same TLS trust.
+        let unsubscribe = Arc::new(HttpClient::new(&trust, NETWORK_TIMEOUT)?);
         let engine = EngineFacade::new(
             EngineDeps {
                 store: Arc::clone(&store) as Arc<dyn MailStore>,
@@ -111,7 +113,7 @@ impl Host {
                 clock: Arc::clone(&clock),
                 notifier: None,
                 crypto,
-                unsubscribe: None,
+                unsubscribe: Some(unsubscribe),
                 spell_checker: None,
                 cloud_uploader: None,
                 print_service: None,

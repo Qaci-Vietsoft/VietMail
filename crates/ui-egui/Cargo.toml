@@ -1,0 +1,35 @@
+[package]
+name = "vietmail-ui-egui"
+description = "Desktop demo frontend (layer L6): a thin egui shell over EngineFacade, with a sample offline mailbox."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "vietmail-desktop"
+path = "src/main.rs"
+
+[dependencies]
+vietmail-core-types.workspace = true
+vietmail-ports.workspace = true
+vietmail-model.workspace = true
+vietmail-engine.workspace = true
+vietmail-platform-win.workspace = true
+vietmail-host = { workspace = true, features = ["seed"] }
+# No `default_fonts`: egui's bundled fonts are OFL / Ubuntu-font licensed (not in deny.toml) and
+# lack Vietnamese letters; the Windows system fonts are used instead.
+eframe = { version = "0.38", default-features = false, features = ["glow", "accesskit"] }
+rfd = { version = "0.18", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+zeroize.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[dev-dependencies]
+vietmail-net.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

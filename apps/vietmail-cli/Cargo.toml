@@ -16,7 +16,7 @@ zeroize.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
-vietmail-host = { workspace = true, features = ["test-support"] }
+vietmail-host = { workspace = true, features = ["seed"] }
 vietmail-net.workspace = true
 vietmail-ports.workspace = true
 tempfile.workspace = true

@@ -40,7 +40,7 @@ fn world() -> World {
         ("binh@company.edu.vn", "Lịch họp", "Họp lúc 9 giờ."),
     ] {
         let raw = mail(from, subject, body);
-        let m = SeedMessage { from, subject, received_at: UtcTimestamp::from_millis(1_796_688_000_000), raw: &raw };
+        let m = SeedMessage { from, subject, received_at: UtcTimestamp::from_millis(1_796_688_000_000), raw: &raw, keywords: &[] };
         seed.message(account, inbox, &m).unwrap();
     }
     drop(seed);
@@ -113,7 +113,7 @@ async fn run_mode_answers_each_line_reports_bad_lines_and_streams_events() {
     .join("\n");
     let (code, lines) = cli(w.dir.path(), &w.secrets, &["run"], &script).await;
     assert_eq!(code, EXIT_OK);
-    assert_eq!(lines[0]["ok"]["mailboxes"].as_array().unwrap().len(), 5);
+    assert_eq!(lines[0]["ok"]["mailboxes"].as_array().unwrap().len(), 6, "Inbox, Drafts, Sent, Junk, Trash, Archive");
     assert_eq!(lines[1]["error"]["code"], "invalid_request");
     assert_eq!(lines[2]["error"]["code"], "invalid_request");
     assert_eq!(lines[3]["ok"]["result"], "done");

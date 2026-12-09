@@ -13,16 +13,18 @@ vietmail-storage.workspace = true
 vietmail-net.workspace = true
 vietmail-engine.workspace = true
 vietmail-platform-win.workspace = true
+vietmail-mime-codec = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true
 
 [features]
-# `seed`: offline accounts and mail written straight into a store, for the apps' tests.
-test-support = []
+# `seed`: offline accounts and mail written straight into a store, for the apps' tests and the
+# desktop demo's sample mailbox.
+seed = ["dep:vietmail-mime-codec"]
 
 [dev-dependencies]
-vietmail-host = { path = ".", features = ["test-support"] }
+vietmail-host = { path = ".", features = ["seed"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 

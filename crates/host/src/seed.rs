@@ -1,15 +1,16 @@
-//! Test support (feature `test-support`): a data directory with an offline account and its mail,
-//! written straight into the store, so the CLI and the MCP gateway can be exercised end to end
-//! on the real engine and store without a server.
+//! Seeding (feature `seed`): a data directory with an offline account and its mail, written
+//! straight into the store, so the CLI and the MCP gateway can be exercised end to end on the
+//! real engine and store without a server, and the desktop demo opens on a sample mailbox.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Mutex;
 
 use vietmail_core_types::{
-    AccountId, AccountRecord, EmailAddress, ErrorCode, MailboxId, MailboxRole, MessageId, ProviderKind,
+    AccountId, AccountRecord, EmailAddress, ErrorCode, Keyword, MailboxId, MailboxRole, MessageId, ProviderKind,
     ServerMailboxRef, UtcTimestamp,
 };
+use vietmail_mime_codec::{ParseLimits, parse};
 use vietmail_ports::{MailStore, MailboxRecord, MessageRecord, SecretBytes, SecretKey, SecretStore, StoreMutation};
 use zeroize::Zeroizing;
 use vietmail_storage::FileMailStore;
@@ -19,13 +20,16 @@ pub struct Seed {
     store: FileMailStore,
 }
 
-/// One message to store.
+/// One message to store. The envelope (sender, recipients, subject, date, threading ids,
+/// attachments) is read from `raw`; `from` and `subject` are used only where `raw` has none.
 pub struct SeedMessage<'a> {
     pub from: &'a str,
     pub subject: &'a str,
     pub received_at: UtcTimestamp,
     /// The raw RFC 5322 message.
     pub raw: &'a [u8],
+    /// `$seen`, `$flagged`, `vm-pinned`, …
+    pub keywords: &'a [&'a str],
 }
 
 impl Seed {
@@ -35,7 +39,15 @@ impl Seed {
         Ok(Self { store: FileMailStore::open(data_dir)? })
     }
 
-    /// An IMAP account with Inbox, Drafts, Sent, Junk and Trash; returns it and its Inbox.
+    /// Whether the store already holds an account (a seeded or a real one).
+    ///
+    /// # Errors
+    /// Storage errors.
+    pub fn has_accounts(&self) -> Result<bool, ErrorCode> {
+        Ok(!self.store.accounts()?.is_empty())
+    }
+
+    /// An IMAP account with Inbox, Drafts, Sent, Junk, Trash and Archive; returns it and its Inbox.
     ///
     /// # Errors
     /// Storage errors.
@@ -51,6 +63,7 @@ impl Seed {
             (MailboxRole::Sent, "Sent"),
             (MailboxRole::Junk, "Junk"),
             (MailboxRole::Trash, "Trash"),
+            (MailboxRole::Archive, "Archive"),
         ] {
             let id = MailboxId::new();
             if role == MailboxRole::Inbox {
@@ -71,30 +84,46 @@ impl Seed {
         Ok((account, inbox.ok_or(ErrorCode::StorageCorrupted)?))
     }
 
+    /// The account's folder with `role`.
+    ///
+    /// # Errors
+    /// Storage errors; `storage_corrupted` when the account has no such folder.
+    pub fn mailbox(&self, account: AccountId, role: MailboxRole) -> Result<MailboxId, ErrorCode> {
+        self.store
+            .mailboxes(account)?
+            .into_iter()
+            .find(|m| m.role == Some(role))
+            .map(|m| m.id)
+            .ok_or(ErrorCode::StorageCorrupted)
+    }
+
     /// Stores a message with its body.
     ///
     /// # Errors
-    /// Storage errors.
+    /// Storage errors; `invalid_input` for a keyword that is not one.
     pub fn message(&self, account: AccountId, mailbox: MailboxId, m: &SeedMessage<'_>) -> Result<MessageId, ErrorCode> {
         let body = self.store.put_blob(account, m.raw)?;
+        let keywords = m.keywords.iter().map(|k| Keyword::new(k)).collect::<Result<BTreeSet<_>, _>>()?;
+        // Hostile or partial mail still seeds: the given sender and subject stand in.
+        let parsed = parse(m.raw, &ParseLimits::default()).ok();
         let id = MessageId::new();
         let record = MessageRecord {
             id,
             mailboxes: BTreeSet::from([mailbox]),
-            keywords: BTreeSet::new(),
+            keywords,
             thread: None,
             server_thread_id: None,
             received_at: m.received_at,
-            sent_at: Some(m.received_at),
-            subject: m.subject.into(),
-            from: vec![EmailAddress::new(m.from)],
-            to: Vec::new(),
-            cc: Vec::new(),
-            rfc_message_id: None,
-            in_reply_to: Vec::new(),
-            references: Vec::new(),
+            sent_at: parsed.as_ref().and_then(|p| p.date).or(Some(m.received_at)),
+            subject: parsed.as_ref().and_then(|p| p.subject.clone()).unwrap_or_else(|| m.subject.into()),
+            from: parsed.as_ref().map(|p| p.from.clone()).filter(|f| !f.is_empty()).unwrap_or_else(|| vec![EmailAddress::new(m.from)]),
+            to: parsed.as_ref().map(|p| p.to.clone()).unwrap_or_default(),
+            cc: parsed.as_ref().map(|p| p.cc.clone()).unwrap_or_default(),
+            rfc_message_id: parsed.as_ref().and_then(|p| p.message_id.clone()),
+            in_reply_to: parsed.as_ref().map(|p| p.in_reply_to.clone()).unwrap_or_default(),
+            references: parsed.as_ref().map(|p| p.references.clone()).unwrap_or_default(),
             size: u64::try_from(m.raw.len()).unwrap_or(u64::MAX),
-            has_attachment: false,
+            has_attachment: parsed.as_ref().is_some_and(|p| p.attachments.iter().any(|a| !a.inline)),
             encrypted: false,
             body: Some(body),
         };

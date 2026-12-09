@@ -1,0 +1,90 @@
+//! The engine runs on its own tokio runtime; the UI thread never waits on it.
+//!
+//! The UI hands the bridge a job (an async closure over the [`Host`]) with a tag of its own;
+//! the answer comes back tagged, through a channel the UI drains once per frame, together with
+//! every [`DomainEvent`]. Each delivery wakes the UI with a repaint request.
+
+use std::future::Future;
+use std::sync::{Arc, mpsc};
+
+use tokio::sync::broadcast::error::RecvError;
+use vietmail_core_types::{AccountRecord, ErrorCode};
+use vietmail_engine::{CommandResult, DomainEvent, QueryResult};
+use vietmail_host::Host;
+
+/// What a job produced. Moved once through a channel per answer: boxing would buy nothing.
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum Done {
+    Command(CommandResult),
+    Query(QueryResult),
+    Account(AccountRecord),
+}
+
+/// Delivered to the UI.
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum Update<T> {
+    Reply { tag: T, result: Result<Done, ErrorCode> },
+    Event(DomainEvent),
+}
+
+/// Wakes the UI after a delivery.
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
+
+/// The engine side of the UI.
+pub struct Bridge<T> {
+    runtime: Arc<tokio::runtime::Runtime>,
+    host: Arc<Host>,
+    tx: mpsc::Sender<Update<T>>,
+    rx: mpsc::Receiver<Update<T>>,
+    wake: Waker,
+}
+
+impl<T: Send + 'static> Bridge<T> {
+    /// Starts forwarding domain events.
+    #[must_use]
+    pub fn new(runtime: Arc<tokio::runtime::Runtime>, host: Arc<Host>, wake: Waker) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let mut events = host.engine().subscribe();
+        let events_tx = tx.clone();
+        let events_wake = Arc::clone(&wake);
+        runtime.spawn(async move {
+            loop {
+                match events.recv().await {
+                    Ok(event) => {
+                        if events_tx.send(Update::Event(event)).is_err() {
+                            break;
+                        }
+                        events_wake();
+                    }
+                    Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => break,
+                }
+            }
+        });
+        Self { runtime, host, tx, rx, wake }
+    }
+
+    /// Runs `job` on the engine runtime; its result arrives tagged with `tag`.
+    pub fn run<F, Fut>(&self, tag: T, job: F)
+    where
+        F: FnOnce(Arc<Host>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<Done, ErrorCode>> + Send + 'static,
+    {
+        let host = Arc::clone(&self.host);
+        let tx = self.tx.clone();
+        let wake = Arc::clone(&self.wake);
+        self.runtime.spawn(async move {
+            let result = job(host).await;
+            // The UI is gone when the send fails: nothing left to tell.
+            let _ = tx.send(Update::Reply { tag, result });
+            wake();
+        });
+    }
+
+    /// Everything delivered since the last call.
+    pub fn drain(&self) -> Vec<Update<T>> {
+        self.rx.try_iter().collect()
+    }
+}

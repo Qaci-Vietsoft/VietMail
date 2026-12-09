@@ -14,7 +14,7 @@ Toàn bộ đặc tả nằm trong thư mục `openspec/`:
 
 ## Workspace Rust
 
-Toolchain được pin trong `rust-toolchain.toml` (stable MSVC). Crate nằm trong `crates/` (phân lớp L0–L5), composition root trong `apps/`, công cụ kiểm tra trong `xtask/`.
+Toolchain được pin trong `rust-toolchain.toml` (stable MSVC). Crate nằm trong `crates/` (phân lớp L0–L6), composition root trong `apps/`, công cụ kiểm tra trong `xtask/`.
 
 | Layer | Crate |
 |---|---|
@@ -24,7 +24,13 @@ Toolchain được pin trong `rust-toolchain.toml` (stable MSVC). Crate nằm tr
 | L3 | `net`, `storage` |
 | L4 | `engine` |
 | L5 | `platform-win` (crate duy nhất được dùng `unsafe`, cô lập và kèm `// SAFETY:`), `host` (composition root dùng chung cho CLI và MCP) |
+| L6 | `ui-egui` (bản demo desktop, binary `vietmail-desktop`: lớp egui mỏng chỉ gọi `EngineFacade`; bố cục tạm, chỉnh theo thiết kế giao diện chính thức) |
 | Apps | `vietmail-cli` (CLI headless JSON), `vietmail-mcp` (cổng MCP stdio) — xem [`docs/engine-api.md`](docs/engine-api.md) |
+
+Chạy bản demo (Windows): `cargo run -p vietmail-ui-egui --bin vietmail-desktop -- --data-dir <thư mục>`. Lần đầu,
+thư mục trống được tạo sẵn hộp thư mẫu ngoại tuyến `an.nguyen@vietsoft.vn` (hội thoại, thư lừa đảo, bản tin, tệp
+đính kèm nguy hiểm, thư rác); nút **+ Tài khoản** thêm tài khoản thật (Gmail bằng mật khẩu ứng dụng, IMAP/SMTP khác,
+Stalwart JMAP). Bỏ `--data-dir` thì dùng `%LOCALAPPDATA%\VietMail`.
 
 Cổng chất lượng (chạy trước mỗi commit):
 

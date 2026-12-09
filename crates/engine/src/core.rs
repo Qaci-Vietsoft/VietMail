@@ -12,7 +12,7 @@ use vietmail_core_types::{
 };
 use vietmail_ports::{
     BlobRef, Clock, MailBackend, MailStore, MailboxRecord, MailboxRights, MessageRecord, Notification, NotificationKind,
-    Notifier, Page, SecretStore, StoreMutation,
+    Notifier, Page, SecretStore, StoreMutation, UnsubscribeClient,
 };
 use vietmail_search_index::SearchIndex;
 
@@ -30,6 +30,8 @@ pub struct EngineDeps {
     /// The OS key stores for S/MIME and OpenPGP; without them secure mail is refused
     /// (`crypto_identity_missing`) and encrypted messages show as undecryptable.
     pub crypto: Option<crate::crypto::CryptoDeps>,
+    /// HTTPS for RFC 8058 one-click unsubscribe; without it only `mailto:` unsubscribing is offered.
+    pub unsubscribe: Option<Arc<dyn UnsubscribeClient>>,
 }
 
 /// Tunables.
@@ -86,6 +88,7 @@ pub(crate) struct Core {
     pub clock: Arc<dyn Clock>,
     pub notifier: Option<Arc<dyn Notifier>>,
     pub crypto: Option<crate::crypto::CryptoDeps>,
+    pub unsubscribe: Option<Arc<dyn UnsubscribeClient>>,
     pub config: EngineConfig,
     pub events: broadcast::Sender<DomainEvent>,
     pub accounts: Mutex<HashMap<AccountId, AccountRuntime>>,

@@ -4,9 +4,10 @@
 //! trait. Adapters implement them in higher layers (`storage`, `net` at L3; `platform-win` at L5)
 //! and are wired together only at the composition root (`apps/vietmail-cli`).
 //!
-//! Only [`MailBackend`] is asynchronous (the engine holds `Arc<dyn MailBackend>` for accounts of
-//! different kinds). Every other port is synchronous and `Send + Sync`: the engine runs them on a
-//! blocking thread, which keeps adapters free of any async runtime.
+//! Only the network ports, [`MailBackend`] and [`UnsubscribeClient`], are asynchronous (the
+//! engine holds `Arc<dyn MailBackend>` for accounts of different kinds). Every other port is
+//! synchronous and `Send + Sync`: the engine runs them on a blocking thread, which keeps
+//! adapters free of any async runtime.
 #![forbid(unsafe_code)]
 
 mod backend;
@@ -14,6 +15,7 @@ mod crypto;
 mod secrets;
 mod store;
 mod system;
+mod web;
 
 pub use backend::{
     ChangeSet, ChangesOutcome, ChangesRequest, ConcurrencyGuard, MailBackend, MailboxRights, OpOutcome, PushSignal,
@@ -30,3 +32,4 @@ pub use store::{
     PendingOp, PendingOpKind, StoreMutation, SyncCursor, SyncScope,
 };
 pub use system::{AttachmentFileWriter, BrowserLauncher, Clock, Notification, NotificationKind, Notifier, SystemClock};
+pub use web::UnsubscribeClient;

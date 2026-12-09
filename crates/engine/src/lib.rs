@@ -8,6 +8,8 @@
 //! - S/MIME and OpenPGP: reading (decryption, verification, EFAIL-safe rendering), identities,
 //!   recipient keys and signed / encrypted sending (tasks 5.1–5.3).
 //! - Conversation lists ([`Query::Threads`]) and search over HTML-only messages.
+//! - Triage and protection: pin, archive, one-button spam / phishing report, sender warnings
+//!   and safe one-click unsubscribe.
 //!
 //! Every outside dependency is a port ([`vietmail_ports`]); the composition root builds the
 //! store, the secret vault and each account's [`vietmail_ports::MailBackend`] and hands them
@@ -23,6 +25,7 @@ mod facade;
 mod folders;
 mod messages;
 mod outbox;
+mod protection;
 mod search;
 mod shared;
 mod sync;
@@ -31,8 +34,8 @@ mod threads;
 pub use api::{
     AccountStatus, AccountView, Command, CommandResult, Conflict, DomainEvent, Draft, DraftAttachment, DraftContent,
     DraftKind, DraftOrigin, EngineError, MailboxView, MessageView, OriginAction, Pkcs12Password, Query, QueryResult,
-    ReviewResolution, SecureProtocol, SecurityOptions, SendSchedule, SignatureBlock, SignatureView, Signatures,
-    SyncReport, ThreadSort, ThreadView,
+    ReportKind, ReviewResolution, SecureProtocol, SecurityOptions, SecurityPolicy, SendSchedule, SignatureBlock,
+    SignatureView, Signatures, SyncReport, ThreadSort, ThreadView, UnsubscribeOption,
 };
 pub use core::{EngineConfig, EngineDeps};
 pub use crypto::CryptoDeps;

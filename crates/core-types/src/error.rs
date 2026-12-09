@@ -76,6 +76,9 @@ pub enum ErrorCode {
     /// Opening this attachment directly is refused.
     #[error("dangerous_attachment_blocked")]
     DangerousAttachmentBlocked { reason: AttachmentBlockReason },
+    /// The message offers no unsubscribe option this client may use (see the reason).
+    #[error("unsubscribe_unavailable")]
+    UnsubscribeUnavailable { reason: UnsubscribeBlock },
 
     // ---- cryptography -------------------------------------------------------------------
     /// A signature or encryption uses an algorithm below policy (MD5, SHA-1, RSA < 2048).
@@ -187,6 +190,8 @@ pub enum RequiredCapability {
     Starttls,
     /// A SASL mechanism the credentials need (`PLAIN`, `XOAUTH2`).
     AuthMechanism,
+    /// An HTTPS client for RFC 8058 one-click unsubscribe (none was wired into the engine).
+    OneClickUnsubscribe,
 }
 
 /// Why an OAuth sign-in failed.
@@ -234,6 +239,21 @@ pub enum AttachmentBlockReason {
     ExecutableContent,
     /// An archive holds an entry with a dangerous extension.
     ArchiveContainsExecutable { entry_extension: String },
+    /// A password-protected archive (ZIP, RAR, 7z): its content cannot be scanned, a common
+    /// way to slip malware past antivirus.
+    PasswordProtectedArchive,
+}
+
+/// Why unsubscribing from a message is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnsubscribeBlock {
+    /// No `List-Unsubscribe` header with an `https:` or `mailto:` URI.
+    NotOffered,
+    /// The message is in Junk or reported as junk: acting on it confirms the address to a spammer.
+    InJunk,
+    /// The account's server reports `dmarc=fail`: the list headers may be forged.
+    DmarcFail,
 }
 
 /// Cryptographic algorithms that policy can reject.
@@ -346,6 +366,8 @@ mod tests {
                 reason: AttachmentBlockReason::DoubleExtension { extension: "exe".into() },
             },
             ErrorCode::TlsHandshakeFailed { kind: TlsFailureKind::InvalidCertificate },
+            ErrorCode::DangerousAttachmentBlocked { reason: AttachmentBlockReason::PasswordProtectedArchive },
+            ErrorCode::UnsubscribeUnavailable { reason: UnsubscribeBlock::InJunk },
         ] {
             let json = serde_json::to_string(&e).unwrap();
             assert_eq!(serde_json::from_str::<ErrorCode>(&json).unwrap(), e);

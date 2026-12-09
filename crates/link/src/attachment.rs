@@ -1,6 +1,9 @@
-//! Whether an attachment may be opened directly: name, magic bytes, ZIP entries.
+//! Whether an attachment may be opened directly: name, magic bytes, ZIP entries, and the
+//! encryption of archives.
 
 use vietmail_core_types::{AttachmentBlockReason, ErrorCode, SafeFileName, dangerous_extension};
+
+use crate::archive::{self, ArchiveFormat, read_u16};
 
 /// Longest extension still treated as a "decoy" in front of a dangerous one (`.pdf`, `.docx`).
 const MAX_DECOY_EXTENSION_CHARS: usize = 5;
@@ -24,6 +27,9 @@ pub enum ContentKind {
     Html,
     Svg,
     Zip,
+    /// RAR 4 or RAR 5.
+    Rar,
+    SevenZip,
     Pdf,
     Png,
     Jpeg,
@@ -62,8 +68,11 @@ pub fn sniff(bytes: &[u8]) -> ContentKind {
     if bytes.starts_with(b"#!") {
         return ContentKind::Shebang;
     }
-    if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") {
-        return ContentKind::Zip;
+    match ArchiveFormat::sniff(bytes) {
+        Some(ArchiveFormat::Zip) => return ContentKind::Zip,
+        Some(ArchiveFormat::Rar4 | ArchiveFormat::Rar5) => return ContentKind::Rar,
+        Some(ArchiveFormat::SevenZip) => return ContentKind::SevenZip,
+        None => {}
     }
     if bytes.starts_with(b"%PDF-") {
         return ContentKind::Pdf;
@@ -107,9 +116,10 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 /// Why `name` with content `bytes` must not be opened directly, or `None` when it may be.
 ///
 /// Checks, in order: the dangerous extension of the sanitised name (a decoy extension in front
-/// makes it [`AttachmentBlockReason::DoubleExtension`]), active content by magic bytes, and the
+/// makes it [`AttachmentBlockReason::DoubleExtension`]), active content by magic bytes, the
 /// entry names of a ZIP archive (central directory and local headers; nested archives are not
-/// decompressed).
+/// decompressed), then the encryption of a ZIP, RAR or 7z archive
+/// ([`AttachmentBlockReason::PasswordProtectedArchive`]).
 #[must_use]
 pub fn classify_attachment(name: &str, bytes: &[u8]) -> Option<AttachmentBlockReason> {
     // Sanitising first removes RTLO and trailing dots that would hide the real extension.
@@ -127,13 +137,18 @@ pub fn classify_attachment(name: &str, bytes: &[u8]) -> Option<AttachmentBlockRe
         return Some(AttachmentBlockReason::ExecutableContent);
     }
     if kind == ContentKind::Zip {
-        return zip_entry_names(bytes).into_iter().find_map(|entry| {
+        let executable = zip_entry_names(bytes).into_iter().find_map(|entry| {
             let entry_name = SafeFileName::sanitize(&String::from_utf8_lossy(&entry));
             dangerous_extension(entry_name.as_str())
                 .map(|ext| AttachmentBlockReason::ArchiveContainsExecutable { entry_extension: ext.to_owned() })
         });
+        if executable.is_some() {
+            return executable;
+        }
     }
-    None
+    ArchiveFormat::sniff(bytes)
+        .filter(|format| archive::is_encrypted(*format, bytes))
+        .map(|_| AttachmentBlockReason::PasswordProtectedArchive)
 }
 
 /// [`classify_attachment`] as the error the engine returns for "open directly".
@@ -186,11 +201,6 @@ fn zip_entry_names(bytes: &[u8]) -> Vec<Vec<u8>> {
         i += 4;
     }
     names
-}
-
-fn read_u16(bytes: &[u8], at: usize) -> Option<u16> {
-    let b = bytes.get(at..at + 2)?;
-    Some(u16::from_le_bytes([*b.first()?, *b.get(1)?]))
 }
 
 #[cfg(test)]
@@ -281,6 +291,40 @@ mod tests {
         assert_eq!(classify_attachment("tailieu.zip", &zip_with("hop_dong.pdf")), None);
     }
 
+    /// spam-phishing-defense › Cảnh báo và chặn mở trực tiếp tệp nén có đặt mật khẩu.
+    #[test]
+    fn password_protected_zip_rar_and_7z_are_blocked_from_opening() {
+        use crate::archive::tests::{SEVEN_ZIP_AES_HEADER, rar4, rar5, seven_zip, zip};
+        let blocked = Some(AttachmentBlockReason::PasswordProtectedArchive);
+        for (name, bytes) in [
+            ("tai_lieu.zip", zip("hop_dong.pdf", 0x0001, 0)),
+            ("tai_lieu.zip", zip("hop_dong.pdf", 0x0000, 99)),
+            ("tai_lieu.rar", rar4(0, 0x0004)),
+            ("tai_lieu.rar", rar4(0x0080, 0)),
+            ("tai_lieu.rar", rar5(true, false)),
+            ("tai_lieu.rar", rar5(false, true)),
+            ("tai_lieu.7z", seven_zip(SEVEN_ZIP_AES_HEADER)),
+        ] {
+            assert_eq!(classify_attachment(name, &bytes), blocked, "{name}");
+            assert_eq!(
+                ensure_safe_to_open(name, &bytes),
+                Err(ErrorCode::DangerousAttachmentBlocked { reason: AttachmentBlockReason::PasswordProtectedArchive })
+            );
+        }
+        // The same archives without a password open normally.
+        assert_eq!(classify_attachment("tai_lieu.zip", &zip("hop_dong.pdf", 0x0008, 8)), None);
+        assert_eq!(classify_attachment("tai_lieu.rar", &rar4(0, 0)), None);
+        assert_eq!(classify_attachment("tai_lieu.rar", &rar5(false, false)), None);
+        assert_eq!(classify_attachment("tai_lieu.7z", &seven_zip(&[0x01, 0x00])), None);
+        // A misleading name does not matter: the magic bytes decide.
+        assert_eq!(classify_attachment("anh.jpg", &rar5(true, false)), blocked);
+        // An executable entry is reported first, as the more specific reason.
+        assert_eq!(
+            classify_attachment("a.zip", &zip("setup.exe", 0x0001, 0)),
+            Some(AttachmentBlockReason::ArchiveContainsExecutable { entry_extension: "exe".into() })
+        );
+    }
+
     #[test]
     fn sniff_recognises_images() {
         assert_eq!(sniff(b"\x89PNG\r\n\x1A\n...."), ContentKind::Png);
@@ -288,6 +332,8 @@ mod tests {
         assert_eq!(sniff(b"GIF89a"), ContentKind::Gif);
         assert_eq!(sniff(b"RIFF\0\0\0\0WEBPVP8 "), ContentKind::WebP);
         assert_eq!(sniff(b""), ContentKind::Unknown);
+        assert_eq!(sniff(b"Rar!\x1A\x07\x00"), ContentKind::Rar);
+        assert_eq!(sniff(b"7z\xBC\xAF\x27\x1C\x00\x04"), ContentKind::SevenZip);
     }
 
     proptest! {

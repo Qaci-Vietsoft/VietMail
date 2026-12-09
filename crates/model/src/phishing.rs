@@ -1,5 +1,6 @@
-//! Phishing indicators (spam-phishing-defense spec): look-alike sender domains, addresses
-//! hidden in display names, and links whose visible URL is not where they go.
+//! Phishing indicators (spam-phishing-defense spec): senders outside the organisation,
+//! look-alike sender domains, addresses hidden in display names, and links whose visible URL is
+//! not where they go.
 
 use std::collections::{HashMap, HashSet};
 
@@ -46,6 +47,77 @@ impl KnownCorrespondents {
         }
         known
     }
+}
+
+/// The domains of the user's organisation (an account setting, by default the account's own
+/// domain). Mail from one of them, or from one of their subdomains, is internal.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OrganizationDomains {
+    /// ASCII (Punycode) form, lowercase.
+    domains: Vec<String>,
+}
+
+impl OrganizationDomains {
+    /// The valid domains among `domains` (Unicode or Punycode form; anything that is not a
+    /// host name with at least two labels is ignored).
+    pub fn new<S: AsRef<str>>(domains: impl IntoIterator<Item = S>) -> Self {
+        let mut out: Vec<String> = Vec::new();
+        for d in domains {
+            if let Some(ascii) = domain_to_ascii(d.as_ref()).filter(|a| is_host_name(a))
+                && !out.contains(&ascii)
+            {
+                out.push(ascii);
+            }
+        }
+        Self { domains: out }
+    }
+
+    /// No domain configured: nobody can be told apart as external.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.domains.is_empty()
+    }
+
+    /// Whether `domain` (any form) is one of the organisation's domains or a subdomain of one.
+    /// `evilcompany.edu.vn` is not a subdomain of `company.edu.vn`.
+    #[must_use]
+    pub fn contains(&self, domain: &str) -> bool {
+        domain_to_ascii(domain).is_some_and(|d| {
+            self.domains.iter().any(|org| d == *org || d.strip_suffix(org.as_str()).is_some_and(|sub| sub.ends_with('.')))
+        })
+    }
+
+    /// The domains, ASCII form.
+    #[must_use]
+    pub fn as_slice(&self) -> &[String] {
+        &self.domains
+    }
+}
+
+/// Letters, digits and inner hyphens in each label, at least two labels (`company.edu.vn`).
+fn is_host_name(ascii: &str) -> bool {
+    const MAX_LABEL: usize = 63;
+    ascii.contains('.')
+        && ascii.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= MAX_LABEL
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+/// [`PhishingWarning::ExternalSender`] when `from` is outside the organisation. Nothing when no
+/// organisation domain is configured, or the address has no domain part.
+#[must_use]
+pub fn check_external_sender(from: &EmailAddress, org: &OrganizationDomains) -> Option<PhishingWarning> {
+    let domain = from.domain()?;
+    if org.is_empty() || org.contains(&domain) {
+        return None;
+    }
+    // An invalid domain is still external; it is reported as written (lowercase).
+    let sender_domain = domain_to_ascii(&domain).unwrap_or(domain);
+    Some(PhishingWarning::ExternalSender { sender_domain })
 }
 
 /// Warnings about the sender: a homograph of a known domain, or a display name that carries a
@@ -109,14 +181,17 @@ pub fn check_links(blocks: &[DisplayBlock]) -> Vec<PhishingWarning> {
     out
 }
 
-/// Every phishing warning of a message: sender first, then links.
+/// Every phishing warning of a message: external sender first, then the other sender
+/// warnings, then links.
 #[must_use]
 pub fn analyze_message(
     from: &EmailAddress,
     blocks: &[DisplayBlock],
+    org: &OrganizationDomains,
     known: &KnownCorrespondents,
 ) -> Vec<PhishingWarning> {
-    let mut out = check_sender(from, known);
+    let mut out: Vec<PhishingWarning> = check_external_sender(from, org).into_iter().collect();
+    out.extend(check_sender(from, known));
     out.extend(check_links(blocks));
     out
 }
@@ -195,7 +270,43 @@ mod tests {
             DisplayBlock::Quote { blocks: vec![para.clone()] },
             DisplayBlock::Table { rows: vec![vec![vec![para]]] },
         ];
-        let warnings = analyze_message(&EmailAddress::new("a@company.example"), &blocks, &known());
+        let org = OrganizationDomains::new(["company.example"]);
+        let warnings = analyze_message(&EmailAddress::new("a@company.example"), &blocks, &org, &known());
         assert_eq!(warnings.len(), 1, "{warnings:?}");
+    }
+
+    /// spam-phishing-defense › Cảnh báo người gửi bên ngoài tổ chức.
+    #[test]
+    fn sender_outside_the_organisation_domains_is_external() {
+        let org = OrganizationDomains::new(["company.edu.vn"]);
+        assert_eq!(
+            check_external_sender(&EmailAddress::new("partner@gmail.com"), &org),
+            Some(PhishingWarning::ExternalSender { sender_domain: "gmail.com".into() })
+        );
+        // The organisation's own domain and its subdomains are internal, whatever the case.
+        assert_eq!(check_external_sender(&EmailAddress::new("an@Company.EDU.vn"), &org), None);
+        assert_eq!(check_external_sender(&EmailAddress::new("pdt@mail.company.edu.vn"), &org), None);
+        // A domain that merely ends with the same letters is not a subdomain.
+        assert_eq!(
+            check_external_sender(&EmailAddress::new("x@evilcompany.edu.vn"), &org),
+            Some(PhishingWarning::ExternalSender { sender_domain: "evilcompany.edu.vn".into() })
+        );
+        // IDN senders are named in Punycode form.
+        assert_eq!(
+            check_external_sender(&EmailAddress::new("x@trường.vn"), &org),
+            Some(PhishingWarning::ExternalSender { sender_domain: "xn--trng-rib8295b.vn".into() })
+        );
+        // Several organisation domains; none configured means no verdict.
+        let two = OrganizationDomains::new(["company.edu.vn", "partner.vn", "not a domain!", "localhost", "-x.vn"]);
+        assert_eq!(two.as_slice(), ["company.edu.vn", "partner.vn"]);
+        assert_eq!(check_external_sender(&EmailAddress::new("a@partner.vn"), &two), None);
+        assert_eq!(check_external_sender(&EmailAddress::new("a@gmail.com"), &OrganizationDomains::default()), None);
+        // External first, then the other sender warnings.
+        let from = EmailAddress::with_name("ketoan@company.example", "attacker@evil.example");
+        let w = analyze_message(&from, &[], &OrganizationDomains::new(["company.example"]), &known());
+        assert!(matches!(
+            w.as_slice(),
+            [PhishingWarning::ExternalSender { .. }, PhishingWarning::DisplayNameAddressMismatch { .. }]
+        ));
     }
 }

@@ -21,6 +21,11 @@ pub enum AuthWarning {
 #[serde(tag = "warning", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum PhishingWarning {
+    /// The sender is outside the account's organisation domains (and their subdomains).
+    ExternalSender {
+        /// The sender's domain, in ASCII (Punycode) form, e.g. `gmail.com`.
+        sender_domain: String,
+    },
     /// The sender's domain looks like a known domain (TR39 skeleton) without being it.
     HomographDomain {
         /// The real domain, in ASCII (Punycode) form, e.g. `xn--pypal-4ve.com`.

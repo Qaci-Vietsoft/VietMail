@@ -11,12 +11,15 @@
 //!   `multipart/related` for inline images), wrapped in `multipart/mixed` for attachments.
 //! - [`reply_seed`] / [`forward_seed`]: header and recipient rules for Reply, Reply All,
 //!   Forward inline and Forward as `message/rfc822`.
+//! - [`header_values`] / [`list_unsubscribe`]: headers read as written
+//!   (`Authentication-Results`, RFC 2369 / RFC 8058 unsubscribe options).
 //! - [`secure_parts`] / [`split_entity`]: the protection layers of S/MIME and PGP/MIME messages
 //!   for the reader, and the entity that signing / encryption wraps for the sender.
 #![forbid(unsafe_code)]
 
 mod build;
 mod forward;
+mod headers;
 mod ids;
 mod parse;
 mod reply;
@@ -24,6 +27,7 @@ mod secure;
 
 pub use build::{Attachment, Body, InlineImage, OutgoingMessage, build};
 pub use forward::{ForwardMode, ForwardSeed, forward_seed};
+pub use headers::{ListUnsubscribe, Mailto, header_values, list_unsubscribe, parse_mailto};
 pub use ids::{MAX_MSG_ID_LEN, MAX_REFERENCES, is_valid_msg_id, new_message_id};
 pub use parse::{AttachmentPart, DEFAULT_MAX_MESSAGE_BYTES, ParseLimits, ParsedMessage, parse};
 pub use reply::{ReplyMode, ReplySeed, quote_text, reply_seed};

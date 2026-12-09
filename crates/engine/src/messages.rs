@@ -144,7 +144,7 @@ fn server_mailbox(all: &[MailboxRecord], id: MailboxId) -> Option<vietmail_core_
 
 impl Core {
     /// Commits a local change and queues its server counterpart, atomically.
-    fn queue(&self, account: AccountId, mut record: MessageRecord, kinds: Vec<PendingOpKind>) -> Result<(), ErrorCode> {
+    pub(crate) fn queue(&self, account: AccountId, mut record: MessageRecord, kinds: Vec<PendingOpKind>) -> Result<(), ErrorCode> {
         let mut txn = Vec::with_capacity(kinds.len() + 1);
         for kind in kinds {
             apply_local(&mut record, &kind);

@@ -23,6 +23,7 @@ use vietmail_ports::{
     MailboxRights, MessageRecord, Notification, NotificationKind, Notifier, OpOutcome, Page, PushSignal, RemoteIdentity,
     RemoteMailbox, RemoteMessage, RemoteOp, RemoteSharedAccount, SearchCriterion, SearchPage, SecretBytes, SecretKey,
     SecretKind, SecretStore, ServerSearch, SubmitError, SubmitOutcome, SubmitRequest, SyncCursor, SyncScope,
+    UnsubscribeClient,
 };
 use vietmail_storage::FileMailStore;
 
@@ -792,6 +793,18 @@ impl MailBackend for FakeServer {
     }
 }
 
+/// Records every one-click unsubscribe request instead of sending it.
+#[derive(Default)]
+pub struct RecordingUnsubscribe(pub Mutex<Vec<String>>);
+
+#[async_trait]
+impl UnsubscribeClient for RecordingUnsubscribe {
+    async fn one_click(&self, url: &str) -> Result<(), ErrorCode> {
+        self.0.lock().unwrap().push(url.to_owned());
+        Ok(())
+    }
+}
+
 // ---- harness -------------------------------------------------------------------------------
 
 pub struct Harness {
@@ -804,20 +817,26 @@ pub struct Harness {
     pub dir: Arc<tempfile::TempDir>,
     pub background: bool,
     pub crypto: Option<CryptoDeps>,
+    pub unsubscribe: Option<Arc<dyn UnsubscribeClient>>,
 }
 
 impl Harness {
     pub fn new() -> Self {
-        Self::open(Arc::new(tempfile::tempdir().unwrap()), ManualClock::new(T0), Arc::default(), false, None)
+        Self::open(Arc::new(tempfile::tempdir().unwrap()), ManualClock::new(T0), Arc::default(), false, None, None)
+    }
+
+    /// An engine whose one-click unsubscribe requests go to `client`.
+    pub fn with_unsubscribe(client: Arc<dyn UnsubscribeClient>) -> Self {
+        Self::open(Arc::new(tempfile::tempdir().unwrap()), ManualClock::new(T0), Arc::default(), false, None, Some(client))
     }
 
     pub fn background() -> Self {
-        Self::open(Arc::new(tempfile::tempdir().unwrap()), ManualClock::new(T0), Arc::default(), true, None)
+        Self::open(Arc::new(tempfile::tempdir().unwrap()), ManualClock::new(T0), Arc::default(), true, None, None)
     }
 
     /// An engine with key providers, its clock at `now_ms`.
     pub fn with_crypto(crypto: CryptoDeps, now_ms: i64) -> Self {
-        Self::open(Arc::new(tempfile::tempdir().unwrap()), ManualClock::new(now_ms), Arc::default(), false, Some(crypto))
+        Self::open(Arc::new(tempfile::tempdir().unwrap()), ManualClock::new(now_ms), Arc::default(), false, Some(crypto), None)
     }
 
     fn open(
@@ -826,6 +845,7 @@ impl Harness {
         secrets: Arc<MemorySecrets>,
         background: bool,
         crypto: Option<CryptoDeps>,
+        unsubscribe: Option<Arc<dyn UnsubscribeClient>>,
     ) -> Self {
         let store = Arc::new(FileMailStore::open(dir.path()).unwrap());
         let notes = Arc::new(RecordingNotifier::default());
@@ -842,17 +862,18 @@ impl Harness {
                 clock: Arc::clone(&clock) as Arc<dyn Clock>,
                 notifier: Some(Arc::clone(&notes) as Arc<dyn Notifier>),
                 crypto: crypto.clone(),
+                unsubscribe: unsubscribe.clone(),
             },
             config,
         )
         .unwrap();
         let events = engine.subscribe();
-        Self { engine, store, clock, secrets, notes, events, dir, background, crypto }
+        Self { engine, store, clock, secrets, notes, events, dir, background, crypto, unsubscribe }
     }
 
     /// Simulates closing and reopening the application (same disk, same clock).
     pub async fn restart(self) -> Self {
-        let Self { engine, store, clock, secrets, dir, background, crypto, .. } = self;
+        let Self { engine, store, clock, secrets, dir, background, crypto, unsubscribe, .. } = self;
         drop(engine);
         // Background tasks may still hold the store for a moment.
         let mut store = store;
@@ -868,7 +889,7 @@ impl Harness {
                 }
             }
         }
-        let h = Self::open(dir, clock, secrets, background, crypto);
+        let h = Self::open(dir, clock, secrets, background, crypto, unsubscribe);
         h.engine.start().await.unwrap();
         h
     }

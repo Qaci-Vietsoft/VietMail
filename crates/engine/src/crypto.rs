@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use vietmail_core_types::{
-    AccountId, EmailAddress, ErrorCode, MailboxRole, MessageId, RecipientKeyProblem, SignatureCoverage,
+    AccountId, EmailAddress, ErrorCode, MessageId, RecipientKeyProblem, SignatureCoverage,
     SignatureReport, SignatureStatus, UnverifiableReason,
 };
 use vietmail_html_blocks::{MAX_HTML_BYTES, MessagePart, PartBody, RenderOptions, render_message};
@@ -21,6 +21,7 @@ use zeroize::Zeroizing;
 
 use crate::api::{CommandResult, Draft, MessageView, Pkcs12Password, SecureProtocol, SecurityOptions, SignatureView};
 use crate::core::{Core, put_setting};
+use crate::protection::Assessment;
 
 const IDENTITY: &str = "crypto/identity";
 const SMIME_CERTS: &str = "crypto/smime-certs";
@@ -297,7 +298,8 @@ impl Core {
         let Reading { parts, signatures, problems, collected, decrypted, .. } = reading;
 
         let allowed: Vec<String> = self.setting(account, REMOTE_IMAGES)?.unwrap_or_default();
-        let in_junk = self.mailbox_by_role(account, MailboxRole::Junk).is_ok_and(|j| record.mailboxes.contains(&j.id));
+        // In Junk, or reported as junk a moment ago: no image of any kind.
+        let in_junk = self.is_junk(account, &record)?;
         let options = RenderOptions {
             allow_remote_images: record.from.iter().any(|f| allowed.contains(&lower(f))),
             in_junk,
@@ -312,6 +314,7 @@ impl Core {
             })
             .collect();
         let blocks = render_message(&shown, &[], &options)?;
+        let Assessment { warnings, auth_warnings, unsubscribe } = self.assess(account, &record, &raw, &blocks)?;
 
         // Keys learned from this message: certificates of intact S/MIME signatures, OpenPGP keys
         // attached to it (always `Unverified`).
@@ -335,7 +338,15 @@ impl Core {
             }
         }
         self.commit(account, txn)?;
-        Ok(CommandResult::Reading { view: Box::new(MessageView { blocks, signatures, decrypted, problems }) })
+        Ok(CommandResult::Reading { view: Box::new(MessageView {
+            blocks,
+            signatures,
+            decrypted,
+            problems,
+            warnings,
+            auth_warnings,
+            unsubscribe,
+        }) })
     }
 
     pub(crate) fn cmd_import_pkcs12(&self, account: AccountId, pfx: Vec<u8>, password: &Pkcs12Password) -> Result<CommandResult, ErrorCode> {

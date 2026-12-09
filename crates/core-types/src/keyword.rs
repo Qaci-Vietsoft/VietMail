@@ -31,6 +31,10 @@ impl Keyword {
     pub const DRAFT: &'static str = "$draft";
     /// `vm-pinned`: the user pinned the message to the top of its list.
     pub const PINNED: &'static str = "vm-pinned";
+    /// `$junk`: the user (or the server's filter) judged the message spam or phishing.
+    pub const JUNK: &'static str = "$junk";
+    /// `$notjunk`: the user judged the message legitimate.
+    pub const NOTJUNK: &'static str = "$notjunk";
 
     /// Validates and lowercases `raw`.
     ///

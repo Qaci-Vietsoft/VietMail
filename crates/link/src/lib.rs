@@ -5,9 +5,11 @@
 //!   in one canonical form, so link and sender checks compare like with like.
 //! - [`classify_attachment`]: the single decision on whether an attachment may be opened
 //!   directly, from its name (unified dangerous-extension list, double extension), its magic
-//!   bytes and, for ZIP archives, the names of the entries inside.
+//!   bytes, for ZIP archives the names of the entries inside, and whether a ZIP, RAR or 7z
+//!   archive is password-protected.
 #![forbid(unsafe_code)]
 
+mod archive;
 mod attachment;
 mod host;
 

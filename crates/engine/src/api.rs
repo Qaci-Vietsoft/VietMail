@@ -5,8 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 use vietmail_core_types::{
-    AccountId, AccountRecord, DisplayBlock, DraftId, EmailAddress, ErrorCode, Keyword, MailboxId, MessageId,
-    OutboxItemId, OutboxState, PendingOpId, SignatureReport, ThreadId, UtcTimestamp,
+    AccountId, AccountRecord, AuthWarning, DisplayBlock, DraftId, EmailAddress, ErrorCode, Keyword, MailboxId,
+    MessageId, OutboxItemId, OutboxState, PendingOpId, PhishingWarning, SignatureReport, ThreadId, UtcTimestamp,
 };
 use vietmail_model::Rule;
 use vietmail_ports::{
@@ -41,6 +41,22 @@ pub enum Command {
     /// Shared-mailbox workflow: the complete new state (no status = new, no assignee =
     /// unassigned), sent as one atomic, concurrency-guarded keyword patch.
     SetWorkflow { account: AccountId, message: MessageId, status: Option<String>, assignee: Option<String> },
+    /// Pins (or unpins) a message: keyword `vm-pinned`. With `pinned_first`, conversations
+    /// holding a pinned message come first in [`Query::Threads`].
+    SetPinned { account: AccountId, message: MessageId, pinned: bool },
+    /// Takes an `Inbox` message out of the Inbox without deleting it: into the `Archive` folder
+    /// (the server's Archive role, else a top-level folder named `Archive`, created on first
+    /// use), or on Gmail by removing the `Inbox` label (the message stays in All Mail). Never
+    /// into Trash.
+    ArchiveMessage { account: AccountId, message: MessageId },
+    /// One-button report: `$junk` set (`$notjunk` removed), moved to `Junk` through
+    /// `pending-ops`, its images blocked at once, and [`DomainEvent::MessageReported`] emitted.
+    ReportMessage { account: AccountId, message: MessageId, kind: ReportKind },
+    /// The user confirmed unsubscribing from a mailing list: one RFC 8058 one-click `POST`, or a
+    /// draft to the list's `mailto:` address ([`CommandResult::Draft`]). Refused in Junk, for a
+    /// reported message and on `dmarc=fail` (`unsubscribe_unavailable`). Reading a message never
+    /// unsubscribes.
+    Unsubscribe { account: AccountId, message: MessageId },
 
     // ---- folders (online) ----------------------------------------------------------------
     CreateFolder { account: AccountId, name: String, parent: Option<MailboxId> },
@@ -91,6 +107,39 @@ pub enum Command {
     ConfirmKeyFingerprint { account: AccountId, fingerprint: String },
     /// Remote images for this sender (never on a message with a decrypted part, nor in Junk).
     AllowRemoteImages { account: AccountId, sender: String, allow: bool },
+    /// The account's sender-checking settings.
+    SetSecurityPolicy { account: AccountId, policy: SecurityPolicy },
+}
+
+/// What a one-button report says about a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportKind {
+    Spam,
+    Phishing,
+}
+
+/// Per-account sender-checking settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityPolicy {
+    /// Mail from these domains (and their subdomains) is internal; anything else carries
+    /// [`PhishingWarning::ExternalSender`]. Empty: the account's own domain.
+    #[serde(default)]
+    pub organization_domains: Vec<String>,
+    /// The `authserv-id` the account's receiving server writes into `Authentication-Results`.
+    /// Without it no SPF / DMARC verdict is trusted (and none is reported).
+    #[serde(default)]
+    pub authserv_id: Option<String>,
+}
+
+/// How unsubscribing from a mailing-list message would happen, once the user confirms.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "method", rename_all = "snake_case")]
+pub enum UnsubscribeOption {
+    /// One RFC 8058 `POST` to this `https://` URL.
+    OneClick { url: String },
+    /// A draft to the list's `mailto:` URI.
+    Mailto { uri: String },
 }
 
 /// The password of a `.p12` / `.pfx`: wiped from memory on drop, never printed, and serialized
@@ -185,6 +234,15 @@ pub struct MessageView {
     pub decrypted: bool,
     /// Parts that could not be decrypted or verified, and why (`crypto_*` codes).
     pub problems: Vec<ErrorCode>,
+    /// Sender and link warnings (external sender, look-alike domain, hidden address, link
+    /// mismatch), to show before the user acts on the message.
+    pub warnings: Vec<PhishingWarning>,
+    /// Failed SPF / DMARC verdicts of the account's own server (see [`SecurityPolicy`]).
+    pub auth_warnings: Vec<AuthWarning>,
+    /// The unsubscribe button: absent in Junk, for a reported message, on `dmarc=fail`, or when
+    /// the message offers no usable option. Showing it does nothing until
+    /// [`Command::Unsubscribe`].
+    pub unsubscribe: Option<UnsubscribeOption>,
 }
 
 /// A read-only request.
@@ -209,6 +267,8 @@ pub enum Query {
     /// The mailbox as conversations. With `pinned_first`, conversations holding a pinned
     /// message come first, each group in `sort` order.
     Threads { account: AccountId, mailbox: MailboxId, sort: ThreadSort, pinned_first: bool, page: Page },
+    /// The account's sender-checking settings, defaults filled in.
+    SecurityPolicy { account: AccountId },
 }
 
 /// Order of a conversation list. Ties go to the most recent activity.
@@ -263,6 +323,7 @@ pub enum QueryResult {
     ServerHits { hits: Vec<RemoteMessage>, total: Option<u64> },
     /// One page of conversations and how many the mailbox holds in all.
     Threads { threads: Vec<ThreadView>, total: u64 },
+    SecurityPolicy { policy: SecurityPolicy },
 }
 
 /// One account with its live status.
@@ -466,6 +527,9 @@ pub enum DomainEvent {
     /// The server refused a queued operation; it was dropped and the next sync restores the
     /// server's state.
     OperationRejected { account: AccountId, op: PendingOpId, error: ErrorCode },
+    /// The user reported a message as spam or phishing (a security event, for audit and
+    /// statistics).
+    MessageReported { account: AccountId, message: MessageId, kind: ReportKind },
 }
 
 /// Failures of the engine are the language-neutral [`ErrorCode`]s.

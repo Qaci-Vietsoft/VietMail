@@ -136,3 +136,21 @@ impl HttpClient {
         Ok(HttpResponse { status, body })
     }
 }
+
+/// RFC 8058 one-click unsubscribe over the shared client: `https://` only, no redirect, no
+/// cookie store (the client has none) and no `Authorization` header.
+#[async_trait::async_trait]
+impl vietmail_ports::UnsubscribeClient for HttpClient {
+    async fn one_click(&self, url: &str) -> Result<(), ErrorCode> {
+        if !url.get(..8).is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://")) {
+            return Err(ErrorCode::InvalidInput { field: vietmail_core_types::InputField::Url });
+        }
+        let body = b"List-Unsubscribe=One-Click".to_vec();
+        let resp = self.post(url, &Auth::None, "application/x-www-form-urlencoded", body).await?;
+        if (200..300).contains(&resp.status) {
+            Ok(())
+        } else {
+            Err(ErrorCode::ServerRejected { protocol: Protocol::Http })
+        }
+    }
+}

@@ -46,6 +46,7 @@ impl EngineFacade {
             clock: deps.clock,
             notifier: deps.notifier,
             crypto: deps.crypto,
+            unsubscribe: deps.unsubscribe,
             config,
             events,
             accounts: Mutex::new(HashMap::new()),
@@ -184,6 +185,11 @@ impl Core {
             Command::ImportPublicKey { account, data } => self.cmd_import_public_key(account, &data),
             Command::ConfirmKeyFingerprint { account, fingerprint } => self.cmd_confirm_fingerprint(account, &fingerprint),
             Command::AllowRemoteImages { account, sender, allow } => self.cmd_allow_remote_images(account, &sender, allow),
+            Command::SetSecurityPolicy { account, policy } => self.cmd_set_security_policy(account, policy),
+            Command::SetPinned { account, message, pinned } => self.cmd_set_pinned(account, message, pinned),
+            Command::ArchiveMessage { account, message } => self.cmd_archive(account, message).await,
+            Command::ReportMessage { account, message, kind } => self.cmd_report(account, message, kind),
+            Command::Unsubscribe { account, message } => self.cmd_unsubscribe(account, message).await,
         }
     }
 
@@ -243,6 +249,7 @@ impl Core {
             Query::Threads { account, mailbox, sort, pinned_first, page } => {
                 self.query_threads(account, mailbox, sort, pinned_first, page)
             }
+            Query::SecurityPolicy { account } => Ok(QueryResult::SecurityPolicy { policy: self.security_policy(account)? }),
         }
     }
 }

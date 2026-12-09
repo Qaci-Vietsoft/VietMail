@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use vietmail_core_types::{
     AccountId, AccountRecord, AttachmentBlockReason, AuthWarning, CalendarEvent, DisplayBlock, DraftId, EmailAddress,
-    ErrorCode, ForwardingAlert, ForwardingSource, ItipMethod, Keyword, MailboxId, MessageId, OutboxItemId, OutboxState, PartStat, PendingOpId,
+    EInvoiceSummary, ErrorCode, ForwardingAlert, ForwardingSource, ItipMethod, Keyword, MailboxId, MessageId, OutboxItemId, OutboxState, PartStat, PendingOpId,
     PhishingWarning, PrintDocument, RsvpResponse, SafeFileName, SignatureReport, SuiteApp, ThreadId, UtcTimestamp,
 };
 use vietmail_model::{AutoReply, Focus, QuickStep, Rule, SalutationPart, SweepMode};
@@ -454,6 +454,10 @@ pub enum Query {
     /// The files attached to a stored message, with what opening each would do. Empty when its
     /// body is not downloaded or the message is encrypted.
     Attachments { account: AccountId, message: MessageId },
+    /// The XML e-invoices attached to a message (stored, unencrypted messages only).
+    EInvoices { account: AccountId, message: MessageId },
+    /// The summary table (bảng kê) of the invoices attached to `messages`.
+    EInvoiceReport { account: AccountId, messages: Vec<MessageId>, format: ReportFormat },
     /// The account's filter rules as last saved ([`Command::SaveRules`]).
     Rules { account: AccountId },
     /// The snoozed messages, soonest wake time first.
@@ -516,6 +520,27 @@ pub struct ThreadView {
     pub snippet: String,
 }
 
+/// One XML attachment read as an invoice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EInvoiceView {
+    /// The attachment's index, as in [`AttachmentView::index`].
+    pub index: u32,
+    pub name: SafeFileName,
+    /// `None` when the file is not a readable invoice; `error` says why (a DTD is refused).
+    pub summary: Option<EInvoiceSummary>,
+    pub error: Option<ErrorCode>,
+}
+
+/// The format of an exported table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportFormat {
+    /// UTF-8 with BOM, formula-safe cells.
+    Csv,
+    /// A JSON array of `EInvoiceSummary`.
+    Json,
+}
+
 /// What a query returned.
 // One short-lived value per query, moved once to the caller: boxing `Draft` would only change
 // the public shape.
@@ -543,6 +568,8 @@ pub enum QueryResult {
     Salutation { missing: Vec<SalutationPart> },
     MessageText { text: Option<String> },
     Attachments { attachments: Vec<AttachmentView> },
+    EInvoices { invoices: Vec<EInvoiceView> },
+    EInvoiceReport { text: String },
     Rules { rules: Vec<Rule> },
     Snoozed { items: Vec<SnoozedView> },
     AutoReply { reply: Option<AutoReply>, available: bool },

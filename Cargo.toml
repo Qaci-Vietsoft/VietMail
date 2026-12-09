@@ -44,6 +44,7 @@ imagesize = "0.15"       # MIT: image header sniffing (type + dimensions) withou
 unicode-security = "0.1" # TR39 confusable skeletons
 unicode-normalization = "0.1" # (MIT OR Apache-2.0) AND Unicode-3.0
 url = "2"
+roxmltree = "0.21"      # MIT OR Apache-2.0: read-only XML tree; refuses any DTD by default (no XXE)
 idna = "1"               # UTS 46 / Punycode (RFC 3492)
 base64 = "0.22"
 # network (task 3.3): TLS is rustls with the ring provider + the OS verifier; never OpenSSL/native-tls.

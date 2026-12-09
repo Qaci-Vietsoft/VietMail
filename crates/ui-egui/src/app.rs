@@ -78,6 +78,8 @@ pub enum Tag {
     ServerOpened,
     FolderMade,
     Swept,
+    Invoices(MessageId),
+    InvoiceReport { path: std::path::PathBuf },
     Snoozed(AccountId),
     Forwarding(AccountId),
     QuickSteps(AccountId),
@@ -136,6 +138,7 @@ pub struct DesktopApp {
     open: Vec<MessageId>,
     views: HashMap<MessageId, Result<MessageView, String>>,
     files: HashMap<MessageId, Vec<AttachmentView>>,
+    invoices: HashMap<MessageId, Vec<vietmail_engine::EInvoiceView>>,
     selected_thread: Option<vietmail_core_types::ThreadId>,
     search: String,
     hits: Option<Vec<MessageRecord>>,
@@ -187,6 +190,7 @@ impl DesktopApp {
             open: Vec::new(),
             views: HashMap::new(),
             files: HashMap::new(),
+            invoices: HashMap::new(),
             selected_thread: None,
             search: String::new(),
             hits: None,
@@ -380,8 +384,16 @@ impl DesktopApp {
                 // The body is stored now: its files can be listed.
                 if let Some(account) = self.account {
                     self.query(Tag::Files(id), Query::Attachments { account, message: id });
+                    self.query(Tag::Invoices(id), Query::EInvoices { account, message: id });
                 }
             }
+            (Tag::Invoices(id), Done::Query(QueryResult::EInvoices { invoices })) => {
+                self.invoices.insert(id, invoices);
+            }
+            (Tag::InvoiceReport { path }, Done::Query(QueryResult::EInvoiceReport { text })) => match std::fs::write(&path, text) {
+                Ok(()) => self.toast(format!("Đã lưu bảng kê: {}", path.display()), false),
+                Err(e) => self.toast(format!("Không lưu được bảng kê: {e}"), true),
+            },
             (Tag::Files(id), Done::Query(QueryResult::Attachments { attachments })) => {
                 self.files.insert(id, attachments);
             }
@@ -748,6 +760,12 @@ impl DesktopApp {
                     self.changed(toast, None, Command::SetFocusOverride { account, sender, focus: Some(focus) });
                 }
             }
+            ReadIntent::ExportInvoices => {
+                let picked = rfd::FileDialog::new().set_title("Lưu bảng kê hóa đơn").set_file_name("bang-ke-hoa-don.csv").add_filter("CSV", &["csv"]).save_file();
+                if let Some(path) = picked {
+                    self.query(Tag::InvoiceReport { path }, Query::EInvoiceReport { account, messages: vec![message], format: vietmail_engine::ReportFormat::Csv });
+                }
+            }
             ReadIntent::QuickStep { name } => {
                 if let Some(mailbox) = self.mailbox {
                     let toast = format!("Đã chạy \"{name}\".");
@@ -885,6 +903,7 @@ impl DesktopApp {
             labels,
             shared,
             quick_steps: self.quick_steps.iter().map(|s| s.name.clone()).collect(),
+            invoices: self.invoices.get(&record.id).cloned().unwrap_or_default(),
         }
     }
 

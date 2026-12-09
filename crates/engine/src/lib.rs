@@ -42,9 +42,9 @@ mod threads;
 
 pub use api::{
     AccountStatus, AccountView, AttachmentView, CalendarReply, CalendarSync, CloudLink, Command, CommandResult, Conflict,
-    DomainEvent, Draft, DraftAttachment, DraftContent, DraftKind, DraftOrigin, EngineError, InvitationApproval,
+    DomainEvent, Draft, DraftAttachment, DraftContent, DraftKind, DraftOrigin, EInvoiceView, EngineError, InvitationApproval,
     InvitationView, MailboxView, MessageView, SnoozedView, OriginAction, Pkcs12Password, Query, QueryResult, ReadReceiptReport,
-    ReadReceiptRequest, ReportKind,
+    ReadReceiptRequest, ReportFormat, ReportKind,
     ReviewResolution, SecureProtocol, SecurityOptions, SecurityPolicy, SendSchedule, SignatureBlock, SignatureView,
     Signatures, SyncReport, TemplateFieldInfo, TemplateInfo, ThreadSort, ThreadView, UnsubscribeOption,
 };

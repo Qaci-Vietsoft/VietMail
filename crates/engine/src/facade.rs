@@ -295,6 +295,8 @@ impl Core {
             Query::SalutationCheck { account, draft } => self.query_salutation(account, draft),
             Query::MessageText { account, message } => self.query_message_text(account, message),
             Query::Attachments { account, message } => self.query_attachments(account, message),
+            Query::EInvoices { account, message } => self.query_einvoices(account, message),
+            Query::EInvoiceReport { account, messages, format } => self.query_einvoice_report(account, &messages, format),
             Query::Snoozed { account } => self.query_snoozed(account),
             Query::AutoReply { account } => self.query_auto_reply(account),
             Query::ForwardingAlerts { account } => self.query_forwarding_alerts(account),

@@ -10,6 +10,7 @@ mod address;
 mod calendar;
 mod capabilities;
 mod display;
+mod einvoice;
 mod error;
 mod filename;
 mod ids;
@@ -33,6 +34,7 @@ pub use error::{
     AttachmentBlockReason, CryptoAlgorithm, CryptoFeature, EntityKind, ErrorCode, InputField, IoKind, LimitKind,
     OAuthFailure, PlatformService, Protocol, RecipientKeyProblem, RequiredCapability, TlsFailureKind, UnsubscribeBlock,
 };
+pub use einvoice::{EInvoiceParty, EInvoiceSignatures, EInvoiceSummary};
 pub use filename::{DANGEROUS_EXTENSIONS, SafeFileName, dangerous_extension};
 pub use ids::{AccountId, DraftId, IdParseError, MailboxId, MessageId, OutboxItemId, PendingOpId, RuleId, ThreadId};
 pub use keyword::{Keyword, StatusWorkflowConfig};

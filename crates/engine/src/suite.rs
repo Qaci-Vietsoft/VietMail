@@ -18,8 +18,8 @@ use vietmail_model::{OrganizationDomains, check_external_sender};
 use vietmail_ports::{CalendarAction, CalendarHandoff, MessageRecord};
 
 use crate::api::{
-    AttachmentView, CalendarReply, CalendarSync, CommandResult, DraftKind, DraftOrigin, InvitationApproval,
-    InvitationView, OriginAction, QueryResult, SendSchedule,
+    AttachmentView, CalendarReply, CalendarSync, CommandResult, DraftKind, DraftOrigin, EInvoiceView, InvitationApproval,
+    InvitationView, OriginAction, QueryResult, ReportFormat, SendSchedule,
 };
 use crate::core::{Core, put_setting};
 use crate::messages::own_addresses;
@@ -235,6 +235,47 @@ impl Core {
             _ => Vec::new(),
         };
         Ok(QueryResult::Attachments { attachments })
+    }
+
+    /// The XML attachments of a message read as invoices. Encrypted or not yet downloaded
+    /// messages have none.
+    pub(crate) fn query_einvoices(&self, account: AccountId, message: MessageId) -> Result<QueryResult, ErrorCode> {
+        Ok(QueryResult::EInvoices { invoices: self.einvoices(account, message)? })
+    }
+
+    fn einvoices(&self, account: AccountId, message: MessageId) -> Result<Vec<EInvoiceView>, ErrorCode> {
+        let record = self.message(account, message)?;
+        let (Some(body), false) = (&record.body, record.encrypted) else { return Ok(Vec::new()) };
+        let raw = self.read_blob(account, body)?;
+        Ok(attached_files(&raw)
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| {
+                let name = a.filename.as_deref().unwrap_or("").to_ascii_lowercase();
+                name.ends_with(".xml") || a.content_type.ends_with("/xml")
+            })
+            .map(|(i, a)| {
+                let parsed = vietmail_model::parse_einvoice(&a.data);
+                EInvoiceView {
+                    index: u32::try_from(i).unwrap_or(u32::MAX),
+                    name: file_name(a),
+                    error: parsed.as_ref().err().cloned(),
+                    summary: parsed.ok(),
+                }
+            })
+            .collect())
+    }
+
+    pub(crate) fn query_einvoice_report(&self, account: AccountId, messages: &[MessageId], format: ReportFormat) -> Result<QueryResult, ErrorCode> {
+        let mut all = Vec::new();
+        for m in messages {
+            all.extend(self.einvoices(account, *m)?.into_iter().filter_map(|v| v.summary));
+        }
+        let text = match format {
+            ReportFormat::Csv => vietmail_model::einvoice_csv(&all),
+            ReportFormat::Json => serde_json::to_string_pretty(&all).map_err(|_| ErrorCode::StorageCorrupted)?,
+        };
+        Ok(QueryResult::EInvoiceReport { text })
     }
 
     /// Attachment `index` of a message: its sanitised name and content.

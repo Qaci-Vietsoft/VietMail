@@ -344,6 +344,8 @@ pub enum LimitKind {
     AttachmentSize,
     /// A calendar object over 1 MiB, more than 50 events or components nested too deep.
     CalendarSize,
+    /// An invoice XML file over 2 MiB, or elements nested more than 32 deep.
+    EInvoiceSize,
 }
 
 /// The kind of entity that was not found.
@@ -380,6 +382,8 @@ pub enum InputField {
     AutoReply,
     /// A Quick Step (name, action order) or a Sweep (sender, mode).
     QuickStep,
+    /// An XML file that is not a readable invoice (malformed, a DTD, missing required fields).
+    EInvoice,
     /// A URL to open (only `http`/`https` without embedded credentials).
     Url,
     /// An undo-send delay outside 5–30 s, or a send time in the past.

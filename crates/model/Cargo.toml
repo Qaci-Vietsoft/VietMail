@@ -13,6 +13,7 @@ vietmail-link.workspace = true
 vietmail-confusables.workspace = true
 serde.workspace = true
 unicode-normalization.workspace = true
+roxmltree.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

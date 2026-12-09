@@ -97,6 +97,8 @@ pub enum ReadIntent {
     /// Always show this sender in that tab of Hộp thư đến.
     FocusSender { focus: vietmail_model::Focus },
     QuickStep { name: String },
+    /// Save the summary table of this message's invoices (CSV).
+    ExportInvoices,
 }
 
 /// The wake times offered by the "Tạm ẩn" menu.
@@ -153,6 +155,8 @@ pub struct ReadContext {
     pub shared: bool,
     /// Names of the account's Quick Steps.
     pub quick_steps: Vec<String>,
+    /// The XML attachments read as invoices.
+    pub invoices: Vec<vietmail_engine::EInvoiceView>,
 }
 
 const DANGER: Color32 = Color32::from_rgb(190, 40, 40);
@@ -365,6 +369,12 @@ pub fn message(
                     }
                 });
             }
+            for inv in &context.invoices {
+                invoice_card(ui, inv);
+            }
+            if context.invoices.iter().any(|i| i.summary.is_some()) && ui.small_button("Xuất bảng kê hóa đơn (CSV)").clicked() {
+                ask(ReadIntent::ExportInvoices);
+            }
             if let Some(files) = files.filter(|f| !f.is_empty()) {
                 for file in files {
                     file_row(ui, file, &mut ask);
@@ -459,6 +469,34 @@ fn rsvp_word(r: RsvpResponse) -> &'static str {
         RsvpResponse::Tentative => "dự định tham dự",
         RsvpResponse::Declined => "từ chối",
     }
+}
+
+/// An e-invoice read from an XML attachment. The signature is checked for shape only.
+fn invoice_card(ui: &mut Ui, inv: &vietmail_engine::EInvoiceView) {
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        let Some(s) = &inv.summary else {
+            ui.colored_label(CAUTION, format!("🧾 {}: không đọc được như hóa đơn điện tử (tệp hỏng hoặc có khai báo DTD bị chặn).", inv.name));
+            return;
+        };
+        ui.label(RichText::new(format!("🧾 Hóa đơn {} số {} — ngày {}", s.series, s.number, s.issued_on)).strong());
+        let party = |p: &vietmail_core_types::EInvoiceParty| match &p.tax_code {
+            Some(mst) => format!("{} (MST {mst})", p.name),
+            None => p.name.clone(),
+        };
+        ui.label(format!("Bán: {}", party(&s.seller)));
+        ui.label(format!("Mua: {}", party(&s.buyer)));
+        ui.label(format!("Tổng thanh toán: {} {}", s.total, s.currency.as_deref().unwrap_or("")));
+        if let Some(code) = &s.tax_authority_code {
+            ui.label(RichText::new(format!("Mã CQT: {code}")).weak());
+        }
+        let sig = &s.signatures;
+        let (color, text) = match (sig.seller_signed, sig.well_formed) {
+            (true, true) => (Color32::from_rgb(30, 120, 60), "Có chữ ký số của người bán (đúng cấu trúc, chưa xác minh chứng thư)."),
+            (true, false) => (DANGER, "Khối chữ ký số không đúng cấu trúc."),
+            (false, _) => (CAUTION, "Không có chữ ký số của người bán."),
+        };
+        ui.colored_label(color, text);
+    });
 }
 
 /// One attached file: its name and size, why it is blocked, or how to save / open it.

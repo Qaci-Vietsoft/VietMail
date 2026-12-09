@@ -320,6 +320,8 @@ impl Core {
             .collect();
         let blocks = render_message(&shown, &[], &options)?;
         let Assessment { warnings, auth_warnings, unsubscribe } = self.assess(account, &record, &raw, &blocks)?;
+        let suspicious = !warnings.is_empty() || !auth_warnings.is_empty();
+        let invitation = self.invitation(account, &record, &raw, suspicious)?;
 
         // Keys learned from this message: certificates of intact S/MIME signatures, OpenPGP keys
         // attached to it (always `Unverified`).
@@ -352,6 +354,7 @@ impl Core {
             warnings,
             auth_warnings,
             unsubscribe,
+            invitation,
         }) })
     }
 

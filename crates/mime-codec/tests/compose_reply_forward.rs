@@ -6,8 +6,8 @@
 
 use vietmail_core_types::{EmailAddress, UtcTimestamp};
 use vietmail_mime_codec::{
-    Attachment, Body, ForwardMode, InlineImage, OutgoingMessage, ParseLimits, ParsedMessage, ReplyMode, build,
-    forward_seed, parse, reply_seed,
+    Attachment, Body, CalendarBody, ForwardMode, InlineImage, OutgoingMessage, ParseLimits, ParsedMessage, ReplyMode,
+    build, calendar_parts, forward_seed, parse, reply_seed,
 };
 
 fn p(raw: &[u8]) -> ParsedMessage {
@@ -37,6 +37,7 @@ fn outgoing(body: Body) -> OutgoingMessage {
         inline_images: vec![],
         attachments: vec![],
         forwarded_message: None,
+        calendar: None,
     }
 }
 
@@ -240,4 +241,37 @@ fn oversized_and_empty_input_are_refused_without_panicking() {
     let limits = ParseLimits { max_message_bytes: 10, ..ParseLimits::default() };
     assert!(parse(ORIGINAL.as_bytes(), &limits).is_err());
     let _ = parse(b"", &ParseLimits::default());
+}
+
+const ICS: &str = "BEGIN:VCALENDAR\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\nUID:u-1\r\nSUMMARY:Họp\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+
+#[test]
+fn rsvp_reply_travels_as_a_text_calendar_alternative() {
+    let mut msg = outgoing(Body::Plain { text: "Đã chấp nhận".into() });
+    msg.calendar = Some(CalendarBody { method: "REPLY\r\nX-Evil: 1".into(), text: ICS.into() });
+    let raw = build(&msg).unwrap();
+    let text = String::from_utf8(raw.clone()).unwrap();
+    assert!(text.contains("multipart/alternative"), "{text}");
+    assert!(text.contains("text/calendar; method=REPLYX-Evil1; charset=utf-8") || text.contains("method=\"REPLYX-Evil1\""), "{text}");
+    assert!(!text.lines().any(|l| l.starts_with("X-Evil")));
+    let parts = calendar_parts(&raw, &ParseLimits::default());
+    assert_eq!(parts.len(), 1);
+    assert_eq!(String::from_utf8(parts[0].clone()).unwrap().replace("\r\n", "\n"), ICS.replace("\r\n", "\n"));
+    assert_eq!(p(&raw).text_body.as_deref(), Some("Đã chấp nhận"));
+}
+
+#[test]
+fn calendar_parts_skip_attached_messages_and_find_ics_files() {
+    let mut inner = outgoing(Body::Plain { text: "inner".into() });
+    inner.calendar = Some(CalendarBody { method: "REQUEST".into(), text: ICS.into() });
+    let inner_raw = build(&inner).unwrap();
+    let mut outer = outgoing(Body::Plain { text: "outer".into() });
+    outer.forwarded_message = Some(inner_raw);
+    assert!(calendar_parts(&build(&outer).unwrap(), &ParseLimits::default()).is_empty());
+
+    outer.attachments =
+        vec![Attachment { filename: "moi_hop.ics".into(), content_type: "application/octet-stream".into(), data: ICS.as_bytes().to_vec() }];
+    let parts = calendar_parts(&build(&outer).unwrap(), &ParseLimits::default());
+    assert_eq!(parts, vec![ICS.as_bytes().to_vec()]);
+    assert!(calendar_parts(b"garbage", &ParseLimits { max_message_bytes: 3, ..ParseLimits::default() }).is_empty());
 }

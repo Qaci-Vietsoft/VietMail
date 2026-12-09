@@ -13,5 +13,5 @@ mod archive;
 mod attachment;
 mod host;
 
-pub use attachment::{ContentKind, classify_attachment, ensure_safe_to_open, sniff};
+pub use attachment::{ContentKind, classify_attachment, ensure_safe_to_open, sniff, suite_app_to_open};
 pub use host::{domain_to_ascii, domain_to_unicode, same_site, shown_url_host, url_host};

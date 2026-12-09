@@ -5338,6 +5338,7 @@ name = "vietmail-engine"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "pgp",
  "rsa",
  "serde",
@@ -5347,6 +5348,7 @@ dependencies = [
  "tokio",
  "vietmail-core-types",
  "vietmail-html-blocks",
+ "vietmail-link",
  "vietmail-mime-codec",
  "vietmail-model",
  "vietmail-openpgp",

@@ -50,6 +50,9 @@ impl EngineFacade {
             spell_checker: deps.spell_checker,
             cloud_uploader: deps.cloud_uploader,
             print_service: deps.print_service,
+            calendar_bridge: deps.calendar_bridge,
+            suite_launcher: deps.suite_launcher,
+            attachment_writer: deps.attachment_writer,
             config,
             events,
             accounts: Mutex::new(HashMap::new()),
@@ -199,6 +202,16 @@ impl Core {
             Command::ArchiveMessage { account, message } => self.cmd_archive(account, message).await,
             Command::ReportMessage { account, message, kind } => self.cmd_report(account, message, kind),
             Command::Unsubscribe { account, message } => self.cmd_unsubscribe(account, message).await,
+            Command::RespondToInvitation { account, message, response } => {
+                let r = self.cmd_respond_to_invitation(account, message, response).await?;
+                self.kick(account);
+                Ok(r)
+            }
+            Command::RemoveCancelledEvent { account, message } => self.cmd_remove_cancelled_event(account, message).await,
+            Command::SaveAttachment { account, message, index, dir } => {
+                self.cmd_save_attachment(account, message, index, &dir).await
+            }
+            Command::OpenAttachment { account, message, index } => self.cmd_open_attachment(account, message, index).await,
         }
     }
 
@@ -263,6 +276,7 @@ impl Core {
             Query::SpellCheck { account, draft } => self.query_spell_check(account, draft),
             Query::SalutationCheck { account, draft } => self.query_salutation(account, draft),
             Query::MessageText { account, message } => self.query_message_text(account, message),
+            Query::Attachments { account, message } => self.query_attachments(account, message),
         }
     }
 }

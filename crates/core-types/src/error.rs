@@ -208,6 +208,14 @@ pub enum RequiredCapability {
     /// No print service (the OS print spooler adapter) was wired into the engine; exporting
     /// the static print document still works.
     PrintService,
+    /// No `VietCalendar` bridge was wired into the engine (the RSVP reply is still sent).
+    CalendarBridge,
+    /// No launcher for the VietSoft Suite applications was wired into the engine.
+    SuiteAppLauncher,
+    /// The VietSoft Suite application for this file is not installed.
+    SuiteApp { app: crate::SuiteApp },
+    /// No attachment file writer (saving with Mark-of-the-Web) was wired into the engine.
+    AttachmentWriter,
 }
 
 /// Why an OAuth sign-in failed.
@@ -242,6 +250,8 @@ pub enum PlatformService {
     GpgAgent,
     /// The print spooler.
     Printing,
+    /// Starting a VietSoft Suite application.
+    SuiteApp,
 }
 
 /// Why an attachment is blocked.
@@ -260,6 +270,11 @@ pub enum AttachmentBlockReason {
     /// A password-protected archive (ZIP, RAR, 7z): its content cannot be scanned, a common
     /// way to slip malware past antivirus.
     PasswordProtectedArchive,
+    /// An office document carries VBA macros (`vbaProject.bin`) whatever its extension says.
+    MacroContent,
+    /// The content's magic bytes do not match the extension (a `.pdf` that is not a PDF, a
+    /// `.docx` that is not a ZIP package).
+    ContentMismatch { extension: String },
 }
 
 /// Why unsubscribing from a message is refused.
@@ -325,6 +340,8 @@ pub enum LimitKind {
     SecretSize,
     /// A file larger than the account's cloud upload limit.
     AttachmentSize,
+    /// A calendar object over 1 MiB, more than 50 events or components nested too deep.
+    CalendarSize,
 }
 
 /// The kind of entity that was not found.
@@ -365,6 +382,10 @@ pub enum InputField {
     Password,
     /// An account's server settings: host, port, JMAP session URL (HTTPS only), user name.
     Server,
+    /// A calendar object (no invitation in the message, malformed iCalendar, no organiser).
+    Calendar,
+    /// An attachment index that names no file of the message, or a file with no Suite app.
+    Attachment,
 }
 
 #[cfg(test)]

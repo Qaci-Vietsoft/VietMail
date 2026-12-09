@@ -162,6 +162,10 @@ impl Core {
             inline_images: Vec::new(),
             attachments,
             forwarded_message: forwarded,
+            calendar: draft
+                .calendar_reply
+                .as_ref()
+                .map(|c| vietmail_mime_codec::CalendarBody { method: c.method.clone(), text: c.text.clone() }),
         })
     }
 
@@ -246,7 +250,7 @@ impl Core {
     }
 
     /// The raw bytes of a stored message, downloading them if only metadata is kept.
-    async fn raw_message(&self, account: AccountId, message: MessageId) -> Result<Vec<u8>, ErrorCode> {
+    pub(crate) async fn raw_message(&self, account: AccountId, message: MessageId) -> Result<Vec<u8>, ErrorCode> {
         match self.cmd_load_body(account, message).await? {
             CommandResult::Body { raw } => Ok(raw),
             _ => Err(ErrorCode::NotFound { entity: EntityKind::Message }),
@@ -275,6 +279,7 @@ impl Core {
             conflict_copy: false,
             updated_at: self.now(),
             created_by_agent: by_agent,
+            calendar_reply: None,
         };
         match kind {
             DraftKind::New => {}
@@ -596,6 +601,7 @@ impl Core {
             conflict_copy: false,
             updated_at: self.now(),
             created_by_agent: false,
+            calendar_reply: None,
         };
         let raw = self.build_draft(&draft)?;
         let mut record = local_record(std::iter::once(templates.id).collect(), self.now());

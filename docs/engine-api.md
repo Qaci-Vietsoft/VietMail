@@ -57,6 +57,8 @@ Thao tác trên thư được ghi cục bộ trước và đưa vào hàng đợ
 | Soạn | `put_attachment`, `create_draft`, `create_agent_draft`, `update_draft`, `change_draft_from`, `discard_draft`, `set_signatures`, `save_template`, `convert_attachments_to_links` | `attachment` / `draft` / `signatures_saved` |
 | Gửi | `send {schedule, acknowledge_no_attachment}`, `undo_send`, `cancel_scheduled`, `retry_send`, `resolve_review`, `process_outbox` | `outbox` / `draft` / `done` |
 | Bảo mật | `import_pkcs12`, `set_pgp_identity`, `import_public_key`, `confirm_key_fingerprint`, `allow_remote_images`, `set_security_policy` | `certificate` / `keys` / `done` |
+| Lịch họp | `respond_to_invitation {response: accepted\|tentative\|declined}`, `remove_cancelled_event` | `invitation_answered {item, calendar: synced\|failed\|missing}` / `done` |
+| Tệp đính kèm | `save_attachment {index, dir}`, `open_attachment {index}` | `saved_file {path}` / `opened_file {app, path}` |
 
 Quy tắc Frontend phải tôn trọng:
 - **Gửi**: `send` trả `possible_missing_attachment {matched_phrase}` khi nội dung nhắc tới tệp đính kèm mà chưa đính; hỏi người dùng rồi gửi lại với `acknowledge_no_attachment: true`. Hoàn tác gửi: `undo_window` 5–30 s rồi `undo_send`.
@@ -64,6 +66,8 @@ Quy tắc Frontend phải tôn trọng:
 - **Bản nháp của agent**: `create_agent_draft` đặt `Draft.created_by_agent = true`; cờ giữ nguyên qua `update_draft` cho tới khi gửi. UI phải đánh dấu rõ các bản nháp này. Chỉ người dùng bấm Gửi.
 - **Ảnh từ xa**: không bao giờ tự tải. `ImageState::remote_allowed` chỉ xuất hiện khi người dùng cho phép người gửi (`allow_remote_images`), và không bao giờ cho thư trong `Junk` hay thư có phần đã giải mã.
 - **Xung đột**: `conflict` / `ConflictDetected` nghĩa là không có gì bị ghi đè; hiển thị và để người dùng chọn.
+- **Lời mời họp**: `MessageView.invitation` (chỉ thư không mã hóa) có `method` (`request`/`cancel`), `event` (giờ đã quy đổi trong `start.utc` khi biết múi giờ), `approval: trusted|pending_approval`, `my_status`, `answered`, `can_respond`. Không gì được đưa vào `VietCalendar` khi thư tới; chỉ khi người dùng bấm trả lời (`respond_to_invitation`) hoặc xóa cuộc họp đã hủy. Lời mời `pending_approval` (người lạ, hoặc thư có cảnh báo) phải hiện cảnh báo rõ. Phản hồi iMIP `METHOD:REPLY` luôn được gửi qua Outbox kể cả khi `calendar` là `missing`/`failed`. `.ics` hỏng hoặc > 1 MiB / > 50 sự kiện: không có `invitation`, thư vẫn hiển thị.
+- **Mở tệp Office**: `open_attachment` kiểm tra tệp nguy hiểm, macro (`vbaProject.bin`, ODF `Basic/`) và magic bytes (`content_mismatch`), ghi bản sao kèm Mark-of-the-Web vào thư mục cách ly rồi mới gọi `SuiteAppLauncher`. Ứng dụng chưa cài → `capability_missing {suite_app {app}}`; không bao giờ mở qua shell hay liên kết tệp của hệ điều hành.
 
 ## 4. Query (chỉ đọc)
 
@@ -81,6 +85,7 @@ Quy tắc Frontend phải tôn trọng:
 | `spell_check {account, draft}` | `spell_check {subject, body}` | `capability_missing {spell_checker}` khi chưa có `vs-proof-vi` |
 | `salutation_check {account, draft}` | `salutation {missing}` | |
 | `message_text {account, message}` | `message_text {text}` | Văn bản sạch, **không giải mã**; `null` nếu thư có bất kỳ phần mã hóa nào. Dành cho agent / AI |
+| `attachments {account, message}` | `attachments` (`AttachmentView`: `index`, `name`, `size`, `content_type`, `blocked`, `suite_app`) | Rỗng khi chưa tải thân thư hoặc thư mã hóa. `suite_app` chỉ có khi tệp an toàn và đúng định dạng |
 
 ## 5. DomainEvent
 
@@ -94,7 +99,7 @@ Quy tắc Frontend phải tôn trọng:
 Mã không phụ thuộc ngôn ngữ; Frontend tự dịch. Nhóm chính:
 - Lưu trữ: `storage_corrupted`, `storage_format_unsupported`, `store_locked` (thư mục dữ liệu đang được tiến trình khác giữ), `storage_io`.
 - Mạng / xác thực: `tls_handshake_failed`, `starttls_refused`, `auth_required`, `network_unavailable`, `oauth_failed`, `smtp_auth_disabled_by_tenant`, `server_rejected`, `server_temporarily_unavailable`, `protocol_violation`.
-- Năng lực: `capability_missing {capability}` (`sieve`, `delayed_send`, `spell_checker`, `cloud_upload`, `print_service`, …), `platform_failure {service}`.
+- Năng lực: `capability_missing {capability}` (`sieve`, `delayed_send`, `spell_checker`, `cloud_upload`, `print_service`, `calendar_bridge`, `suite_app_launcher`, `suite_app {app}`, `attachment_writer`, …), `platform_failure {service}`.
 - Chính sách: `permission_denied {mailbox}`, `system_folder_protected`, `dangerous_attachment_blocked`, `unsubscribe_unavailable`, `possible_missing_attachment`, `agent_not_allowed`.
 - Mật mã: `crypto_*` (thuật toán yếu, thiếu MDC, không có khóa giải mã, khóa người nhận…).
 - Chung: `limit_exceeded {limit}`, `invalid_transition`, `not_found {entity}`, `invalid_input {field}`, `engine_shut_down`.
@@ -160,3 +165,5 @@ Hàng rào an toàn (kiểm thử trong `apps/vietmail-mcp/src/tests.rs`):
 ## 10. Composition root (`crates/host`)
 
 `Host::open(HostOptions)` mở kho, dựng engine, nối mọi tài khoản trong `servers.json`; `add_account` lưu mật khẩu vào `SecretStore`, ghi cấu hình rồi kết nối (lỗi thì không giữ lại gì); `remove_account` xóa bí mật và cấu hình. `HostOptions::windows(data_dir, background)` chọn Credential Manager, CNG/CryptoAPI và `gpg-agent` (nếu Gpg4win đang chạy). Frontend desktop nên dùng cùng `Host` để không lặp phần nối.
+
+Bộ VietSoft Suite: `suite-apps.json` cạnh kho dữ liệu ánh xạ ứng dụng → đường dẫn tuyệt đối tới `.exe` (`{"viet_word": "C:\\…\\VietWord.exe", "viet_cell": …, "viet_slide": …, "viet_pdf": …}`), do bộ cài VietSoft ghi; thiếu mục hoặc tệp không tồn tại = chưa cài. Tệp mở bằng ứng dụng Suite được chép (kèm `Zone.Identifier`, `ZoneId=3`) vào `open-attachments/` trong thư mục dữ liệu. Chưa có cầu nối `VietCalendar` (hợp đồng thuộc spike 0.5): phản hồi lời mời vẫn gửi, `calendar` trả `missing`.

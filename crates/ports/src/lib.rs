@@ -36,6 +36,7 @@ pub use store::{
     PendingOp, PendingOpKind, StoreMutation, SyncCursor, SyncScope,
 };
 pub use system::{
-    AttachmentFileWriter, BrowserLauncher, Clock, Notification, NotificationKind, Notifier, PrintService, SystemClock,
+    AttachmentFileWriter, BrowserLauncher, CalendarAction, CalendarBridge, CalendarHandoff, Clock, Notification,
+    NotificationKind, Notifier, PrintService, SuiteAppLauncher, SystemClock,
 };
 pub use web::UnsubscribeClient;

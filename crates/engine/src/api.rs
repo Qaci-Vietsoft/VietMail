@@ -4,12 +4,13 @@
 //! text). A frontend (CLI, egui, a future unified UI over IPC) consumes these unchanged.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use vietmail_core_types::{
-    AccountId, AccountRecord, AuthWarning, DisplayBlock, DraftId, EmailAddress, ErrorCode, Keyword, MailboxId,
-    MessageId, OutboxItemId, OutboxState, PendingOpId, PhishingWarning, PrintDocument, SafeFileName, SignatureReport,
-    ThreadId, UtcTimestamp,
+    AccountId, AccountRecord, AttachmentBlockReason, AuthWarning, CalendarEvent, DisplayBlock, DraftId, EmailAddress,
+    ErrorCode, ItipMethod, Keyword, MailboxId, MessageId, OutboxItemId, OutboxState, PartStat, PendingOpId,
+    PhishingWarning, PrintDocument, RsvpResponse, SafeFileName, SignatureReport, SuiteApp, ThreadId, UtcTimestamp,
 };
 use vietmail_model::{Rule, SalutationPart};
 use vietmail_ports::{
@@ -139,6 +140,25 @@ pub enum Command {
     AllowRemoteImages { account: AccountId, sender: String, allow: bool },
     /// The account's sender-checking settings.
     SetSecurityPolicy { account: AccountId, policy: SecurityPolicy },
+
+    // ---- VietSoft Suite (suite-integrations) ---------------------------------------------
+    /// Answers the meeting invitation (`METHOD:REQUEST`) of a message: an iMIP `METHOD:REPLY`
+    /// to the organiser goes out through the outbox at once, then the event goes to
+    /// `VietCalendar` ([`CommandResult::InvitationAnswered`]). Nothing reaches the calendar
+    /// without this explicit answer. `invalid_input { calendar }` when the message holds no
+    /// answerable invitation.
+    RespondToInvitation { account: AccountId, message: MessageId, response: RsvpResponse },
+    /// The organiser cancelled (`METHOD:CANCEL`): the user removes the event from `VietCalendar`.
+    /// `capability_missing { calendar_bridge }` without the bridge.
+    RemoveCancelledEvent { account: AccountId, message: MessageId },
+    /// Saves attachment `index` ([`Query::Attachments`]) into `dir`, with Mark-of-the-Web, never
+    /// overwriting a file ([`CommandResult::SavedFile`]).
+    SaveAttachment { account: AccountId, message: MessageId, index: u32, dir: PathBuf },
+    /// Opens an office attachment in its VietSoft Suite application: dangerous-file checks,
+    /// macro and magic-byte checks, a copy with Mark-of-the-Web in the quarantined open folder,
+    /// then the launcher ([`CommandResult::OpenedFile`]). `capability_missing { suite_app }` when
+    /// the application is not installed; never a shell or a file association.
+    OpenAttachment { account: AccountId, message: MessageId, index: u32 },
 }
 
 /// What a one-button report says about a message.
@@ -230,6 +250,72 @@ pub enum CommandResult {
     /// A message ready to print: the document and its static page (Vietnamese labels; a
     /// frontend in another language calls `vietmail_html_blocks::print_html` on the document).
     Print { document: Box<PrintDocument>, html: String },
+    /// The RSVP reply is in the outbox; what became of the `VietCalendar` hand-off.
+    InvitationAnswered { item: Box<OutboxItem>, calendar: CalendarSync },
+    /// An attachment written to disk (with Mark-of-the-Web).
+    SavedFile { path: PathBuf },
+    /// An attachment handed to its Suite application.
+    OpenedFile { app: SuiteApp, path: PathBuf },
+}
+
+/// What became of handing an answered invitation to `VietCalendar`. The reply is sent whatever
+/// happens here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum CalendarSync {
+    Synced,
+    Failed { error: ErrorCode },
+    /// No `VietCalendar` bridge in this installation.
+    Missing,
+}
+
+/// Whether an invitation comes from someone the user deals with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InvitationApproval {
+    /// The organiser is someone the user wrote to, or inside the organisation with no warning.
+    Trusted,
+    /// From a stranger: shown with a warning, and only an explicit answer touches the calendar.
+    PendingApproval,
+}
+
+/// A meeting invitation (or its cancellation) found in a message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvitationView {
+    pub method: ItipMethod,
+    pub event: CalendarEvent,
+    pub approval: InvitationApproval,
+    /// The account's attendee status as the organiser wrote it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub my_status: Option<PartStat>,
+    /// The answer the user already sent from this client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered: Option<RsvpResponse>,
+    /// A `REQUEST` with an organiser who is not the user: [`Command::RespondToInvitation`] works.
+    pub can_respond: bool,
+}
+
+/// A file attached to a stored message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentView {
+    /// The handle for [`Command::SaveAttachment`] / [`Command::OpenAttachment`].
+    pub index: u32,
+    pub name: SafeFileName,
+    pub size: u64,
+    pub content_type: String,
+    /// Why opening it directly is refused, if it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<AttachmentBlockReason>,
+    /// The Suite application that opens it (only when not blocked and its content matches).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suite_app: Option<SuiteApp>,
+}
+
+/// An iCalendar object a draft carries beside its body (the engine's RSVP replies only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarReply {
+    pub method: String,
+    pub text: String,
 }
 
 /// The secure-mail protocol of a message or a draft.
@@ -279,6 +365,10 @@ pub struct MessageView {
     /// the message offers no usable option. Showing it does nothing until
     /// [`Command::Unsubscribe`].
     pub unsubscribe: Option<UnsubscribeOption>,
+    /// The meeting invitation of an unencrypted message (a malformed or oversize `.ics` is
+    /// ignored: the message still displays).
+    #[serde(default)]
+    pub invitation: Option<InvitationView>,
 }
 
 /// A read-only request.
@@ -319,6 +409,9 @@ pub enum Query {
     /// anywhere (the clear parts around it included) or its body is not downloaded. For agents
     /// and AI, which must never see confidential mail.
     MessageText { account: AccountId, message: MessageId },
+    /// The files attached to a stored message, with what opening each would do. Empty when its
+    /// body is not downloaded or the message is encrypted.
+    Attachments { account: AccountId, message: MessageId },
 }
 
 /// A built-in template, for the template picker.
@@ -395,6 +488,7 @@ pub enum QueryResult {
     SpellCheck { subject: Vec<SpellDiagnostic>, body: Vec<SpellDiagnostic> },
     Salutation { missing: Vec<SalutationPart> },
     MessageText { text: Option<String> },
+    Attachments { attachments: Vec<AttachmentView> },
 }
 
 /// One account with its live status.
@@ -567,6 +661,9 @@ pub struct Draft {
     /// Written by an outside agent ([`Command::CreateAgentDraft`]); edits keep the mark.
     #[serde(default)]
     pub created_by_agent: bool,
+    /// An RSVP reply's calendar part (set by the engine only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calendar_reply: Option<Box<CalendarReply>>,
 }
 
 /// When to send.

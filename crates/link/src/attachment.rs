@@ -1,7 +1,9 @@
 //! Whether an attachment may be opened directly: name, magic bytes, ZIP entries, and the
 //! encryption of archives.
 
-use vietmail_core_types::{AttachmentBlockReason, ErrorCode, SafeFileName, dangerous_extension};
+use vietmail_core_types::{
+    AttachmentBlockReason, ErrorCode, InputField, SafeFileName, SuiteApp, dangerous_extension, suite_app_for,
+};
 
 use crate::archive::{self, ArchiveFormat, read_u16};
 
@@ -118,7 +120,9 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 /// Checks, in order: the dangerous extension of the sanitised name (a decoy extension in front
 /// makes it [`AttachmentBlockReason::DoubleExtension`]), active content by magic bytes, the
 /// entry names of a ZIP archive (central directory and local headers; nested archives are not
-/// decompressed), then the encryption of a ZIP, RAR or 7z archive
+/// decompressed) for executables and for macros ([`AttachmentBlockReason::MacroContent`]: a
+/// `vbaProject.bin` part of an OOXML file, a `Basic/` library of an ODF file, whatever the
+/// extension says), then the encryption of a ZIP, RAR or 7z archive
 /// ([`AttachmentBlockReason::PasswordProtectedArchive`]).
 #[must_use]
 pub fn classify_attachment(name: &str, bytes: &[u8]) -> Option<AttachmentBlockReason> {
@@ -145,6 +149,9 @@ pub fn classify_attachment(name: &str, bytes: &[u8]) -> Option<AttachmentBlockRe
         if executable.is_some() {
             return executable;
         }
+        if zip_entry_names(bytes).iter().any(|entry| is_macro_entry(entry)) {
+            return Some(AttachmentBlockReason::MacroContent);
+        }
     }
     ArchiveFormat::sniff(bytes)
         .filter(|format| archive::is_encrypted(*format, bytes))
@@ -160,6 +167,31 @@ pub fn ensure_safe_to_open(name: &str, bytes: &[u8]) -> Result<(), ErrorCode> {
         Some(reason) => Err(ErrorCode::DangerousAttachmentBlocked { reason }),
         None => Ok(()),
     }
+}
+
+/// The VietSoft Suite application that may open `name` directly: [`ensure_safe_to_open`], then
+/// the content must be what the extension promises (OOXML/ODF are ZIP packages, PDF starts with
+/// `%PDF-`).
+///
+/// # Errors
+/// [`ErrorCode::DangerousAttachmentBlocked`] (`content_mismatch` for a wrong magic number);
+/// `invalid_input{attachment}` when no Suite application opens this kind of file.
+pub fn suite_app_to_open(name: &str, bytes: &[u8]) -> Result<SuiteApp, ErrorCode> {
+    ensure_safe_to_open(name, bytes)?;
+    let safe = SafeFileName::sanitize(name);
+    let app = suite_app_for(safe.as_str()).ok_or(ErrorCode::InvalidInput { field: InputField::Attachment })?;
+    let expected = if app == SuiteApp::VietPdf { ContentKind::Pdf } else { ContentKind::Zip };
+    if sniff(bytes) != expected {
+        let extension = safe.as_str().rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+        return Err(ErrorCode::DangerousAttachmentBlocked { reason: AttachmentBlockReason::ContentMismatch { extension } });
+    }
+    Ok(app)
+}
+
+/// A macro project inside an office package: OOXML `vbaProject.bin` (any folder), ODF `Basic/`.
+fn is_macro_entry(entry: &[u8]) -> bool {
+    let name = entry.to_ascii_lowercase();
+    name.ends_with(b"vbaproject.bin") || name.starts_with(b"basic/")
 }
 
 /// `hoa_don.pdf.exe`: a short extension sits in front of the final one.
@@ -231,6 +263,32 @@ mod tests {
         z.extend_from_slice(&u32::try_from(cd).unwrap().to_le_bytes());
         z.extend_from_slice(&[0, 0]);
         z
+    }
+
+    #[test]
+    fn office_files_open_in_their_suite_app_only_when_the_content_matches() {
+        assert_eq!(suite_app_to_open("hop_dong.docx", &zip_with("word/document.xml")), Ok(SuiteApp::VietWord));
+        assert_eq!(suite_app_to_open("huong_dan.pdf", b"%PDF-1.7\n"), Ok(SuiteApp::VietPdf));
+        assert_eq!(suite_app_to_open("so_lieu.ods", &zip_with("content.xml")), Ok(SuiteApp::VietCell));
+        let mismatch = |ext: &str| {
+            Err(ErrorCode::DangerousAttachmentBlocked {
+                reason: AttachmentBlockReason::ContentMismatch { extension: ext.into() },
+            })
+        };
+        assert_eq!(suite_app_to_open("huong_dan.pdf", &zip_with("word/document.xml")), mismatch("pdf"));
+        assert_eq!(suite_app_to_open("hop_dong.docx", b"%PDF-1.7"), mismatch("docx"));
+        assert_eq!(suite_app_to_open("hop_dong.DOCX", b"{\\rtf1"), mismatch("docx"));
+        let macro_blocked = Err(ErrorCode::DangerousAttachmentBlocked { reason: AttachmentBlockReason::MacroContent });
+        assert_eq!(suite_app_to_open("hop_dong.docx", &zip_with("word/vbaProject.bin")), macro_blocked);
+        assert_eq!(suite_app_to_open("bang.ods", &zip_with("Basic/Standard/Module1.xml")), macro_blocked);
+        assert!(matches!(
+            suite_app_to_open("bao_cao.docm", &zip_with("word/document.xml")),
+            Err(ErrorCode::DangerousAttachmentBlocked { reason: AttachmentBlockReason::DangerousExtension { .. } })
+        ));
+        assert_eq!(
+            suite_app_to_open("anh.png", b"\x89PNG\r\n\x1A\n"),
+            Err(ErrorCode::InvalidInput { field: InputField::Attachment })
+        );
     }
 
     #[test]

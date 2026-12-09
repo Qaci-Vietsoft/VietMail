@@ -1,7 +1,7 @@
 //! Vietnamese wording of the engine's structured values (errors, warnings, dates). The engine
 //! speaks codes; only the frontend chooses words.
 
-use vietmail_core_types::{AttachmentBlockReason, AuthWarning, ErrorCode, PhishingWarning, UtcTimestamp};
+use vietmail_core_types::{AttachmentBlockReason, AuthWarning, CalendarTime, ErrorCode, PhishingWarning, UtcTimestamp};
 
 /// Vietnam has one time zone without daylight saving (UTC+7). The demo shows every date in it.
 pub const ICT_OFFSET_MINUTES: i64 = 7 * 60;
@@ -26,6 +26,39 @@ pub fn short_date(at: UtcTimestamp, now: UtcTimestamp) -> String {
     }
 }
 
+/// When a meeting starts and ends, in Vietnam time when the instant is known: `10/12/2026
+/// 14:00 – 15:00`. All-day dates say so; a time whose zone is unknown keeps the sender's wall
+/// clock and names the zone.
+#[must_use]
+pub fn event_span(start: &CalendarTime, end: Option<&CalendarTime>) -> String {
+    let day = |t: &CalendarTime| match t.utc {
+        Some(at) => {
+            let c = at.saturating_add_millis(ICT_OFFSET_MINUTES * 60_000).to_civil();
+            (c.year, c.month, c.day, c.hour, c.minute)
+        }
+        None => (t.year, t.month, t.day, t.hour, t.minute),
+    };
+    let (y, mo, d, h, mi) = day(start);
+    if start.date_only {
+        return format!("{d:02}/{mo:02}/{y} (cả ngày)");
+    }
+    let mut out = format!("{d:02}/{mo:02}/{y} {h:02}:{mi:02}");
+    if let Some(end) = end.filter(|e| !e.date_only) {
+        let (ey, emo, ed, eh, emi) = day(end);
+        if (ey, emo, ed) == (y, mo, d) {
+            out.push_str(&format!(" – {eh:02}:{emi:02}"));
+        } else {
+            out.push_str(&format!(" – {ed:02}/{emo:02}/{ey} {eh:02}:{emi:02}"));
+        }
+    }
+    match (&start.utc, &start.tzid) {
+        (Some(_), _) => out.push_str(" (giờ Việt Nam)"),
+        (None, Some(zone)) => out.push_str(&format!(" (giờ {zone}, chưa quy đổi)")),
+        (None, None) => out.push_str(" (giờ địa phương)"),
+    }
+    out
+}
+
 /// The user-facing sentence for an engine error.
 #[must_use]
 pub fn error(e: &ErrorCode) -> String {
@@ -36,6 +69,12 @@ pub fn error(e: &ErrorCode) -> String {
         ErrorCode::TlsHandshakeFailed { .. } => "Kết nối bảo mật TLS thất bại.".into(),
         ErrorCode::StarttlsRefused => "Máy chủ không hỗ trợ STARTTLS: VietMail không gửi mật khẩu qua kết nối thường.".into(),
         ErrorCode::SmtpAuthDisabledByTenant => "Tổ chức đã tắt đăng nhập SMTP cho tài khoản này.".into(),
+        ErrorCode::CapabilityMissing { capability: vietmail_core_types::RequiredCapability::SuiteApp { app } } => {
+            format!("Máy chưa cài {}: VietMail không mở tệp bằng ứng dụng khác.", app.name())
+        }
+        ErrorCode::CapabilityMissing { capability: vietmail_core_types::RequiredCapability::CalendarBridge } => {
+            "Máy chưa có VietCalendar.".into()
+        }
         ErrorCode::CapabilityMissing { capability } => format!("Chưa có dịch vụ cần thiết: {}.", code(capability)),
         ErrorCode::PermissionDenied { .. } => "Bạn không có quyền thao tác trong thư mục này.".into(),
         ErrorCode::SystemFolderProtected { .. } => "Không thể xóa thư mục hệ thống.".into(),
@@ -62,6 +101,8 @@ pub fn block_reason(reason: &AttachmentBlockReason) -> String {
             format!("tệp nén chứa tệp .{entry_extension}")
         }
         AttachmentBlockReason::PasswordProtectedArchive => "tệp nén có mật khẩu, không kiểm tra được".into(),
+        AttachmentBlockReason::MacroContent => "tài liệu chứa macro VBA".into(),
+        AttachmentBlockReason::ContentMismatch { extension } => format!("nội dung không đúng định dạng .{extension}"),
     }
 }
 
@@ -111,5 +152,30 @@ mod tests {
         assert_eq!(date_time(at), "09/12/2026 00:30");
         assert_eq!(short_date(at, at), "00:30");
         assert_eq!(short_date(at, at.saturating_add_millis(86_400_000)), "09/12");
+    }
+
+    fn time(h: u32, utc: Option<i64>, tzid: Option<&str>) -> CalendarTime {
+        CalendarTime {
+            year: 2026,
+            month: 12,
+            day: 10,
+            hour: h,
+            minute: 0,
+            second: 0,
+            date_only: false,
+            tzid: tzid.map(str::to_owned),
+            utc: utc.map(UtcTimestamp::from_millis),
+        }
+    }
+
+    #[test]
+    fn meeting_times_are_shown_in_vietnam_time_when_known() {
+        // 07:00Z and 08:00Z on 2026-12-10.
+        let (s, e) = (time(14, Some(1_796_886_000_000), None), time(15, Some(1_796_889_600_000), None));
+        assert_eq!(event_span(&s, Some(&e)), "10/12/2026 14:00 – 15:00 (giờ Việt Nam)");
+        let unknown = time(9, None, Some("Mars/Olympus"));
+        assert_eq!(event_span(&unknown, None), "10/12/2026 09:00 (giờ Mars/Olympus, chưa quy đổi)");
+        let day = CalendarTime { date_only: true, ..time(0, None, None) };
+        assert_eq!(event_span(&day, None), "10/12/2026 (cả ngày)");
     }
 }

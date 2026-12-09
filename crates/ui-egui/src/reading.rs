@@ -1,12 +1,16 @@
-//! The reading pane: one message's header, security banners, safe display blocks and files.
+//! The reading pane: one message's header, security banners, a meeting invitation card, safe
+//! display blocks and files (save, or open in a VietSoft Suite application).
 //!
 //! Only the engine's display tree is drawn (never the mail's HTML): text, links, lists, quotes,
 //! tables and image placeholders. A remote image is never fetched by the demo, even when the
 //! engine allows it; it is named instead.
 
 use eframe::egui::{self, Color32, RichText, Ui};
-use vietmail_core_types::{DisplayBlock, EmailAddress, ImageSource, ImageState, Inline, Keyword, MessageId, UtcTimestamp, dangerous_extension};
-use vietmail_engine::{MessageView, UnsubscribeOption};
+use vietmail_core_types::{
+    DisplayBlock, EmailAddress, ImageSource, ImageState, Inline, ItipMethod, Keyword, MessageId, RsvpResponse, UtcTimestamp,
+    dangerous_extension,
+};
+use vietmail_engine::{AttachmentView, InvitationApproval, InvitationView, MessageView, UnsubscribeOption};
 use vietmail_ports::MessageRecord;
 
 use crate::texts;
@@ -69,13 +73,26 @@ pub enum ReadIntent {
     AllowImages { sender: String },
     Unsubscribe,
     OpenLink { href: String },
+    /// Answer the meeting invitation.
+    Rsvp { response: RsvpResponse },
+    /// Remove a cancelled meeting from VietCalendar.
+    RemoveCancelled,
+    /// Save attachment `index` into a folder the user picks.
+    SaveFile { index: u32 },
+    /// Open attachment `index` in its VietSoft Suite application.
+    OpenFile { index: u32 },
 }
 
 const DANGER: Color32 = Color32::from_rgb(190, 40, 40);
 const CAUTION: Color32 = Color32::from_rgb(180, 110, 0);
 
 /// Draws one message; returns the user's request, with the message it concerns.
-pub fn message(ui: &mut Ui, summary: &MessageSummary, view: Option<&Result<MessageView, String>>) -> Option<(MessageId, ReadIntent)> {
+pub fn message(
+    ui: &mut Ui,
+    summary: &MessageSummary,
+    view: Option<&Result<MessageView, String>>,
+    files: Option<&Vec<AttachmentView>>,
+) -> Option<(MessageId, ReadIntent)> {
     let mut intent = None;
     let mut ask = |i: ReadIntent| intent = Some((summary.id, i));
     ui.heading(&summary.subject);
@@ -177,7 +194,14 @@ pub fn message(ui: &mut Ui, summary: &MessageSummary, view: Option<&Result<Messa
                     }
                 });
             }
-            if !view.attachments.is_empty() {
+            if let Some(inv) = &view.invitation {
+                invitation_card(ui, inv, &mut ask);
+            }
+            if let Some(files) = files.filter(|f| !f.is_empty()) {
+                for file in files {
+                    file_row(ui, file, &mut ask);
+                }
+            } else if !view.attachments.is_empty() {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("📎");
                     for name in &view.attachments {
@@ -202,6 +226,95 @@ pub fn message(ui: &mut Ui, summary: &MessageSummary, view: Option<&Result<Messa
         }
     }
     intent
+}
+
+/// The meeting card: what, when (Vietnam time), where, who organises, how far it is trusted,
+/// and the answers. Nothing is on the calendar until one of the buttons is pressed.
+fn invitation_card(ui: &mut Ui, inv: &InvitationView, ask: &mut impl FnMut(ReadIntent)) {
+    let cancelled = inv.method == ItipMethod::Cancel;
+    let accent = if cancelled { CAUTION } else { Color32::from_rgb(30, 90, 160) };
+    egui::Frame::new()
+        .fill(accent.gamma_multiply(0.10))
+        .stroke(egui::Stroke::new(1.0, accent))
+        .inner_margin(8.0)
+        .corner_radius(4.0)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let title = if cancelled { "📅 Cuộc họp đã bị hủy" } else { "📅 Lời mời họp" };
+            ui.label(RichText::new(title).strong().color(accent));
+            let summary = if inv.event.summary.is_empty() { "(không có tiêu đề)" } else { inv.event.summary.as_str() };
+            ui.label(RichText::new(summary).strong().size(16.0));
+            ui.label(format!("🕑 {}", texts::event_span(&inv.event.start, inv.event.end.as_ref())));
+            if let Some(location) = &inv.event.location {
+                ui.label(format!("📍 {location}"));
+            }
+            if let Some(organizer) = &inv.event.organizer {
+                ui.label(format!("Người tổ chức: {}", show_address(organizer)));
+            }
+            if inv.event.rrule.is_some() {
+                ui.label(RichText::new("Cuộc họp định kỳ.").weak());
+            }
+            if inv.approval == InvitationApproval::PendingApproval {
+                ui.colored_label(
+                    DANGER,
+                    "⚠ Lời mời từ người bạn chưa từng liên hệ (hoặc thư có dấu hiệu đáng ngờ): chưa được thêm vào lịch.                      Chỉ trả lời nếu bạn tin người gửi.",
+                );
+            }
+            if let Some(answer) = inv.answered {
+                ui.label(RichText::new(format!("Bạn đã trả lời: {}.", rsvp_word(answer))).color(Color32::from_rgb(30, 120, 60)));
+            }
+            ui.horizontal(|ui| {
+                if cancelled {
+                    if ui.button("Xóa khỏi lịch").clicked() {
+                        ask(ReadIntent::RemoveCancelled);
+                    }
+                } else if inv.can_respond {
+                    for response in [RsvpResponse::Accepted, RsvpResponse::Tentative, RsvpResponse::Declined] {
+                        let label = match response {
+                            RsvpResponse::Accepted => "✔ Chấp nhận",
+                            RsvpResponse::Tentative => "？ Dự định",
+                            RsvpResponse::Declined => "✖ Từ chối",
+                        };
+                        if ui.button(label).clicked() {
+                            ask(ReadIntent::Rsvp { response });
+                        }
+                    }
+                }
+            });
+        });
+    ui.add_space(4.0);
+}
+
+fn rsvp_word(r: RsvpResponse) -> &'static str {
+    match r {
+        RsvpResponse::Accepted => "chấp nhận",
+        RsvpResponse::Tentative => "dự định tham dự",
+        RsvpResponse::Declined => "từ chối",
+    }
+}
+
+/// One attached file: its name and size, why it is blocked, or how to save / open it.
+fn file_row(ui: &mut Ui, file: &AttachmentView, ask: &mut impl FnMut(ReadIntent)) {
+    ui.horizontal_wrapped(|ui| {
+        let size = format!("{} KB", file.size.div_ceil(1024));
+        match &file.blocked {
+            Some(reason) => {
+                ui.colored_label(DANGER, format!("⛔ {} ({size})", file.name))
+                    .on_hover_text(format!("Không mở trực tiếp: {}.", texts::block_reason(reason)));
+            }
+            None => {
+                ui.label(format!("📎 {} ({size})", file.name));
+            }
+        }
+        if ui.small_button("Lưu…").on_hover_text("Lưu kèm Mark-of-the-Web").clicked() {
+            ask(ReadIntent::SaveFile { index: file.index });
+        }
+        if let Some(app) = file.suite_app
+            && ui.small_button(format!("Mở bằng {}", app.name())).clicked()
+        {
+            ask(ReadIntent::OpenFile { index: file.index });
+        }
+    });
 }
 
 fn banner(ui: &mut Ui, color: Color32, text: &str) {

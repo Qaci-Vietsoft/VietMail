@@ -23,7 +23,8 @@ use vietmail_ports::{
     MailboxRights, MessageRecord, Notification, NotificationKind, Notifier, OpOutcome, Page, PushSignal, RemoteIdentity,
     RemoteMailbox, RemoteMessage, RemoteOp, RemoteSharedAccount, SearchCriterion, SearchPage, SecretBytes, SecretKey,
     SecretKind, SecretStore, ServerSearch, SubmitError, SubmitOutcome, SubmitRequest, SyncCursor, SyncScope,
-    UnsubscribeClient, CloudAttachmentUploader, PrintService, SpellChecker,
+    UnsubscribeClient, CloudAttachmentUploader, PrintService, SpellChecker, AttachmentFileWriter, CalendarBridge,
+    SuiteAppLauncher,
 };
 use vietmail_storage::FileMailStore;
 
@@ -829,6 +830,9 @@ pub struct Adapters {
     pub spell_checker: Option<Arc<dyn SpellChecker>>,
     pub cloud_uploader: Option<Arc<dyn CloudAttachmentUploader>>,
     pub print_service: Option<Arc<dyn PrintService>>,
+    pub calendar_bridge: Option<Arc<dyn CalendarBridge>>,
+    pub suite_launcher: Option<Arc<dyn SuiteAppLauncher>>,
+    pub attachment_writer: Option<Arc<dyn AttachmentFileWriter>>,
 }
 
 impl Harness {
@@ -875,6 +879,7 @@ impl Harness {
             background,
             push_timeout: Duration::from_secs(5),
             outbox_tick: Duration::from_millis(50),
+            attachment_open_dir: Some(dir.path().join("open")),
             ..EngineConfig::default()
         };
         let engine = EngineFacade::new(
@@ -888,6 +893,9 @@ impl Harness {
                 spell_checker: adapters.spell_checker.clone(),
                 cloud_uploader: adapters.cloud_uploader.clone(),
                 print_service: adapters.print_service.clone(),
+                calendar_bridge: adapters.calendar_bridge.clone(),
+                suite_launcher: adapters.suite_launcher.clone(),
+                attachment_writer: adapters.attachment_writer.clone(),
             },
             config,
         )

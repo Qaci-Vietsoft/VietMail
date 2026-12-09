@@ -1,6 +1,6 @@
 //! Reading a message into owned values.
 
-use mail_parser::{Address, HeaderValue, MessageParser, MimeHeaders};
+use mail_parser::{Address, HeaderValue, MessageParser, MessagePart, MimeHeaders, PartType};
 use vietmail_core_types::{EmailAddress, ErrorCode, InputField, LimitKind, UtcTimestamp};
 
 use crate::ids::{MAX_REFERENCES, keep_last_valid};
@@ -111,6 +111,36 @@ pub fn parse(raw: &[u8], limits: &ParseLimits) -> Result<ParsedMessage, ErrorCod
         html_body,
         attachments,
     })
+}
+
+/// The most calendar parts read from one message.
+pub const MAX_CALENDAR_PARTS: usize = 4;
+
+/// The iCalendar objects of a message (iMIP, RFC 6047): `text/calendar`, `application/ics` and
+/// `*.ics` parts of the message itself (never of an attached message), at most
+/// [`MAX_CALENDAR_PARTS`]. Empty for an oversize or unreadable message.
+#[must_use]
+pub fn calendar_parts(raw: &[u8], limits: &ParseLimits) -> Vec<Vec<u8>> {
+    if raw.len() > limits.max_message_bytes {
+        return Vec::new();
+    }
+    let Some(msg) = MessageParser::default().parse(raw) else { return Vec::new() };
+    msg.parts.iter().filter(|p| is_calendar(p)).take(MAX_CALENDAR_PARTS).map(|p| p.contents().to_vec()).collect()
+}
+
+fn is_calendar(part: &MessagePart<'_>) -> bool {
+    if matches!(part.body, PartType::Multipart(_) | PartType::Message(_)) {
+        return false;
+    }
+    let typed = part.content_type().is_some_and(|ct| {
+        let sub = ct.subtype().map(str::to_ascii_lowercase);
+        match ct.ctype().to_ascii_lowercase().as_str() {
+            "text" => sub.as_deref() == Some("calendar"),
+            "application" => sub.as_deref() == Some("ics"),
+            _ => false,
+        }
+    });
+    typed || part.attachment_name().is_some_and(|n| n.trim_end_matches(['.', ' ']).to_ascii_lowercase().ends_with(".ics"))
 }
 
 fn id_list(v: &HeaderValue<'_>) -> Vec<String> {

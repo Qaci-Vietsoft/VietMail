@@ -1,6 +1,7 @@
 //! The sample mailbox the demo opens on: an offline account whose mail shows what the engine
 //! does without a server (conversations, search without accents, sender and link warnings,
-//! blocked remote images, unsubscribe, attachment checks, Junk isolation).
+//! blocked remote images, unsubscribe, attachment checks, Junk isolation, meeting invitations
+//! from a colleague and from a stranger, office files for the VietSoft Suite).
 //!
 //! Written only into an empty data directory, so a real account is never mixed with it unless
 //! the user adds one next to it.
@@ -87,6 +88,100 @@ fn with_files(text: &str, files: &[(&str, &str, &[u8])]) -> String {
     out
 }
 
+/// An Outlook-style invitation body: a text part and the calendar as its alternative.
+fn invitation(text: &str, organizer: &str, uid: &str, summary: &str, location: &str, start: &str, end: &str) -> String {
+    let ics = format!(
+        "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nPRODID:-//VietMail sample//VI\r\nVERSION:2.0\r\n\
+         BEGIN:VTIMEZONE\r\nTZID:SE Asia Standard Time\r\nBEGIN:STANDARD\r\nDTSTART:16010101T000000\r\n\
+         TZOFFSETFROM:+0700\r\nTZOFFSETTO:+0700\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n\
+         BEGIN:VEVENT\r\nORGANIZER:mailto:{organizer}\r\n\
+         ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN=\"Nguyễn Văn An\":mailto:{SAMPLE_ADDRESS}\r\n\
+         UID:{uid}\r\nSEQUENCE:0\r\nSUMMARY:{summary}\r\nLOCATION:{location}\r\n\
+         DTSTART;TZID=SE Asia Standard Time:{start}\r\nDTEND;TZID=SE Asia Standard Time:{end}\r\n\
+         END:VEVENT\r\nEND:VCALENDAR\r\n"
+    );
+    format!(
+        "Content-Type: multipart/alternative; boundary=\"inv\"\r\n\r\n--inv\r\n{}--inv\r\n\
+         Content-Type: text/calendar; charset=utf-8; method=REQUEST\r\nContent-Transfer-Encoding: 8bit\r\n\r\n{ics}--inv--\r\n",
+        plain(text)
+    )
+}
+
+/// CRC-32 (IEEE), bit by bit: only a few small sample files go through it.
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
+/// A stored (uncompressed) ZIP of small files: a real OOXML package the Suite apps can open.
+fn stored_zip(files: &[(&str, &str)]) -> Vec<u8> {
+    let le16 = |v: usize| u16::try_from(v).unwrap_or(u16::MAX).to_le_bytes();
+    let le32 = |v: usize| u32::try_from(v).unwrap_or(u32::MAX).to_le_bytes();
+    let (mut out, mut central) = (Vec::new(), Vec::new());
+    for (name, content) in files {
+        let (name, data) = (name.as_bytes(), content.as_bytes());
+        let offset = out.len();
+        let crc = crc32(data).to_le_bytes();
+        out.extend_from_slice(b"PK\x03\x04\x14\x00\x00\x00\x00\x00\x00\x00\x21\x00");
+        out.extend_from_slice(&crc);
+        out.extend_from_slice(&le32(data.len()));
+        out.extend_from_slice(&le32(data.len()));
+        out.extend_from_slice(&le16(name.len()));
+        out.extend_from_slice(&[0, 0]);
+        out.extend_from_slice(name);
+        out.extend_from_slice(data);
+        central.extend_from_slice(b"PK\x01\x02\x14\x00\x14\x00\x00\x00\x00\x00\x00\x00\x21\x00");
+        central.extend_from_slice(&crc);
+        central.extend_from_slice(&le32(data.len()));
+        central.extend_from_slice(&le32(data.len()));
+        central.extend_from_slice(&le16(name.len()));
+        central.extend_from_slice(&[0; 12]);
+        central.extend_from_slice(&le32(offset));
+        central.extend_from_slice(name);
+    }
+    let (cd_at, cd_len) = (out.len(), central.len());
+    out.extend_from_slice(&central);
+    out.extend_from_slice(b"PK\x05\x06\x00\x00\x00\x00");
+    out.extend_from_slice(&le16(files.len()));
+    out.extend_from_slice(&le16(files.len()));
+    out.extend_from_slice(&le32(cd_len));
+    out.extend_from_slice(&le32(cd_at));
+    out.extend_from_slice(&[0, 0]);
+    out
+}
+
+/// A one-paragraph Word document.
+fn docx(paragraph: &str) -> Vec<u8> {
+    stored_zip(&[
+        (
+            "[Content_Types].xml",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+             <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+             <Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/word/document.xml\" \
+             ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/></Types>",
+        ),
+        (
+            "_rels/.rels",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+             <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" \
+             Target=\"word/document.xml\"/></Relationships>",
+        ),
+        (
+            "word/document.xml",
+            &format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">\
+                 <w:body><w:p><w:r><w:t>{paragraph}</w:t></w:r></w:p></w:body></w:document>"
+            ),
+        ),
+    ])
+}
+
 #[allow(clippy::too_many_lines)] // one literal per sample message reads best in one place
 fn samples() -> Vec<Sample> {
     const ME: &str = "Nguyễn Văn An <an.nguyen@vietsoft.vn>";
@@ -118,7 +213,8 @@ fn samples() -> Vec<Sample> {
             raw: message(BINH, ME, "Re: Kế hoạch Sprint 12", sprint[2], &sprint[..2], "", &plain(
                 "Dạ em cập nhật rồi ạ. Họp lúc 14:00 tại phòng họp tầng 3.\n\nBình")),
         },
-        // Internal mail with files: a PDF that opens, an executable that is blocked.
+        // Internal mail with files: a PDF (VietPDF), a Word file (VietWord), and a "Word" file
+        // carrying VBA macros, which is blocked whatever its extension says.
         Sample {
             folder: MailboxRole::Inbox,
             minutes_ago: 90,
@@ -126,8 +222,41 @@ fn samples() -> Vec<Sample> {
             raw: message(
                 "Phòng Kế toán <ketoan@vietsoft.vn>", ME, "Báo cáo tài chính quý 4", "bctc-q4@vietsoft.vn", &[], "",
                 &with_files(
-                    "Kính gửi anh An,\n\nPhòng Kế toán gửi báo cáo tài chính quý 4 trong tệp đính kèm.\n\nTrân trọng.",
-                    &[("bao_cao_quy_4.pdf", "application/pdf", b"%PDF-1.7\n% VietMail sample\n%%EOF\n")],
+                    "Kính gửi anh An,\n\nPhòng Kế toán gửi báo cáo tài chính quý 4 và kế hoạch ngân sách 2027 trong tệp đính kèm.\n\nTrân trọng.",
+                    &[
+                        ("bao_cao_quy_4.pdf", "application/pdf", b"%PDF-1.7\n% VietMail sample\n%%EOF\n"),
+                        (
+                            "ke_hoach_ngan_sach_2027.docx",
+                            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                            &docx("Kế hoạch ngân sách 2027 (tài liệu mẫu của VietMail)."),
+                        ),
+                        ("bang_luong_cap_nhat.docx", "application/octet-stream", &stored_zip(&[("word/vbaProject.bin", "macro")])),
+                    ],
+                ),
+            ),
+        },
+        // A meeting invitation from a colleague the user writes to: trusted.
+        Sample {
+            folder: MailboxRole::Inbox,
+            minutes_ago: 25,
+            keywords: &[],
+            raw: message(BINH, ME, "Mời họp: Demo Sprint 12", "invite-sprint12@vietsoft.vn", &[], "", &invitation(
+                "Mời anh An dự buổi demo Sprint 12.\n\nBình",
+                "binh.tran@vietsoft.vn", "demo-sprint-12@vietsoft.vn", "Demo Sprint 12", "Phòng họp tầng 3",
+                "20261211T140000", "20261211T150000",
+            )),
+        },
+        // An invitation from a stranger: shown, waiting for approval, never put on the calendar.
+        Sample {
+            folder: MailboxRole::Inbox,
+            minutes_ago: 45,
+            keywords: &[],
+            raw: message(
+                "Sự kiện Đầu tư <moi@su-kien-dau-tu.example>", ME, "Mời tham dự webinar: Bí quyết đầu tư 2027", "webinar-1@su-kien-dau-tu.example", &[], "",
+                &invitation(
+                    "Đăng ký ngay để nhận quà.",
+                    "moi@su-kien-dau-tu.example", "webinar-dau-tu-2027", "Webinar: Bí quyết đầu tư 2027", "Trực tuyến",
+                    "20261212T200000", "20261212T213000",
                 ),
             ),
         },

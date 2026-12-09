@@ -1,10 +1,13 @@
-//! Small OS services: time, browser, notifications, attachment files.
+//! Small OS services: time, browser, notifications, attachment files, and the VietSoft Suite
+//! hand-offs (`VietCalendar`, the office applications).
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use vietmail_core_types::{AccountId, ErrorCode, PrintDocument, SafeFileName, UtcTimestamp};
+use vietmail_core_types::{
+    AccountId, CalendarEvent, ErrorCode, PrintDocument, RsvpResponse, SafeFileName, SuiteApp, UtcTimestamp,
+};
 
 /// Time source, injectable so outbox schedules and the 200 ms rule budget are testable.
 pub trait Clock: Send + Sync {
@@ -93,6 +96,47 @@ pub trait PrintService: Send + Sync {
 /// `ZoneId=3`). Returns the path actually written.
 pub trait AttachmentFileWriter: Send + Sync {
     fn write_attachment(&self, dir: &Path, name: &SafeFileName, bytes: &[u8]) -> Result<PathBuf, ErrorCode>;
+}
+
+/// What the user decided about an invitation, for `VietCalendar` to apply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum CalendarAction {
+    /// The user answered: put the event on the calendar (or mark it declined / tentative).
+    Respond { response: RsvpResponse },
+    /// The user removes an event the organiser cancelled.
+    Cancel,
+}
+
+/// One event handed to `VietCalendar`. Only ever sent after an explicit user action: nothing is
+/// put on the calendar when an invitation arrives.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarHandoff {
+    pub account: AccountId,
+    pub event: CalendarEvent,
+    #[serde(flatten)]
+    pub action: CalendarAction,
+}
+
+/// The bridge to `VietCalendar` (contract pending: spike 0.5).
+pub trait CalendarBridge: Send + Sync {
+    /// # Errors
+    /// `platform_failure` or `io` when `VietCalendar` cannot be reached or refuses the event.
+    fn deliver(&self, handoff: &CalendarHandoff) -> Result<(), ErrorCode>;
+}
+
+/// Starts a VietSoft Suite application on a file.
+///
+/// Contract for implementations: start the application's executable directly with the path as
+/// its only argument, never through a shell or a file association; `path` is already written
+/// with Mark-of-the-Web inside VietMail's quarantined open folder.
+pub trait SuiteAppLauncher: Send + Sync {
+    /// Whether the application is installed.
+    fn is_installed(&self, app: SuiteApp) -> bool;
+    /// # Errors
+    /// `capability_missing { suite_app }` when it is not installed; `platform_failure { suite_app }`
+    /// when it cannot be started.
+    fn open(&self, app: SuiteApp, path: &Path) -> Result<(), ErrorCode>;
 }
 
 #[cfg(test)]

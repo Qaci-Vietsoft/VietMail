@@ -4,12 +4,14 @@
 //! - [`rules`]: the unified `RuleAst`, its Sieve compiler and the client-side executor (task 2.3).
 //! - [`auth_results`]: tamper-resistant `Authentication-Results` reading (task 2.5).
 //! - [`phishing`]: external senders, homograph domains, display-name addresses, link/`href` mismatches (task 2.5).
+//! - [`ical`]: iCalendar invitations and the RSVP reply writer (task 3.4).
 //! - [`compose`]: forgotten-attachment reminder and salutation check on the new text (task 3.2).
 //! - [`student_templates`]: the built-in Vietnamese student template pack (task 3.2).
 #![forbid(unsafe_code)]
 
 pub mod auth_results;
 pub mod compose;
+pub mod ical;
 pub mod labels;
 pub mod phishing;
 pub mod rules;

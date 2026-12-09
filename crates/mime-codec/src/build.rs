@@ -5,17 +5,19 @@
 //!
 //! ```text
 //! mixed                           (only with attachments or a forwarded message)
-//! ├── alternative                 (rich mode; plain mode is text/plain alone)
+//! ├── alternative                 (rich mode or a calendar part; else text/plain alone)
 //! │   ├── text/plain
-//! │   └── related                 (only with inline images; else text/html directly)
-//! │       ├── text/html
-//! │       └── image/* (Content-ID)
+//! │   ├── related                 (only with inline images; else text/html directly)
+//! │   │   ├── text/html
+//! │   │   └── image/* (Content-ID)
+//! │   └── text/calendar; method=… (iMIP, RFC 6047: an RSVP reply)
 //! ├── attachment…
 //! └── message/rfc822              (forward as attachment)
 //! ```
 
 use mail_builder::MessageBuilder;
 use mail_builder::headers::address::Address;
+use mail_builder::headers::content_type::ContentType;
 use mail_builder::headers::date::Date;
 use mail_builder::headers::message_id::MessageId;
 use mail_builder::mime::MimePart;
@@ -49,6 +51,15 @@ pub struct Attachment {
     pub data: Vec<u8>,
 }
 
+/// An iCalendar object sent as an alternative of the body (iMIP, RFC 6047 §2.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CalendarBody {
+    /// The iTIP method (`REPLY`), echoed in the `method` parameter.
+    pub method: String,
+    /// The calendar object (CRLF lines).
+    pub text: String,
+}
+
 /// Everything needed to write one message. Bcc recipients are deliberately absent: they belong
 /// to the submission envelope only, never to the message headers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +79,8 @@ pub struct OutgoingMessage {
     pub attachments: Vec<Attachment>,
     /// Forward as attachment: the original message's raw bytes.
     pub forwarded_message: Option<Vec<u8>>,
+    /// A meeting reply carried beside the body.
+    pub calendar: Option<CalendarBody>,
 }
 
 /// Writes the message as RFC 5322 bytes (CRLF line endings).
@@ -105,8 +118,8 @@ pub fn build(msg: &OutgoingMessage) -> Result<Vec<u8>, ErrorCode> {
 }
 
 fn body_tree(msg: &OutgoingMessage) -> MimePart<'static> {
-    let content = match &msg.body {
-        Body::Plain { text } => MimePart::new("text/plain", text.clone()),
+    let mut alternatives = match &msg.body {
+        Body::Plain { text } => vec![MimePart::new("text/plain", text.clone())],
         Body::Rich { text, html } => {
             let html_part = MimePart::new("text/html", html.clone());
             let html_side = if msg.inline_images.is_empty() {
@@ -120,8 +133,20 @@ fn body_tree(msg: &OutgoingMessage) -> MimePart<'static> {
                 }));
                 MimePart::new("multipart/related", related)
             };
-            MimePart::new("multipart/alternative", vec![MimePart::new("text/plain", text.clone()), html_side])
+            vec![MimePart::new("text/plain", text.clone()), html_side]
         }
+    };
+    if let Some(cal) = &msg.calendar {
+        let method: String = cal.method.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(32).collect();
+        let content_type = ContentType::new("text/calendar").attribute("method", method).attribute("charset", "utf-8");
+        alternatives.push(MimePart::new(content_type, cal.text.clone()));
+    }
+    let content = if alternatives.len() == 1
+        && let Some(only) = alternatives.pop()
+    {
+        only
+    } else {
+        MimePart::new("multipart/alternative", alternatives)
     };
 
     let mut mixed: Vec<MimePart<'static>> = msg

@@ -9,10 +9,15 @@
 //! - JMAP accounts get a [`JmapBackend`], the others an [`ImapSmtpBackend`] whose mailbox names
 //!   are resolved through the store.
 //!
+//! - the VietSoft Suite executables are named in `suite-apps.json` ([`ProcessSuiteLauncher`]);
+//!   attachments opened in them are first copied with Mark-of-the-Web into
+//!   [`OPEN_ATTACHMENTS_DIR`] (Windows).
+//!
 //! Shared mailboxes are not listed here: the engine mounts them under their parent account.
 #![forbid(unsafe_code)]
 
 mod servers;
+mod suite_apps;
 #[cfg(feature = "seed")]
 pub mod seed;
 
@@ -33,9 +38,13 @@ use zeroize::Zeroizing;
 use vietmail_storage::FileMailStore;
 
 pub use servers::{EndpointConfig, ServerConfig, TlsMode};
+pub use suite_apps::{ProcessSuiteLauncher, SUITE_APPS_FILE};
 
 /// File (beside the store) holding where each account's server lives.
 pub const SERVERS_FILE: &str = "servers.json";
+/// Folder (inside the data directory) where attachments are copied before a Suite application
+/// opens them.
+pub const OPEN_ATTACHMENTS_DIR: &str = "open-attachments";
 /// Connect and read timeout of every server connection.
 pub const NETWORK_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -106,6 +115,14 @@ impl Host {
         let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
         // One-click unsubscribe (RFC 8058) is an HTTPS POST through the same TLS trust.
         let unsubscribe = Arc::new(HttpClient::new(&trust, NETWORK_TIMEOUT)?);
+        let suite_launcher = Arc::new(ProcessSuiteLauncher::load(&data_dir.join(SUITE_APPS_FILE))?);
+        let open_dir = data_dir.join(OPEN_ATTACHMENTS_DIR);
+        std::fs::create_dir_all(&open_dir)?;
+        #[cfg(windows)]
+        let attachment_writer: Option<Arc<dyn vietmail_ports::AttachmentFileWriter>> =
+            Some(Arc::new(vietmail_platform_win::motw::MotwFileWriter));
+        #[cfg(not(windows))]
+        let attachment_writer: Option<Arc<dyn vietmail_ports::AttachmentFileWriter>> = None;
         let engine = EngineFacade::new(
             EngineDeps {
                 store: Arc::clone(&store) as Arc<dyn MailStore>,
@@ -117,8 +134,13 @@ impl Host {
                 spell_checker: None,
                 cloud_uploader: None,
                 print_service: None,
+                // VietCalendar's hand-off contract is still open (spike 0.5): RSVP replies are
+                // sent, the calendar side reports `missing`.
+                calendar_bridge: None,
+                suite_launcher: Some(suite_launcher),
+                attachment_writer,
             },
-            EngineConfig { background, ..EngineConfig::default() },
+            EngineConfig { background, attachment_open_dir: Some(open_dir), ..EngineConfig::default() },
         )?;
         engine.start().await?;
         let mut host = Self { engine, store, secrets, clock, trust, data_dir, attach_errors: Vec::new() };

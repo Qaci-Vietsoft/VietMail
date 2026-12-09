@@ -11,9 +11,9 @@ use vietmail_core_types::{
     UtcTimestamp,
 };
 use vietmail_ports::{
-    BlobRef, Clock, CloudAttachmentUploader, MailBackend, MailStore, MailboxRecord, MailboxRights, MessageRecord,
-    Notification, NotificationKind, Notifier, Page, PrintService, SecretStore, SpellChecker, StoreMutation,
-    UnsubscribeClient,
+    AttachmentFileWriter, BlobRef, CalendarBridge, Clock, CloudAttachmentUploader, MailBackend, MailStore,
+    MailboxRecord, MailboxRights, MessageRecord, Notification, NotificationKind, Notifier, Page, PrintService,
+    SecretStore, SpellChecker, StoreMutation, SuiteAppLauncher, UnsubscribeClient,
 };
 use vietmail_search_index::SearchIndex;
 
@@ -39,6 +39,12 @@ pub struct EngineDeps {
     pub cloud_uploader: Option<Arc<dyn CloudAttachmentUploader>>,
     /// The OS print spooler; without it messages can still be exported for printing.
     pub print_service: Option<Arc<dyn PrintService>>,
+    /// `VietCalendar` (contract pending); without it RSVP replies are still sent.
+    pub calendar_bridge: Option<Arc<dyn CalendarBridge>>,
+    /// Starts VietWord / VietCell / VietSlide / VietPDF; without it attachments only save.
+    pub suite_launcher: Option<Arc<dyn SuiteAppLauncher>>,
+    /// Writes attachments to disk with Mark-of-the-Web (saving, and opening in a Suite app).
+    pub attachment_writer: Option<Arc<dyn AttachmentFileWriter>>,
 }
 
 /// Tunables.
@@ -59,6 +65,8 @@ pub struct EngineConfig {
     pub max_send_retries: u32,
     /// Attachments weighing more than this in all are offered as cloud links (bytes).
     pub cloud_link_threshold: u64,
+    /// The quarantined folder attachments are copied to before a Suite application opens them.
+    pub attachment_open_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for EngineConfig {
@@ -71,6 +79,7 @@ impl Default for EngineConfig {
             outbox_tick: std::time::Duration::from_secs(1),
             max_send_retries: 5,
             cloud_link_threshold: 20 * 1024 * 1024,
+            attachment_open_dir: None,
         }
     }
 }
@@ -102,6 +111,9 @@ pub(crate) struct Core {
     pub spell_checker: Option<Arc<dyn SpellChecker>>,
     pub cloud_uploader: Option<Arc<dyn CloudAttachmentUploader>>,
     pub print_service: Option<Arc<dyn PrintService>>,
+    pub calendar_bridge: Option<Arc<dyn CalendarBridge>>,
+    pub suite_launcher: Option<Arc<dyn SuiteAppLauncher>>,
+    pub attachment_writer: Option<Arc<dyn AttachmentFileWriter>>,
     pub config: EngineConfig,
     pub events: broadcast::Sender<DomainEvent>,
     pub accounts: Mutex<HashMap<AccountId, AccountRuntime>>,

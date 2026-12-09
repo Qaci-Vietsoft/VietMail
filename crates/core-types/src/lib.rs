@@ -7,6 +7,7 @@
 
 mod account;
 mod address;
+mod calendar;
 mod capabilities;
 mod display;
 mod error;
@@ -23,6 +24,9 @@ mod warning;
 
 pub use account::{AccountRecord, ProviderKind, SharedOrigin};
 pub use address::EmailAddress;
+pub use calendar::{
+    Attendee, Calendar, CalendarEvent, CalendarTime, ItipMethod, PartStat, RsvpResponse, SuiteApp, suite_app_for,
+};
 pub use capabilities::{AccountCapabilities, DelayedSendCapability, LabelModel, PushMode};
 pub use display::{DisplayBlock, ImageBlock, ImageSource, ImageState, Inline, ListItem, TextStyle};
 pub use error::{

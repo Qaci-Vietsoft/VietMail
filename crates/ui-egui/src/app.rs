@@ -13,8 +13,8 @@ use vietmail_core_types::{
     AccountId, DraftId, ErrorCode, Keyword, MailboxId, MailboxRole, MessageId, OutboxItemId, OutboxState, UtcTimestamp,
 };
 use vietmail_engine::{
-    AccountStatus, AccountView, Command, CommandResult, DraftKind, MailboxView, MessageView, Query, QueryResult,
-    ReportKind, ReviewResolution, SendSchedule, TemplateInfo, ThreadSort, ThreadView,
+    AccountStatus, AccountView, AttachmentView, CalendarSync, Command, CommandResult, DraftKind, MailboxView, MessageView,
+    Query, QueryResult, ReportKind, ReviewResolution, SendSchedule, TemplateInfo, ThreadSort, ThreadView,
 };
 use vietmail_host::Host;
 use vietmail_ports::{BrowserLauncher, Clock, MessageRecord, OutboxItem, Page, SystemClock};
@@ -53,6 +53,10 @@ pub enum Tag {
     Undone { account: AccountId, draft: DraftId },
     AccountAdded,
     Print,
+    /// The attached files of a message.
+    Files(MessageId),
+    /// An answered invitation (re-read afterwards).
+    Answered(MessageId),
     /// Any other change: the toast to show when it worked.
     Changed { toast: String, reread: Option<MessageId> },
 }
@@ -91,6 +95,7 @@ pub struct DesktopApp {
     /// Messages shown in the reading pane (a conversation or one search hit).
     open: Vec<MessageId>,
     views: HashMap<MessageId, Result<MessageView, String>>,
+    files: HashMap<MessageId, Vec<AttachmentView>>,
     selected_thread: Option<vietmail_core_types::ThreadId>,
     search: String,
     hits: Option<Vec<MessageRecord>>,
@@ -128,6 +133,7 @@ impl DesktopApp {
             records: HashMap::new(),
             open: Vec::new(),
             views: HashMap::new(),
+            files: HashMap::new(),
             selected_thread: None,
             search: String::new(),
             hits: None,
@@ -295,6 +301,33 @@ impl DesktopApp {
             }
             (Tag::Read(id), Done::Command(CommandResult::Reading { view })) => {
                 self.views.insert(id, Ok(*view));
+                // The body is stored now: its files can be listed.
+                if let Some(account) = self.account {
+                    self.query(Tag::Files(id), Query::Attachments { account, message: id });
+                }
+            }
+            (Tag::Files(id), Done::Query(QueryResult::Attachments { attachments })) => {
+                self.files.insert(id, attachments);
+            }
+            (Tag::Answered(id), Done::Command(CommandResult::InvitationAnswered { calendar, .. })) => {
+                let (text, error) = match calendar {
+                    CalendarSync::Synced => ("Đã gửi phản hồi và cập nhật VietCalendar.".to_owned(), false),
+                    CalendarSync::Missing => ("Đã gửi phản hồi. Máy chưa có VietCalendar nên lịch chưa được cập nhật.".to_owned(), false),
+                    CalendarSync::Failed { error } => {
+                        (format!("Đã gửi phản hồi, nhưng VietCalendar báo lỗi: {}", texts::error(&error)), true)
+                    }
+                };
+                self.toast(text, error);
+                if let Some(account) = self.account {
+                    self.command(Tag::Read(id), Command::ReadMessage { account, message: id });
+                }
+                self.dirty = true;
+            }
+            (Tag::Changed { toast, .. }, Done::Command(CommandResult::SavedFile { path })) => {
+                self.toast(format!("{toast} {}", path.display()), false);
+            }
+            (Tag::Changed { toast, .. }, Done::Command(CommandResult::OpenedFile { app, path })) => {
+                self.toast(format!("{toast} {} ({})", app.name(), path.display()), false);
             }
             (Tag::Outbox(account), Done::Query(QueryResult::Outbox { items })) if Some(account) == self.account => {
                 self.outbox = items;
@@ -454,6 +487,20 @@ impl DesktopApp {
             }
             ReadIntent::Unsubscribe => self.changed("Đã gửi yêu cầu hủy đăng ký.", None, Command::Unsubscribe { account, message }),
             ReadIntent::OpenLink { href } => self.pending_link = Some(href),
+            ReadIntent::Rsvp { response } => {
+                self.command(Tag::Answered(message), Command::RespondToInvitation { account, message, response });
+            }
+            ReadIntent::RemoveCancelled => {
+                self.changed("Đã xóa cuộc họp khỏi VietCalendar.", None, Command::RemoveCancelledEvent { account, message });
+            }
+            ReadIntent::SaveFile { index } => {
+                if let Some(dir) = rfd::FileDialog::new().set_title("Chọn thư mục lưu tệp").pick_folder() {
+                    self.changed("Đã lưu (kèm Mark-of-the-Web):", None, Command::SaveAttachment { account, message, index, dir });
+                }
+            }
+            ReadIntent::OpenFile { index } => {
+                self.changed("Đã mở bằng", None, Command::OpenAttachment { account, message, index });
+            }
         }
     }
 
@@ -703,7 +750,7 @@ impl DesktopApp {
                 let summary = MessageSummary::of(record);
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    if let Some(i) = reading::message(ui, &summary, self.views.get(id)) {
+                    if let Some(i) = reading::message(ui, &summary, self.views.get(id), self.files.get(id)) {
                         intent = Some(i);
                     }
                 });

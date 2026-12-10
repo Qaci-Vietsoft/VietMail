@@ -127,7 +127,22 @@ pub fn error(e: &ErrorCode) -> String {
         ErrorCode::CapabilityMissing { capability: vietmail_core_types::RequiredCapability::CalendarBridge } => {
             "Máy chưa có VietCalendar.".into()
         }
+        ErrorCode::CapabilityMissing { capability: vietmail_core_types::RequiredCapability::AiAssistant } => {
+            "Chưa bật Trợ lý AI: chọn nhà cung cấp trong Cài đặt › Trợ lý AI.".into()
+        }
         ErrorCode::CapabilityMissing { capability } => format!("Chưa có dịch vụ cần thiết: {}.", code(capability)),
+        ErrorCode::EncryptedContentBlockedForCloudAi => {
+            "Thư (hoặc hội thoại) đã mã hóa S/MIME / OpenPGP: VietMail không gửi nội dung này tới AI đám mây. Dùng mô hình chạy trên máy (Ollama, LM Studio) nếu cần.".into()
+        }
+        ErrorCode::InvalidInput { field: vietmail_core_types::InputField::AiEndpoint } => {
+            "Địa chỉ AI không hợp lệ: nhà cung cấp đám mây phải dùng https://, mô hình cục bộ chỉ chạy trên 127.0.0.1 / ::1 / localhost.".into()
+        }
+        ErrorCode::InvalidInput { field: vietmail_core_types::InputField::AiApiKey } => {
+            "API key bị thiếu hoặc bị nhà cung cấp AI từ chối.".into()
+        }
+        ErrorCode::ServerTemporarilyUnavailable { protocol: vietmail_core_types::Protocol::AiProvider } => {
+            "Nhà cung cấp AI đang bận hoặc hết hạn mức: thử lại sau.".into()
+        }
         ErrorCode::PermissionDenied { .. } => "Bạn không có quyền thao tác trong thư mục này.".into(),
         ErrorCode::SystemFolderProtected { .. } => "Không thể xóa thư mục hệ thống.".into(),
         ErrorCode::DangerousAttachmentBlocked { reason } => format!("Đã chặn tệp nguy hiểm: {}.", block_reason(reason)),

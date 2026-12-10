@@ -17,6 +17,9 @@ pub enum SecretKind {
     RefreshToken,
     /// 32-byte key sealing a token bundle too large for the OS store (AES-256-GCM).
     MasterKey,
+    /// The user's own API key for the account's cloud AI provider (BYOK); never written to a
+    /// configuration file.
+    AiApiKey,
 }
 
 /// Names one secret of one account.

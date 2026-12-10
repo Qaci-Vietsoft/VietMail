@@ -1,12 +1,13 @@
 //! The settings window of one account: filter rules, automatic replies, signatures, security
-//! (organisation domains, S/MIME certificate, OpenPGP public keys) and the account itself
-//! (shared mailboxes, sign-in again, removal).
+//! (organisation domains, S/MIME certificate, OpenPGP public keys), the AI assistant (BYOK API
+//! key or a model on this machine; no AI account sign-in) and the account itself (shared
+//! mailboxes, sign-in again, removal).
 //!
 //! Like the compose window it edits copies and hands whole values back to the engine
 //! ([`Command::SaveRules`], [`Command::SetSignatures`], [`Command::SetSecurityPolicy`]), which
 //! validates them.
 
-use vietmail_core_types::{AccountId, EmailAddress, MailboxId, RuleId, UtcTimestamp};
+use vietmail_core_types::{AccountId, AiProviderConfig, AiProviderKind, EmailAddress, MailboxId, RuleId, UtcTimestamp};
 use vietmail_engine::{SecurityPolicy, SignatureBlock, Signatures};
 use vietmail_model::{Action, AutoReply, Condition, MatchMode, QuickAction, QuickStep, Rule, RuleField, TextOp};
 
@@ -20,6 +21,7 @@ pub enum Tab {
     AutoReply,
     Signatures,
     Security,
+    Ai,
     Account,
 }
 
@@ -36,6 +38,9 @@ pub enum SettingsIntent {
     /// Pick an armoured OpenPGP public key file.
     ImportPublicKey,
     ConfirmFingerprint(String),
+    /// Save the AI provider; `api_key`: a new key to store (`None` keeps the stored one).
+    SaveAi { config: AiProviderConfig, api_key: Option<String> },
+    ClearAi,
     RefreshShared,
     ResumeAccount,
     RemoveAccount { purge: bool },
@@ -52,6 +57,7 @@ pub struct Settings {
     pub quick_steps: Option<Vec<QuickStep>>,
     pub signatures: Option<(String, String)>,
     pub policy: Option<(String, String)>,
+    pub ai: Option<AiForm>,
     pfx_password: String,
     fingerprint: String,
     purge: bool,
@@ -71,6 +77,7 @@ impl Settings {
             quick_steps: None,
             signatures: None,
             policy: None,
+            ai: None,
             pfx_password: String::new(),
             fingerprint: String::new(),
             purge: false,
@@ -90,6 +97,10 @@ impl Settings {
 
     pub fn set_auto_reply(&mut self, reply: Option<&AutoReply>, available: bool) {
         self.auto_reply = Some(AutoReplyForm::new(reply, available));
+    }
+
+    pub fn set_ai(&mut self, config: Option<&AiProviderConfig>, has_api_key: bool) {
+        self.ai = Some(AiForm::new(config, has_api_key));
     }
 
     pub fn set_policy(&mut self, p: &SecurityPolicy) {
@@ -113,6 +124,7 @@ impl Settings {
                 ui.selectable_value(&mut self.tab, Tab::AutoReply, "Trả lời tự động");
                 ui.selectable_value(&mut self.tab, Tab::Signatures, "Chữ ký");
                 ui.selectable_value(&mut self.tab, Tab::Security, "Bảo mật");
+                ui.selectable_value(&mut self.tab, Tab::Ai, "Trợ lý AI");
                 ui.selectable_value(&mut self.tab, Tab::Account, "Tài khoản");
             });
             ui.separator();
@@ -122,6 +134,7 @@ impl Settings {
                 Tab::AutoReply => intent = self.auto_reply_tab(ui),
                 Tab::Signatures => intent = self.signatures_tab(ui),
                 Tab::Security => intent = self.security_tab(ui),
+                Tab::Ai => intent = self.ai_tab(ui),
                 Tab::Account => intent = self.account_tab(ui),
             });
             if let Some((note, error)) = &self.note {
@@ -369,6 +382,68 @@ impl Settings {
         None
     }
 
+    fn ai_tab(&mut self, ui: &mut eframe::egui::Ui) -> Option<SettingsIntent> {
+        use eframe::egui::{self, RichText};
+        let Some(form) = &mut self.ai else {
+            ui.spinner();
+            return None;
+        };
+        ui.label(
+            RichText::new(
+                "Không đăng nhập bằng tài khoản AI: dùng API key của riêng bạn (lưu trong Windows Credential Manager, không ghi ra tệp) \
+                 hoặc mô hình chạy ngay trên máy này. Thư đã mã hóa không bao giờ được gửi tới AI đám mây; AI không bao giờ tự gửi thư.",
+            )
+            .weak(),
+        );
+        ui.checkbox(&mut form.enabled, "Bật Trợ lý AI");
+        egui::Grid::new("ai_settings").num_columns(2).show(ui, |ui| {
+            ui.label("Nhà cung cấp");
+            let before = form.kind;
+            egui::ComboBox::from_id_salt("ai_kind").selected_text(kind_name(form.kind)).show_ui(ui, |ui| {
+                for kind in AiProviderKind::ALL {
+                    ui.selectable_value(&mut form.kind, kind, kind_name(kind));
+                }
+            });
+            if form.kind != before {
+                form.endpoint = form.kind.default_endpoint().to_owned();
+            }
+            ui.end_row();
+            ui.label("Địa chỉ API");
+            ui.text_edit_singleline(&mut form.endpoint);
+            ui.end_row();
+            ui.label("Mô hình");
+            ui.add(egui::TextEdit::singleline(&mut form.model).hint_text("ví dụ: llama3.1:8b"));
+            ui.end_row();
+            if form.kind.is_cloud() {
+                ui.label("API key");
+                let hint = if form.has_api_key { "đã lưu — để trống để giữ nguyên" } else { "dán API key của bạn" };
+                ui.add(egui::TextEdit::singleline(&mut form.api_key).password(true).hint_text(hint));
+                ui.end_row();
+            }
+        });
+        if !form.kind.is_cloud() {
+            ui.label(RichText::new("Mô hình cục bộ chỉ được dùng địa chỉ loopback (127.0.0.1, ::1, localhost).").weak());
+        }
+        let mut intent = None;
+        ui.horizontal(|ui| {
+            if ui.button("Lưu cấu hình AI").clicked() {
+                let config = AiProviderConfig {
+                    kind: form.kind,
+                    endpoint: form.endpoint.trim().to_owned(),
+                    model: form.model.trim().to_owned(),
+                    enabled: form.enabled,
+                };
+                let key = std::mem::take(&mut form.api_key);
+                let api_key = (form.kind.is_cloud() && !key.trim().is_empty()).then_some(key);
+                intent = Some(SettingsIntent::SaveAi { config, api_key });
+            }
+            if ui.button("Xóa cấu hình và API key").clicked() {
+                intent = Some(SettingsIntent::ClearAi);
+            }
+        });
+        intent
+    }
+
     fn account_tab(&mut self, ui: &mut eframe::egui::Ui) -> Option<SettingsIntent> {
         use eframe::egui::{Color32, RichText};
         let mut intent = None;
@@ -385,6 +460,41 @@ impl Settings {
             intent = Some(SettingsIntent::RemoveAccount { purge: self.purge });
         }
         intent
+    }
+}
+
+/// The AI provider being edited. The API key typed here is handed to the engine once and
+/// cleared; the stored key is never shown.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AiForm {
+    pub kind: AiProviderKind,
+    pub endpoint: String,
+    pub model: String,
+    pub enabled: bool,
+    pub api_key: String,
+    pub has_api_key: bool,
+}
+
+impl std::fmt::Debug for AiForm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AiForm").field("kind", &self.kind).field("endpoint", &self.endpoint).field("model", &self.model).finish_non_exhaustive()
+    }
+}
+
+impl AiForm {
+    fn new(config: Option<&AiProviderConfig>, has_api_key: bool) -> Self {
+        let c = config.cloned().unwrap_or_else(|| AiProviderConfig::new(AiProviderKind::Ollama, ""));
+        Self { kind: c.kind, endpoint: c.endpoint, model: c.model, enabled: c.enabled, api_key: String::new(), has_api_key }
+    }
+}
+
+fn kind_name(kind: AiProviderKind) -> &'static str {
+    match kind {
+        AiProviderKind::Claude => "Claude (Anthropic) — API key",
+        AiProviderKind::OpenAi => "OpenAI — API key",
+        AiProviderKind::Gemini => "Gemini (Google) — API key",
+        AiProviderKind::Ollama => "Ollama — trên máy này",
+        AiProviderKind::LmStudio => "LM Studio — trên máy này",
     }
 }
 

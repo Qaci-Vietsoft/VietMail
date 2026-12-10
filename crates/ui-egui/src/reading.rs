@@ -7,7 +7,7 @@
 
 use eframe::egui::{self, Color32, RichText, Ui};
 use vietmail_core_types::{
-    DisplayBlock, EmailAddress, ImageSource, ImageState, Inline, ItipMethod, Keyword, MailboxId, MessageId, PhishingWarning, RsvpResponse, UtcTimestamp,
+    AiLanguage, AiSummary, DisplayBlock, EmailAddress, ImageSource, ImageState, Inline, ItipMethod, Keyword, MailboxId, MessageId, PhishingWarning, RsvpResponse, UtcTimestamp,
     dangerous_extension,
 };
 use vietmail_engine::{AttachmentView, InvitationApproval, InvitationView, MessageView, UnsubscribeOption};
@@ -99,6 +99,26 @@ pub enum ReadIntent {
     QuickStep { name: String },
     /// Save the summary table of this message's invoices (CSV).
     ExportInvoices,
+    /// AI assistant: summarise the conversation of this message.
+    AiSummarize,
+    /// AI assistant: translate this message.
+    AiTranslate { target: AiLanguage },
+    /// AI assistant: suggest up to three short replies.
+    AiSuggestReplies,
+    /// Open a reply draft starting with this suggestion (never sent by itself).
+    AiUseReply { text: String },
+    /// Hide the assistant's answer.
+    AiDismiss,
+}
+
+/// What the AI assistant answered about a message, shown above its text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AiPanel {
+    Busy,
+    Summary { summary: AiSummary, messages: u32 },
+    Translation(String),
+    Suggestions(Vec<String>),
+    Error(String),
 }
 
 /// The wake times offered by the "Tạm ẩn" menu.
@@ -159,6 +179,8 @@ pub struct ReadContext {
     pub invoices: Vec<vietmail_engine::EInvoiceView>,
     /// Attachments whose name or text matched the current search.
     pub matched_files: Vec<String>,
+    /// The AI assistant's last answer about this message.
+    pub ai: Option<AiPanel>,
 }
 
 const DANGER: Color32 = Color32::from_rgb(190, 40, 40);
@@ -273,6 +295,20 @@ pub fn message(
                 ask(ReadIntent::ReportPhishing);
             }
         });
+        ui.menu_button("✨ Trợ lý AI", |ui| {
+            for (label, i) in [
+                ("Tóm tắt hội thoại", ReadIntent::AiSummarize),
+                ("Dịch sang tiếng Việt", ReadIntent::AiTranslate { target: AiLanguage::Vietnamese }),
+                ("Dịch sang tiếng Anh", ReadIntent::AiTranslate { target: AiLanguage::English }),
+                ("Gợi ý trả lời nhanh", ReadIntent::AiSuggestReplies),
+            ] {
+                if ui.button(label).clicked() {
+                    ask(i);
+                    ui.close();
+                }
+            }
+            ui.label(RichText::new("Thư mã hóa không bao giờ được gửi tới AI đám mây.").weak().small());
+        });
         ui.menu_button("🖨 In", |ui| {
             if ui.button("Xuất bản in HTML…").clicked() {
                 ask(ReadIntent::Print);
@@ -333,6 +369,9 @@ pub fn message(
         }
         Some(Ok(view)) => {
             security_band(ui, &SecurityBand::of(view));
+            if let Some(panel) = &context.ai {
+                ai_panel(ui, panel, &mut ask);
+            }
             let blocked = count_blocked_images(&view.blocks);
             if blocked > 0 {
                 ui.horizontal_wrapped(|ui| {
@@ -409,6 +448,53 @@ pub fn message(
         }
     }
     intent
+}
+
+/// The assistant's answer: a summary with its action items, a translation, or reply
+/// suggestions that each open a draft (nothing is sent from here).
+fn ai_panel(ui: &mut Ui, panel: &AiPanel, ask: &mut impl FnMut(ReadIntent)) {
+    let accent = Color32::from_rgb(110, 70, 170);
+    egui::Frame::new().fill(accent.gamma_multiply(0.10)).inner_margin(8.0).corner_radius(4.0).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("✨ Trợ lý AI").strong().color(accent));
+            if !matches!(panel, AiPanel::Busy) && ui.small_button("✕").on_hover_text("Ẩn").clicked() {
+                ask(ReadIntent::AiDismiss);
+            }
+        });
+        match panel {
+            AiPanel::Busy => {
+                ui.spinner();
+            }
+            AiPanel::Summary { summary, messages } => {
+                ui.label(RichText::new(format!("Tóm tắt {messages} thư:")).weak());
+                ui.label(&summary.summary);
+                if !summary.action_items.is_empty() {
+                    ui.label(RichText::new("Việc cần làm:").strong());
+                    for item in &summary.action_items {
+                        ui.label(format!("☐ {item}"));
+                    }
+                }
+            }
+            AiPanel::Translation(text) => {
+                ui.label(text);
+            }
+            AiPanel::Suggestions(list) if list.is_empty() => {
+                ui.label("Không có gợi ý nào.");
+            }
+            AiPanel::Suggestions(list) => {
+                ui.label(RichText::new("Chọn một gợi ý để mở bản nháp trả lời (bạn tự kiểm tra và bấm Gửi):").weak());
+                for s in list {
+                    if ui.button(s).clicked() {
+                        ask(ReadIntent::AiUseReply { text: s.clone() });
+                    }
+                }
+            }
+            AiPanel::Error(e) => {
+                ui.colored_label(DANGER, e);
+            }
+        }
+    });
+    ui.add_space(4.0);
 }
 
 /// The meeting card: what, when (Vietnam time), where, who organises, how far it is trusted,

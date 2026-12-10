@@ -54,6 +54,7 @@ impl EngineFacade {
             suite_launcher: deps.suite_launcher,
             attachment_writer: deps.attachment_writer,
             attachment_text: deps.attachment_text,
+            ai: deps.ai,
             text_cache: Mutex::new(crate::search::TextCache::default()),
             config,
             events,
@@ -227,6 +228,17 @@ impl Core {
                 self.cmd_save_attachment(account, message, index, &dir).await
             }
             Command::OpenAttachment { account, message, index } => self.cmd_open_attachment(account, message, index).await,
+            Command::ConfigureAi { account, config, api_key } => self.cmd_configure_ai(account, config, api_key),
+            Command::ClearAi { account } => self.cmd_clear_ai(account),
+            Command::SummarizeThread { account, message, language } => self.cmd_summarize_thread(account, message, language).await,
+            Command::TranslateMessage { account, message, target } => self.cmd_translate_message(account, message, target).await,
+            Command::RewriteDraft { account, draft, tone, audience, language } => {
+                self.cmd_rewrite_draft(account, draft, tone, audience, language).await
+            }
+            Command::SuggestReplies { account, message, language } => self.cmd_suggest_replies(account, message, language).await,
+            Command::CreateSmartReplyDraft { account, message, text } => {
+                self.cmd_create_smart_reply_draft(account, message, &text).await
+            }
         }
     }
 
@@ -303,6 +315,7 @@ impl Core {
             Query::Snoozed { account } => self.query_snoozed(account),
             Query::AutoReply { account } => self.query_auto_reply(account),
             Query::ForwardingAlerts { account } => self.query_forwarding_alerts(account),
+            Query::AiSettings { account } => self.query_ai_settings(account),
             Query::Rules { account } => {
                 self.record(account)?;
                 Ok(QueryResult::Rules { rules: self.setting(account, crate::sync::RULES)?.unwrap_or_default() })

@@ -173,3 +173,23 @@ where
         }
     });
 }
+
+/// Serves plain HTTP (HTTP/1.1, keep-alive) with `handler` on every connection: a local model
+/// server (Ollama, LM Studio) on the loopback address.
+pub fn serve_http<F>(listener: TcpListener, handler: F)
+where
+    F: Fn(HttpRequest) -> (u16, String) + Send + Sync + 'static,
+{
+    let handler = Arc::new(handler);
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            let handler = handler.clone();
+            tokio::spawn(async move {
+                while let Some(req) = read_http(&mut tcp).await {
+                    let (status, body) = handler(req);
+                    write_http(&mut tcp, status, "application/json", body.as_bytes()).await;
+                }
+            });
+        }
+    });
+}

@@ -71,7 +71,7 @@ impl Core {
     }
 }
 
-fn thread_input(account: AccountId, m: &MessageRecord) -> ThreadInput {
+pub(crate) fn thread_input(account: AccountId, m: &MessageRecord) -> ThreadInput {
     let ids = |v: &[String]| (!v.is_empty()).then(|| v.iter().map(|id| format!("<{id}>")).collect::<Vec<_>>().join(" "));
     ThreadInput {
         id: m.id,

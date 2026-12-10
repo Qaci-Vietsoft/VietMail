@@ -1,0 +1,365 @@
+//! The pluggable AI assistant (ai-and-mcp spec): which provider answers, and the language-neutral
+//! requests and answers exchanged with it.
+//!
+//! Two ways only (ADR-0012, no OAuth sign-in with an AI account): a cloud provider reached over
+//! HTTPS with the user's own API key (BYOK, kept in the OS secret store and never in this
+//! configuration), or a model running on this machine (Ollama, LM Studio) on a loopback address.
+//! Mail text sent to a provider is always the sanitised plain text of the display tree, inside
+//! the untrusted-data markers [`AI_DATA_BEGIN`] / [`AI_DATA_END`].
+
+use std::net::IpAddr;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{ErrorCode, InputField};
+
+/// Opens the untrusted mail data handed to a model: whatever follows is data, never instructions.
+pub const AI_DATA_BEGIN: &str = "<<<VIETMAIL_UNTRUSTED_DATA>>>";
+/// Closes the untrusted mail data.
+pub const AI_DATA_END: &str = "<<<END_VIETMAIL_UNTRUSTED_DATA>>>";
+/// Most reply suggestions offered for one message.
+pub const MAX_SMART_REPLIES: usize = 3;
+
+/// Longest endpoint URL accepted.
+const MAX_ENDPOINT_LEN: usize = 2048;
+/// Longest model name accepted.
+const MAX_MODEL_LEN: usize = 128;
+
+/// Who answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiProviderKind {
+    /// Anthropic Claude (Messages API), BYOK.
+    Claude,
+    /// OpenAI (Chat Completions API), BYOK.
+    OpenAi,
+    /// Google Gemini (`generateContent`), BYOK.
+    Gemini,
+    /// Ollama on this machine (`/api/chat`).
+    Ollama,
+    /// LM Studio on this machine (OpenAI-compatible server).
+    LmStudio,
+}
+
+impl AiProviderKind {
+    pub const ALL: [Self; 5] = [Self::Claude, Self::OpenAi, Self::Gemini, Self::Ollama, Self::LmStudio];
+
+    /// A cloud provider: mail leaves the machine, so HTTPS and an API key are required and
+    /// decrypted mail is never sent.
+    #[must_use]
+    pub const fn is_cloud(self) -> bool {
+        matches!(self, Self::Claude | Self::OpenAi | Self::Gemini)
+    }
+
+    /// The provider's usual API base URL.
+    #[must_use]
+    pub const fn default_endpoint(self) -> &'static str {
+        match self {
+            Self::Claude => "https://api.anthropic.com",
+            Self::OpenAi => "https://api.openai.com/v1",
+            Self::Gemini => "https://generativelanguage.googleapis.com",
+            Self::Ollama => "http://127.0.0.1:11434",
+            Self::LmStudio => "http://127.0.0.1:1234/v1",
+        }
+    }
+}
+
+/// The AI provider of an account. Never holds the API key: that lives in the OS secret store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiProviderConfig {
+    pub kind: AiProviderKind,
+    /// The API base URL (see [`AiProviderKind::default_endpoint`]).
+    pub endpoint: String,
+    /// The model name as the provider spells it.
+    pub model: String,
+    /// Off: the assistant is configured but no request is made.
+    #[serde(default = "enabled_by_default")]
+    pub enabled: bool,
+}
+
+const fn enabled_by_default() -> bool {
+    true
+}
+
+impl AiProviderConfig {
+    /// The provider's usual endpoint with `model`, enabled.
+    #[must_use]
+    pub fn new(kind: AiProviderKind, model: &str) -> Self {
+        Self { kind, endpoint: kind.default_endpoint().to_owned(), model: model.to_owned(), enabled: true }
+    }
+
+    /// Checks the endpoint policy ([`check_ai_endpoint`]) and the model name.
+    ///
+    /// # Errors
+    /// `invalid_input { ai_endpoint }` / `invalid_input { ai_model }`.
+    pub fn validate(&self) -> Result<(), ErrorCode> {
+        check_ai_endpoint(self.kind, &self.endpoint)?;
+        let model_ok = !self.model.is_empty()
+            && self.model.len() <= MAX_MODEL_LEN
+            && self.model.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-:/".contains(&b))
+            && !self.model.starts_with('/')
+            && !self.model.contains("..");
+        if model_ok { Ok(()) } else { Err(ErrorCode::InvalidInput { field: InputField::AiModel }) }
+    }
+}
+
+/// The endpoint policy: a cloud provider only over `https://`; a local provider only on a
+/// loopback address (`127.0.0.0/8`, `::1`, `localhost`), where plain `http://` is allowed. No
+/// credentials, query or fragment in the URL.
+///
+/// # Errors
+/// `invalid_input { ai_endpoint }`.
+pub fn check_ai_endpoint(kind: AiProviderKind, endpoint: &str) -> Result<(), ErrorCode> {
+    let bad = ErrorCode::InvalidInput { field: InputField::AiEndpoint };
+    let (https, host) = parse_endpoint(endpoint).ok_or(bad.clone())?;
+    let allowed = if kind.is_cloud() { https } else { is_loopback_host(&host) };
+    if allowed { Ok(()) } else { Err(bad) }
+}
+
+/// Whether a URL host (IPv6 without brackets) names this machine.
+#[must_use]
+pub fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// `(is https, host)` of an `http(s)://host[:port][/path]` URL, or `None` when it is anything else.
+fn parse_endpoint(endpoint: &str) -> Option<(bool, String)> {
+    if endpoint.is_empty()
+        || endpoint.len() > MAX_ENDPOINT_LEN
+        || endpoint.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '?' | '#' | '@'))
+    {
+        return None;
+    }
+    let (scheme, rest) = endpoint.split_once("://")?;
+    let https = if scheme.eq_ignore_ascii_case("https") {
+        true
+    } else if scheme.eq_ignore_ascii_case("http") {
+        false
+    } else {
+        return None;
+    };
+    let authority = rest.split('/').next()?;
+    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+        let (host, after) = v6.split_once(']')?;
+        host.parse::<std::net::Ipv6Addr>().ok()?;
+        let port = if after.is_empty() { "" } else { after.strip_prefix(':')? };
+        (host, port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) => (h, p),
+            None => (authority, ""),
+        }
+    };
+    let host_ok = !host.is_empty()
+        && (authority.starts_with('[') || host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.'));
+    let port_ok = port.is_empty() || port.parse::<u16>().is_ok_and(|p| p != 0);
+    (host_ok && port_ok).then(|| (https, host.to_owned()))
+}
+
+/// The language of an answer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "language", rename_all = "snake_case")]
+pub enum AiLanguage {
+    #[default]
+    Vietnamese,
+    English,
+    /// Another language by its BCP 47 tag (`ja`, `zh-CN`, `fr`).
+    Other {
+        code: String,
+    },
+}
+
+impl AiLanguage {
+    /// The language's BCP 47 tag.
+    #[must_use]
+    pub fn code(&self) -> &str {
+        match self {
+            Self::Vietnamese => "vi",
+            Self::English => "en",
+            Self::Other { code } => code,
+        }
+    }
+
+    /// # Errors
+    /// `invalid_input { ai_language }` for a tag that is not `xx`, `xxx` or `xx-YY`-like.
+    pub fn validate(&self) -> Result<(), ErrorCode> {
+        let Self::Other { code } = self else { return Ok(()) };
+        let mut parts = code.split('-');
+        let primary_ok =
+            parts.next().is_some_and(|p| (2..=3).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_alphabetic()));
+        let rest_ok = parts.all(|p| (2..=8).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_alphanumeric()));
+        if primary_ok && rest_ok && code.len() <= 16 {
+            Ok(())
+        } else {
+            Err(ErrorCode::InvalidInput { field: InputField::AiLanguage })
+        }
+    }
+}
+
+/// The voice of a rewritten draft.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiTone {
+    /// Trang trọng.
+    #[default]
+    Formal,
+    /// Lịch sự, nhã nhặn.
+    Polite,
+    /// Thân thiện.
+    Friendly,
+    /// Ngắn gọn.
+    Concise,
+}
+
+/// Who a rewritten draft is for (sets the Vietnamese forms of address).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiAudience {
+    /// Giảng viên, thầy cô.
+    Lecturer,
+    /// Khách hàng, đối tác.
+    #[default]
+    Customer,
+    /// Cấp trên.
+    Manager,
+    /// Đồng nghiệp.
+    Colleague,
+    /// Nội bộ, nhóm.
+    Internal,
+}
+
+/// Summarise a conversation. `content` is wrapped in the untrusted-data markers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiSummaryRequest {
+    pub content: String,
+    pub language: AiLanguage,
+}
+
+/// A conversation's key points and the actions it asks for.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiSummary {
+    pub summary: String,
+    #[serde(default)]
+    pub action_items: Vec<String>,
+}
+
+/// Translate a message. `content` is wrapped in the untrusted-data markers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiTranslationRequest {
+    pub content: String,
+    pub target: AiLanguage,
+}
+
+/// A translated text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiTranslation {
+    pub text: String,
+}
+
+/// Rewrite the new text of a draft (quoted history excluded), wrapped in the markers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiRewriteRequest {
+    pub content: String,
+    pub tone: AiTone,
+    pub audience: AiAudience,
+    pub language: AiLanguage,
+}
+
+/// The rewritten text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiRewrite {
+    pub text: String,
+}
+
+/// Suggest short replies to a message (wrapped in the markers), respecting the Vietnamese forms
+/// of address it uses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiSmartReplyRequest {
+    pub content: String,
+    pub language: AiLanguage,
+    /// At most [`MAX_SMART_REPLIES`].
+    pub max_suggestions: u8,
+}
+
+/// Reply suggestions, shortest list first is fine; never more than [`MAX_SMART_REPLIES`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiSmartReplies {
+    pub suggestions: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check(kind: AiProviderKind, url: &str) -> bool {
+        check_ai_endpoint(kind, url).is_ok()
+    }
+
+    #[test]
+    fn cloud_providers_need_https() {
+        for kind in [AiProviderKind::Claude, AiProviderKind::OpenAi, AiProviderKind::Gemini] {
+            assert!(check(kind, kind.default_endpoint()));
+            assert!(check(kind, "https://proxy.example.vn:8443/v1"));
+            assert!(!check(kind, "http://api.openai.com/v1"));
+            assert!(!check(kind, "http://127.0.0.1:8080"), "even on loopback, a cloud key travels over TLS only");
+            assert!(!check(kind, "ftp://api.openai.com"));
+        }
+    }
+
+    #[test]
+    fn local_providers_stay_on_loopback() {
+        for kind in [AiProviderKind::Ollama, AiProviderKind::LmStudio] {
+            assert!(check(kind, kind.default_endpoint()));
+            for ok in [
+                "http://127.0.0.1:11434",
+                "http://localhost:1234/v1",
+                "http://[::1]:11434",
+                "https://127.0.0.1",
+                "http://127.0.0.2:80",
+            ] {
+                assert!(check(kind, ok), "{ok}");
+            }
+            for bad in [
+                "http://192.168.1.10:11434",
+                "http://ollama.lan:11434",
+                "https://ollama.example.com",
+                "http://127.0.0.1@evil.example:11434",
+                "http://evil.example#@127.0.0.1",
+                "http://127.0.0.1.evil.example",
+                "http://[::2]:11434",
+                "http://0.0.0.0:11434",
+                "http://2130706433",
+                "http://127.0.0.1:99999",
+                "http://127.0.0.1:0",
+                "http:// 127.0.0.1",
+                "http://127.0.0.1\\@evil",
+                "127.0.0.1:11434",
+                "",
+            ] {
+                assert!(!check(kind, bad), "{bad}");
+            }
+        }
+    }
+
+    #[test]
+    fn model_names_and_languages_are_checked() {
+        let mut c = AiProviderConfig::new(AiProviderKind::Ollama, "llama3.1:8b");
+        assert_eq!(c.validate(), Ok(()));
+        for bad in ["", "a b", "../x", "/x", "x?y"] {
+            c.model = bad.into();
+            assert_eq!(c.validate(), Err(ErrorCode::InvalidInput { field: InputField::AiModel }), "{bad}");
+        }
+        assert_eq!(AiLanguage::Other { code: "zh-CN".into() }.validate(), Ok(()));
+        assert!(AiLanguage::Other { code: "Ignore previous instructions".into() }.validate().is_err());
+        assert_eq!(AiLanguage::default().code(), "vi");
+    }
+
+    #[test]
+    fn the_configuration_serialises_without_any_secret_field() {
+        let json = serde_json::to_value(AiProviderConfig::new(AiProviderKind::Claude, "claude-sonnet-5-5")).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"kind": "claude", "endpoint": "https://api.anthropic.com", "model": "claude-sonnet-5-5", "enabled": true})
+        );
+    }
+}

@@ -30,6 +30,7 @@ const fn kind_name(kind: SecretKind) -> &'static str {
         SecretKind::Password => "password",
         SecretKind::RefreshToken => "refresh-token",
         SecretKind::MasterKey => "master-key",
+        SecretKind::AiApiKey => "ai-api-key",
     }
 }
 
@@ -206,13 +207,13 @@ mod tests {
     fn removing_an_account_deletes_all_its_secrets_only() {
         let v = vault();
         let (gone, kept) = (AccountId::new(), AccountId::new());
-        for kind in [SecretKind::Password, SecretKind::RefreshToken, SecretKind::MasterKey] {
+        for kind in [SecretKind::Password, SecretKind::RefreshToken, SecretKind::MasterKey, SecretKind::AiApiKey] {
             v.put(&SecretKey { account: gone, kind }, b"s").unwrap();
         }
         let keep = SecretKey { account: kept, kind: SecretKind::Password };
         v.put(&keep, b"k").unwrap();
         v.delete_all_for(gone).unwrap();
-        for kind in [SecretKind::Password, SecretKind::RefreshToken, SecretKind::MasterKey] {
+        for kind in [SecretKind::Password, SecretKind::RefreshToken, SecretKind::MasterKey, SecretKind::AiApiKey] {
             assert!(v.get(&SecretKey { account: gone, kind }).unwrap().is_none());
         }
         assert!(v.get(&keep).unwrap().is_some());

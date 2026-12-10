@@ -12,7 +12,7 @@ Frontend (UI, vietmail-cli, vietmail-mcp)
    │  Command / Query (JSON)        ▲ CommandResult / QueryResult / ErrorCode
    ▼                                │ DomainEvent (broadcast)
 EngineFacade  ── chạy trên tokio runtime riêng, không phụ thuộc UI
-   │  ports (MailStore, MailBackend, SecretStore, KeyProvider, PrintService…)
+   │  ports (MailStore, MailBackend, SecretStore, KeyProvider, PrintService, AiProvider…)
 storage · net · platform-win  (nối bởi composition root: crates/host)
 ```
 
@@ -65,6 +65,9 @@ Thao tác trên thư được ghi cục bộ trước và đưa vào hàng đợ
 | Bảo mật | `import_pkcs12`, `set_pgp_identity`, `import_public_key`, `confirm_key_fingerprint`, `allow_remote_images`, `set_security_policy` | `certificate` / `keys` / `done` |
 | Lịch họp | `respond_to_invitation {response: accepted\|tentative\|declined}`, `remove_cancelled_event` | `invitation_answered {item, calendar: synced\|failed\|missing}` / `done` |
 | Tệp đính kèm | `save_attachment {index, dir}`, `open_attachment {index}` | `saved_file {path}` / `opened_file {app, path}` |
+| Trợ lý AI — cấu hình | `configure_ai {config: AiProviderConfig, api_key?}`, `clear_ai` | `done` |
+| Trợ lý AI — thao tác | `summarize_thread {message, language?}`, `translate_message {message, target?}`, `suggest_replies {message, language?}` | `ai_summary {summary: {summary, action_items}, messages}` / `ai_translation {translation: {text}}` / `smart_replies {suggestions}` |
+| Trợ lý AI — bản nháp | `rewrite_draft {draft, tone, audience, language?}`, `create_smart_reply_draft {message, text}` | `draft` |
 
 Quy tắc Frontend phải tôn trọng:
 - **Gửi**: `send` trả `possible_missing_attachment {matched_phrase}` khi nội dung nhắc tới tệp đính kèm mà chưa đính; hỏi người dùng rồi gửi lại với `acknowledge_no_attachment: true`. Hoàn tác gửi: `undo_window` 5–30 s rồi `undo_send`.
@@ -72,6 +75,10 @@ Quy tắc Frontend phải tôn trọng:
 - **Bản nháp của agent**: `create_agent_draft` đặt `Draft.created_by_agent = true`; cờ giữ nguyên qua `update_draft` cho tới khi gửi. UI phải đánh dấu rõ các bản nháp này. Chỉ người dùng bấm Gửi.
 - **Ảnh từ xa**: không bao giờ tự tải. `ImageState::remote_allowed` chỉ xuất hiện khi người dùng cho phép người gửi (`allow_remote_images`), và không bao giờ cho thư trong `Junk` hay thư có phần đã giải mã.
 - **Xung đột**: `conflict` / `ConflictDetected` nghĩa là không có gì bị ghi đè; hiển thị và để người dùng chọn.
+- **Trợ lý AI (Plug-in AI, ADR-0012)**: chỉ hai cách — API key của người dùng (BYOK: `claude`, `open_ai`, `gemini`) hoặc mô hình chạy trên máy (`ollama`, `lm_studio`); **không có luồng đăng nhập OAuth tài khoản AI**. `AiProviderConfig {kind, endpoint, model, enabled}` không có trường bí mật; `api_key` (`AiApiKey`, serialize thành chuỗi rỗng, `Debug` che) chỉ vào `SecretStore` (`SecretKind::AiApiKey`). `api_key` bỏ trống giữ key cũ khi nhà cung cấp và endpoint không đổi; đổi nhà cung cấp/endpoint thì key cũ bị xóa (key không bao giờ đi theo tới host khác); chuỗi rỗng xóa key. Cloud bắt buộc `https://` và có key (`invalid_input {ai_endpoint}` / `{ai_api_key}`); local chỉ địa chỉ loopback `127.0.0.0/8`, `::1`, `localhost` (HTTP thường được phép), mọi host khác bị từ chối. URL không được có thông tin đăng nhập, query hay fragment. Model chỉ gồm `A-Z a-z 0-9 . _ - : /` (`invalid_input {ai_model}`). Chưa cấu hình, đã tắt, hoặc engine không có adapter → `capability_missing {ai_assistant}`.
+  - Dữ liệu gửi đi chỉ là **văn bản của cây hiển thị đã làm sạch** (`DisplayBlock`: chữ, tiêu đề, danh sách, bảng; chữ của liên kết nhưng không có đích; không ảnh, HTML, script, style), bỏ ký tự điều khiển, nằm giữa `<<<VIETMAIL_UNTRUSTED_DATA>>>` … `<<<END_VIETMAIL_UNTRUSTED_DATA>>>` (chuỗi `<<<`/`>>>` trong thư bị vô hiệu hóa để thư không thể đóng khối dữ liệu). Mỗi thư ≤ 16 KiB, mỗi yêu cầu ≤ 48 KiB (hội thoại dài giữ các thư mới nhất). `summarize_thread` gom cả hội thoại chứa `message` (bỏ phần trích dẫn khi có nhiều thư).
+  - **Bất biến mật mã / EFAIL**: với nhà cung cấp cloud, nếu thư — hoặc **bất kỳ thư nào trong hội thoại** — được mã hóa S/MIME / OpenPGP (cờ `encrypted`, cấu trúc MIME, hoặc có phần được giải mã khi đọc), engine dừng **trước mọi lệnh gọi mạng** với `encrypted_content_blocked_for_cloud_ai`. `rewrite_draft` cũng bị chặn cho bản nháp bật mã hóa hoặc trả lời thư mã hóa. Mô hình cục bộ được đọc thư đã giải mã (chỉ trong RAM).
+  - AI **không bao giờ gửi thư**: `rewrite_draft` chỉ viết lại phần thư mới (giữ nguyên lịch sử trích dẫn `>` / "Original/Forwarded message") và lưu vào bản nháp (bản nháp đã vào Outbox → `invalid_transition`); `suggest_replies` trả tối đa 3 gợi ý ngắn, tôn trọng xưng hô tiếng Việt; `create_smart_reply_draft` tạo bản nháp `Reply` bắt đầu bằng gợi ý đã chọn (`invalid_input {ai_suggestion}` khi rỗng / > 1000 ký tự) — không có gì vào Outbox cho tới khi người dùng bấm Gửi. `language`/`target` mặc định tiếng Việt (`{"language":"vietnamese"}`, `english`, hoặc `other {code}` theo BCP 47).
 - **Lời mời họp**: `MessageView.invitation` (chỉ thư không mã hóa) có `method` (`request`/`cancel`), `event` (giờ đã quy đổi trong `start.utc` khi biết múi giờ), `approval: trusted|pending_approval`, `my_status`, `answered`, `can_respond`. Không gì được đưa vào `VietCalendar` khi thư tới; chỉ khi người dùng bấm trả lời (`respond_to_invitation`) hoặc xóa cuộc họp đã hủy. Lời mời `pending_approval` (người lạ, hoặc thư có cảnh báo) phải hiện cảnh báo rõ. Phản hồi iMIP `METHOD:REPLY` luôn được gửi qua Outbox kể cả khi `calendar` là `missing`/`failed`. `.ics` hỏng hoặc > 1 MiB / > 50 sự kiện: không có `invitation`, thư vẫn hiển thị.
 - **Trả lời trực tiếp tới / xác nhận đã đọc** (RFC 8098): `DraftContent.reply_to` ghi header `Reply-To`; `request_read_receipt: true` ghi `Disposition-Notification-To` là địa chỉ gửi. Khi nhận, `MessageView.read_receipt {to, differs_from_sender}` chỉ **đề nghị** — engine không bao giờ tự gửi. Người dùng chọn `send_read_receipt` (thư `multipart/report` qua Outbox) hoặc `decline_read_receipt`; cả hai đặt keyword `$MDNSent` (RFC 3503) để không thiết bị nào hỏi lại. Không đề nghị trong `Junk` hay với thư của chính mình; `differs_from_sender` phải được cảnh báo (xác nhận sẽ tới bên thứ ba).
 - **Dọn thư / Thao tác nhanh**: mọi thay đổi đi qua đúng các lệnh thư thường (ghi cục bộ trước, vào `pending-ops`). `move_all_and_future` lưu thêm một bộ lọc `From is <sender>` → chuyển thư mục. Một Quick Step có 1–10 bước (`add_label`, `mark_read`, `mark_unread`, `flag`, `pin`, `move_to`, `archive`, `delete`); bước chuyển/lưu trữ/xóa chỉ được là bước cuối; tên không trùng (không phân biệt hoa thường). Chạy dừng ở bước đầu tiên bị từ chối, các bước trước vẫn giữ.
@@ -107,6 +114,7 @@ Quy tắc Frontend phải tôn trọng:
 | `auto_reply {account}` | `auto_reply {reply, available}` | `reply` là bản đã lưu lần cuối; `available` theo `vacation_sieve` |
 | `forwarding_alerts {account}` | `forwarding_alerts {alerts: [{target_address, source, detected_at}]}` | Các chuyển tiếp ra ngoài chưa được xác nhận |
 | `attachments {account, message}` | `attachments` (`AttachmentView`: `index`, `name`, `size`, `content_type`, `blocked`, `suite_app`) | Rỗng khi chưa tải thân thư hoặc thư mã hóa. `suite_app` chỉ có khi tệp an toàn và đúng định dạng |
+| `ai_settings {account}` | `ai_settings {config?, has_api_key}` | Cấu hình AI đã lưu; key không bao giờ rời `SecretStore` |
 | `attachment_matches {account, message, query}` | `attachment_matches {names: [SafeFileName]}` | Tên tệp khớp để hiển thị cạnh kết quả tìm kiếm. Mỗi tệp phải khớp mọi từ khóa tự do và điều kiện `filename:`; rỗng khi chưa tải thân thư, thư mã hóa hoặc truy vấn chỉ có bộ lọc thư |
 
 ## 5. DomainEvent
@@ -122,9 +130,10 @@ Quy tắc Frontend phải tôn trọng:
 Mã không phụ thuộc ngôn ngữ; Frontend tự dịch. Nhóm chính:
 - Lưu trữ: `storage_corrupted`, `storage_format_unsupported`, `store_locked` (thư mục dữ liệu đang được tiến trình khác giữ), `storage_io`.
 - Mạng / xác thực: `tls_handshake_failed`, `starttls_refused`, `auth_required`, `network_unavailable`, `oauth_failed`, `smtp_auth_disabled_by_tenant`, `server_rejected`, `server_temporarily_unavailable`, `protocol_violation`.
-- Năng lực: `capability_missing {capability}` (`sieve`, `delayed_send`, `spell_checker`, `cloud_upload`, `print_service`, `calendar_bridge`, `suite_app_launcher`, `suite_app {app}`, `attachment_writer`, …), `platform_failure {service}`.
+- Năng lực: `capability_missing {capability}` (`sieve`, `delayed_send`, `spell_checker`, `cloud_upload`, `print_service`, `calendar_bridge`, `suite_app_launcher`, `suite_app {app}`, `attachment_writer`, `ai_assistant`, …), `platform_failure {service}`.
 - Chính sách: `permission_denied {mailbox}`, `system_folder_protected`, `dangerous_attachment_blocked`, `unsubscribe_unavailable`, `possible_missing_attachment`, `agent_not_allowed`.
 - Mật mã: `crypto_*` (thuật toán yếu, thiếu MDC, không có khóa giải mã, khóa người nhận…).
+- Trợ lý AI: `encrypted_content_blocked_for_cloud_ai` (thư mã hóa không bao giờ tới AI cloud), `invalid_input {ai_endpoint | ai_model | ai_api_key | ai_language | ai_suggestion}` (key bị nhà cung cấp từ chối HTTP 401/403 cũng là `ai_api_key`), `server_rejected` / `server_temporarily_unavailable` (429, 5xx) / `protocol_violation` với `protocol: ai_provider`.
 - Chung: `limit_exceeded {limit}`, `invalid_transition`, `not_found {entity}`, `invalid_input {field}`, `engine_shut_down`.
 
 ## 7. AccountCapabilities
@@ -190,6 +199,8 @@ Hàng rào an toàn (kiểm thử trong `apps/vietmail-mcp/src/tests.rs`):
 `Host::open(HostOptions)` mở kho, dựng engine, nối mọi tài khoản trong `servers.json`; `add_account` lưu mật khẩu vào `SecretStore`, ghi cấu hình rồi kết nối (lỗi thì không giữ lại gì); `remove_account` xóa bí mật và cấu hình. `HostOptions::windows(data_dir, background)` chọn Credential Manager, CNG/CryptoAPI và `gpg-agent` (nếu Gpg4win đang chạy). Frontend desktop nên dùng cùng `Host` để không lặp phần nối.
 
 Tìm kiếm trong tệp đính kèm dùng port `vietmail_ports::AttachmentTextExtractor::extract(source, data, budget)` trả `Result<String, ErrorCode>`. `TextSource` gồm `PlainText`, `Pdf`, `Docx`, `Xlsx`. `Host` nối bộ trích xuất mặc định qua `EngineDeps.attachment_text`; khi thiếu adapter, tìm kiếm vẫn khớp theo tên tệp.
+
+Trợ lý AI dùng port bất đồng bộ `vietmail_ports::AiProvider` (`summarize`, `translate`, `rewrite`, `smart_replies`), mỗi lệnh gọi nhận `AiConnection {config, api_key}` (key `Zeroizing`, `Debug` che) nên adapter không giữ bí mật nào. `Host` nối `vietmail_net::ai::HttpAiProvider` qua `EngineDeps.ai`: Claude `POST {endpoint}/v1/messages` (`x-api-key`, `anthropic-version`), OpenAI / LM Studio `POST {endpoint}/chat/completions` (Bearer), Gemini `POST {endpoint}/v1beta/models/{model}:generateContent` (`x-goog-api-key`), Ollama `POST {endpoint}/api/chat` (`stream: false`). Client cloud `https_only`, client local `no_proxy` với `localhost` ghim vào `127.0.0.1`/`::1`; kiểm tra lại chính sách endpoint trên URL thực gửi; không theo redirect; header key đánh dấu nhạy cảm; trả lời ≤ 2 MiB, thời gian ≤ 120 s; văn bản trả về bỏ ký tự điều khiển và dấu phân cách, ≤ 32 Ki ký tự.
 
 Engine chỉ trích xuất tệp an toàn từ thư không mã hóa đã tải thân. Mỗi tệp tối đa 10 MiB, với ngân sách trích xuất 500 ms, giới hạn giải nén 16 MiB và tối đa 256 Ki ký tự đầu ra. Lỗi `limit_exceeded {text_extraction}` hoặc `invalid_input {attachment_text}` khiến engine bỏ qua nội dung tệp. Chỉ mục lấy tối đa 2 MiB văn bản đính kèm mỗi thư. Văn bản trích xuất và chỉ mục được giữ trong bộ nhớ.
 

@@ -15,9 +15,11 @@
 //! Shared mailboxes are not listed here: the engine mounts them under their parent account.
 #![forbid(unsafe_code)]
 
+mod calendar_bridge;
 pub mod feco;
 mod oauth;
 mod servers;
+mod spell_checker;
 mod suite_apps;
 #[cfg(feature = "seed")]
 pub mod seed;
@@ -41,6 +43,8 @@ use zeroize::Zeroizing;
 use vietmail_storage::FileMailStore;
 
 pub use oauth::NewOAuthAccount;
+pub use calendar_bridge::{CALENDAR_BRIDGE_FILE, FileCalendarBridge};
+pub use spell_checker::{ProcessSpellChecker, SPELL_CHECKER_FILE};
 pub use servers::{EndpointConfig, OAuthConfig, ServerConfig, TlsMode};
 use servers::StoredServer;
 pub use suite_apps::{ProcessSuiteLauncher, SUITE_APPS_FILE};
@@ -118,7 +122,7 @@ impl Host {
     /// Opens the data directory and connects every configured account.
     ///
     /// # Errors
-    /// Storage errors (another process holds the store), an unreadable `servers.json`.
+    /// Storage errors (another process holds the store) or unreadable adapter or server configuration.
     pub async fn open(options: HostOptions) -> Result<Self, ErrorCode> {
         let HostOptions { data_dir, secrets, crypto, trust, background } = options;
         let store = Arc::new(FileMailStore::open(&data_dir)?);
@@ -126,6 +130,10 @@ impl Host {
         // One-click unsubscribe (RFC 8058) is an HTTPS POST through the same TLS trust.
         let unsubscribe = Arc::new(HttpClient::new(&trust, NETWORK_TIMEOUT)?);
         let suite_launcher = Arc::new(ProcessSuiteLauncher::load(&data_dir.join(SUITE_APPS_FILE))?);
+        let calendar_bridge = FileCalendarBridge::load(&data_dir.join(CALENDAR_BRIDGE_FILE))?
+            .map(|bridge| Arc::new(bridge) as Arc<dyn vietmail_ports::CalendarBridge>);
+        let spell_checker = ProcessSpellChecker::load(&data_dir.join(SPELL_CHECKER_FILE))?
+            .map(|checker| Arc::new(checker) as Arc<dyn vietmail_ports::SpellChecker>);
         let open_dir = data_dir.join(OPEN_ATTACHMENTS_DIR);
         std::fs::create_dir_all(&open_dir)?;
         #[cfg(windows)]
@@ -167,12 +175,10 @@ impl Host {
                 notifier,
                 crypto,
                 unsubscribe: Some(unsubscribe),
-                spell_checker: None,
+                spell_checker,
                 cloud_uploader: None,
                 print_service,
-                // VietCalendar's hand-off contract is still open (spike 0.5): RSVP replies are
-                // sent, the calendar side reports `missing`.
-                calendar_bridge: None,
+                calendar_bridge,
                 suite_launcher: Some(suite_launcher),
                 attachment_writer,
                 attachment_text: Some(Arc::new(vietmail_attachment_text::Extractor)),

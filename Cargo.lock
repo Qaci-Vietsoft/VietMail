@@ -5259,6 +5259,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",
@@ -5705,11 +5706,13 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "url",
+ "uuid",
  "vietmail-attachment-text",
  "vietmail-core-types",
  "vietmail-engine",
  "vietmail-host",
  "vietmail-mime-codec",
+ "vietmail-model",
  "vietmail-net",
  "vietmail-platform-win",
  "vietmail-ports",
@@ -6799,6 +6802,8 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]

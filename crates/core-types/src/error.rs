@@ -273,6 +273,8 @@ pub enum PlatformService {
     SuiteApp,
     SpeechRecognition,
     TextToSpeech,
+    /// Running the local Vietnamese proofing adapter.
+    SpellChecker,
 }
 
 /// Why an attachment is blocked.
@@ -378,6 +380,8 @@ pub enum LimitKind {
     /// An attachment over 10 MiB, or its text extraction over 500 ms or its decompression
     /// limits.
     TextExtraction,
+    /// A proofing request or response larger than the local subprocess protocol allows.
+    SpellCheckSize,
 }
 
 /// The kind of entity that was not found.

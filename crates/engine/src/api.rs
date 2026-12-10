@@ -562,6 +562,8 @@ pub enum Query {
         #[serde(default)]
         focus: Option<Focus>,
     },
+    /// Account-wide conversations containing a message with this label, outside Junk and Trash.
+    ThreadsByLabel { account: AccountId, label: String, sort: ThreadSort, pinned_first: bool, page: Page },
     QuickSteps { account: AccountId },
     /// The account's sender-checking settings, defaults filled in.
     SecurityPolicy { account: AccountId },
@@ -636,11 +638,11 @@ pub enum ThreadSort {
     Subject,
 }
 
-/// One conversation of a mailbox, as a list row.
+/// One conversation as a list row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadView {
     pub id: ThreadId,
-    /// The conversation's messages in this mailbox, oldest first.
+    /// The conversation's messages in the query's mailbox scope, oldest first.
     pub messages: Vec<MessageId>,
     pub total: u64,
     pub unread: u64,

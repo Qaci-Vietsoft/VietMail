@@ -1,6 +1,6 @@
 [package]
 name = "xtask"
-description = "Repository tasks: `cargo xtask layers` enforces the one-way layering of the workspace."
+description = "Repository tasks: layer enforcement and Windows release verification."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,10 @@ publish.workspace = true
 
 [dependencies]
 serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

@@ -142,10 +142,16 @@ impl Core {
         Ok(self.messages_in(account, sent.id)?.iter().any(|m| m.to.iter().chain(&m.cc).any(|a| a.same_mailbox(who))))
     }
 
-    fn hand_to_calendar(&self, handoff: &CalendarHandoff) -> CalendarSync {
+    fn calendar_pending_approval(&self, account: AccountId, message: MessageId, raw: &[u8]) -> bool {
+        !self.read_view(account, message, raw, false).is_ok_and(|view| {
+            view.invitation.is_some_and(|invite| invite.approval == InvitationApproval::Trusted)
+        })
+    }
+
+    fn hand_to_calendar(&self, handoff: &CalendarHandoff, pending_approval: bool) -> CalendarSync {
         match &self.calendar_bridge {
             None => CalendarSync::Missing,
-            Some(bridge) => match self.blocking(|| bridge.deliver(handoff)) {
+            Some(bridge) => match self.blocking(|| bridge.deliver_with_approval(handoff, pending_approval)) {
                 Ok(()) => CalendarSync::Synced,
                 Err(error) => CalendarSync::Failed { error },
             },
@@ -169,6 +175,9 @@ impl Core {
         let is_me = |a: &EmailAddress| own.iter().any(|o| o.same_mailbox(a));
         let organizer = event.organizer.clone().filter(|o| !is_me(o));
         let (ItipMethod::Request, Some(organizer)) = (method, organizer) else { return Err(invalid_calendar()) };
+        // Check trust before the background sender can move this RSVP to Sent, where it
+        // would count as previous correspondence with the organiser.
+        let pending_approval = self.calendar_bridge.is_some() && self.calendar_pending_approval(account, message, &raw);
 
         // Answer as the address the organiser invited (else the account's own).
         let invited = event.attendees.iter().find(|a| is_me(&a.address)).map(|a| a.address.clone());
@@ -209,7 +218,10 @@ impl Core {
         for attendee in event.attendees.iter_mut().filter(|a| own.iter().any(|o| o.same_mailbox(&a.address))) {
             attendee.partstat = response.partstat();
         }
-        let calendar = self.hand_to_calendar(&CalendarHandoff { account, event, action: CalendarAction::Respond { response } });
+        let calendar = self.hand_to_calendar(
+            &CalendarHandoff { account, event, action: CalendarAction::Respond { response } },
+            pending_approval,
+        );
         Ok(CommandResult::InvitationAnswered { item, calendar })
     }
 
@@ -223,7 +235,9 @@ impl Core {
         if method != ItipMethod::Cancel {
             return Err(invalid_calendar());
         }
-        self.blocking(|| bridge.deliver(&CalendarHandoff { account, event, action: CalendarAction::Cancel }))?;
+        let pending_approval = self.calendar_pending_approval(account, message, &raw);
+        let handoff = CalendarHandoff { account, event, action: CalendarAction::Cancel };
+        self.blocking(|| bridge.deliver_with_approval(&handoff, pending_approval))?;
         Ok(CommandResult::Done)
     }
 

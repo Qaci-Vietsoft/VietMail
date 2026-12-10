@@ -105,6 +105,62 @@ async fn conversations_sort_by_date_sender_and_subject_and_page() {
     assert_eq!((order(page), total), (vec!["Bảng điểm".to_owned()], 3));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn label_query_groups_across_mailboxes_and_pages_after_filtering() {
+    for (flavor, inbox, trash, junk) in [
+        (Flavor::Jmap, "Inbox", "Trash", "Junk"),
+        (Flavor::Gmail, "INBOX", "[Gmail]/Trash", "[Gmail]/Spam"),
+        (Flavor::Imap, "INBOX", "Trash", "Junk"),
+    ] {
+        let h = Harness::new();
+        let server = FakeServer::new(flavor, "me@company.example");
+        let label = "Dự án";
+        server.add_mailbox("Archive");
+        if flavor != Flavor::Imap {
+            server.add_mailbox(label);
+        }
+        let from = "An <an@school.example>";
+        let deliver_labelled = |subject, id, folder, date, pinned| {
+            let boxes = if flavor == Flavor::Imap { vec![folder] } else { vec![folder, label] };
+            let key = server.deliver(text(from, subject, id, None, subject), &boxes, at(T0 - date));
+            if flavor == Flavor::Imap {
+                server.touch_keywords(key, &["vm-label-du-an"], &[]);
+            }
+            if pinned {
+                server.touch_keywords(key, &["vm-pinned"], &[]);
+            }
+        };
+        deliver_labelled("Dự toán", "budget@x", inbox, 3 * HOUR_MS, false);
+        server.deliver(text(from, "Re: Dự toán", "reply@x", Some("budget@x"), "Bản sửa"), &["Archive"], at(T0 - HOUR_MS));
+        deliver_labelled("Kế hoạch", "plan@x", "Archive", DAY_MS, true);
+        deliver_labelled("Đã xóa", "deleted@x", trash, 0, true);
+        deliver_labelled("Thư rác", "spam@x", junk, 0, true);
+        server.deliver(text(from, "Không nhãn", "none@x", None, "Khác"), &[inbox], at(T0));
+        let a = h.add("me@company.example", flavor.provider(), &server).await;
+        h.sync(a).await;
+
+        let query = |label: &str, sort, pinned_first, page| h.query(Query::ThreadsByLabel {
+            account: a, label: label.into(), sort, pinned_first, page,
+        });
+        let read = |result| match result {
+            QueryResult::Threads { threads, total } => (threads, total),
+            other => panic!("{other:?}"),
+        };
+        let decomposed = "  DU\u{031b}\u{0323} A\u{0301}N  ";
+        let (rows, total) = read(query(decomposed, ThreadSort::DateDesc, false, ALL).await);
+        assert_eq!(total, 2, "{flavor:?}");
+        assert_eq!(subjects(&rows), ["Re: Dự toán", "Kế hoạch"]);
+        assert_eq!((rows[0].total, rows[0].snippet.as_str()), (2, "Bản sửa"));
+        assert!(rows[1].pinned);
+
+        let (rows, total) = read(query(label, ThreadSort::DateDesc, true, Page { offset: 1, limit: 1 }).await);
+        assert_eq!((subjects(&rows), total), (vec!["Re: Dự toán"], 2));
+        let (rows, _) = read(query(label, ThreadSort::DateAsc, false, ALL).await);
+        assert_eq!(subjects(&rows), ["Kế hoạch", "Re: Dự toán"]);
+        assert_eq!(read(query("Nhãn lạ", ThreadSort::Subject, true, ALL).await), (vec![], 0));
+    }
+}
+
 /// email-search › Tìm kiếm không dấu khớp từ có chứa chữ đ/Đ trên cả thư chỉ có HTML.
 /// (The AND clause, decrypted text never indexed, is covered by
 /// `secure_mail::decrypted_plaintext_never_reaches_blobs_store_or_search_index`.)

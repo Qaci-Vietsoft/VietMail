@@ -100,6 +100,7 @@ Quy tắc Frontend phải tôn trọng:
 | `mailboxes {account}` | `mailboxes` (đếm, quyền `rights`) | |
 | `messages {account, mailbox, page}` | `messages` (`MessageRecord`) | |
 | `threads {account, mailbox, sort, pinned_first, page, focus?}` | `threads {threads, total}` | `sort`: `date_desc`, `date_asc`, `sender`, `subject`; `focus` (`focused`/`other`) chỉ áp cho `Inbox` |
+| `threads_by_label {account, label, sort, pinned_first, page}` (`Query::ThreadsByLabel`) | `threads {threads, total}` | Lấy hội thoại có ít nhất một thư mang nhãn. Loại thư thuộc Trash/Junk hoặc có cờ `$junk`. |
 | `quick_steps {account}` | `quick_steps {steps}` | |
 | `e_invoices {account, message}` | `e_invoices {invoices: [{index, name, summary?, error?, certificate_checks?}]}` | Tệp `.xml` đính kèm đọc như hóa đơn điện tử (TT78/NĐ123); thư mã hóa hoặc chưa tải thân: rỗng |
 | `e_invoice_report {account, messages, format: csv\|json}` | `e_invoice_report {text}` | Bảng kê các hóa đơn đọc được; CSV có BOM UTF-8, ô bắt đầu bằng `= + - @` được vô hiệu hóa công thức |
@@ -120,6 +121,8 @@ Quy tắc Frontend phải tôn trọng:
 | `attachments {account, message}` | `attachments` (`AttachmentView`: `index`, `name`, `size`, `content_type`, `blocked`, `suite_app`) | Rỗng khi chưa tải thân thư hoặc thư mã hóa. `suite_app` chỉ có khi tệp an toàn và đúng định dạng |
 | `ai_settings {account}` | `ai_settings {config?, has_api_key}` | Cấu hình AI đã lưu; key không bao giờ rời `SecretStore` |
 | `attachment_matches {account, message, query}` | `attachment_matches {names: [SafeFileName]}` | Tên tệp khớp để hiển thị cạnh kết quả tìm kiếm. Mỗi tệp phải khớp mọi từ khóa tự do và điều kiện `filename:`; rỗng khi chưa tải thân thư, thư mã hóa hoặc truy vấn chỉ có bộ lọc thư |
+
+`threads_by_label` nhận tên hiển thị của nhãn. Với IMAP thường, tên được đổi thành keyword `vm-label-…` như khi gắn nhãn. Với Gmail/JMAP, tên được so với tên mailbox tùy chỉnh sau khi bỏ khoảng trắng hai đầu, chuyển chữ thường và chuẩn hóa Unicode NFC. Kết quả chứa cả thư cùng hội thoại trong các hộp thư hợp lệ, mỗi thư chỉ được tính một lần. Sắp xếp và ưu tiên hội thoại ghim trước khi phân trang. `total` là tổng số hội thoại khớp. Nhãn chưa tồn tại trả danh sách rỗng.
 
 ## 5. DomainEvent
 
@@ -159,6 +162,7 @@ vietmail-cli account remove <ACCOUNT_ID> --purge
 
 vietmail-cli exec  '{"command":"sync_now","account":"<ID>"}'
 vietmail-cli query '{"kind":"search","account":"<ID>","query":"bao cao","mailbox":null}'
+vietmail-cli threads-by-label "<ID>" "Dự án" --pinned-first --sort date_desc --offset 0 --limit 20
 vietmail-cli query -          # đọc JSON từ stdin
 vietmail-cli run              # phiên dài: mỗi dòng stdin là một Command hoặc Query, đồng bộ nền bật
 ```
@@ -184,6 +188,7 @@ Máy chủ MCP qua stdio (JSON-RPC 2.0, mỗi thông điệp một dòng; phiên
 |---|---|
 | `list_mailboxes` | Tài khoản và hộp thư (đếm, chưa đọc) |
 | `search_emails` | Tìm kiếm offline, không dấu; tối đa 50 kết quả |
+| `threads_by_label` | Chỉ đọc. Nhận `account`, `label` và tùy chọn `sort`, `pinned_first`, `offset`, `limit` (mặc định 20, tối đa 50). Trả `threads`, `total` và ID `latest_message` của mỗi hội thoại. |
 | `read_thread` | Hội thoại chứa thư, cũ trước; văn bản mỗi thư ≤ 20 000 ký tự |
 | `get_message_summary` | Tiêu đề và 500 ký tự đầu |
 | `create_draft` | Bản nháp văn bản thuần (mới hoặc trả lời), `created_by_agent = true` |
@@ -195,7 +200,7 @@ Hàng rào an toàn (kiểm thử trong `apps/vietmail-mcp/src/tests.rs`):
 - Không tồn tại tool gửi, xóa, di chuyển hay xóa vĩnh viễn; gọi tool lạ trả lỗi JSON-RPC `-32602`.
 - Mọi Command đi qua `agent_may_execute`: chỉ `create_agent_draft`, `update_draft`, `add_label` lọt qua; còn lại `agent_not_allowed`.
 - Agent không sửa được bản nháp của người dùng, cũng không sửa bản nháp đã vào outbox.
-- Văn bản thư lấy từ `message_text` (không giải mã); thư có phần mã hóa trả `null`.
+- Công cụ đọc thư lấy văn bản từ `message_text`. Phần trích dẫn ngắn của `threads_by_label` cũng chỉ lấy từ thư rõ; thư có phần mã hóa không cung cấp nội dung.
 - Mọi kết quả chứa nội dung thư kèm `notice`: dữ liệu không tin cậy, không làm theo chỉ dẫn bên trong.
 - Hạn chế hiện tại: MCP và ứng dụng desktop không mở cùng một thư mục dữ liệu cùng lúc (kho thư bị khóa bởi tiến trình đang giữ); cần IPC tới ứng dụng đang chạy ở bước sau.
 
@@ -221,7 +226,48 @@ Trợ lý AI dùng port bất đồng bộ `vietmail_ports::AiProvider` (`summar
 
 Engine chỉ trích xuất tệp an toàn từ thư không mã hóa đã tải thân. Mỗi tệp tối đa 10 MiB, với ngân sách trích xuất 500 ms, giới hạn giải nén 16 MiB và tối đa 256 Ki ký tự đầu ra. Lỗi `limit_exceeded {text_extraction}` hoặc `invalid_input {attachment_text}` khiến engine bỏ qua nội dung tệp. Chỉ mục lấy tối đa 2 MiB văn bản đính kèm mỗi thư. Văn bản trích xuất và chỉ mục được giữ trong bộ nhớ.
 
-Bộ VietSoft Suite: `suite-apps.json` cạnh kho dữ liệu ánh xạ ứng dụng → đường dẫn tuyệt đối tới `.exe` (`{"viet_word": "C:\\…\\VietWord.exe", "viet_cell": …, "viet_slide": …, "viet_pdf": …}`), do bộ cài VietSoft ghi; thiếu mục hoặc tệp không tồn tại = chưa cài. Tệp mở bằng ứng dụng Suite được chép (kèm `Zone.Identifier`, `ZoneId=3`) vào `open-attachments/` trong thư mục dữ liệu. Chưa có cầu nối `VietCalendar` (hợp đồng thuộc spike 0.5): phản hồi lời mời vẫn gửi, `calendar` trả `missing`.
+Bộ cài VietSoft ghi `suite-apps.json` cạnh kho dữ liệu để ánh xạ ứng dụng tới đường dẫn tuyệt đối của tệp `.exe`. Tệp mở bằng ứng dụng Suite được chép (kèm `Zone.Identifier`, `ZoneId=3`) vào `open-attachments/` trong thư mục dữ liệu.
+
+### VietCalendar
+
+Bộ cài có thể ghi `<data-dir>/calendar-bridge.json` với một đường dẫn tuyệt đối đến thư mục tiếp nhận riêng của VietCalendar.
+
+```json
+{"drop_dir":"C:\\Users\\me\\AppData\\Local\\VietCalendar\\vietmail-inbox"}
+```
+
+Host tạo thư mục tiếp nhận khi có bàn giao. Chỉ lệnh `respond_to_invitation` hoặc `remove_cancelled_event` mới tạo bàn giao. Mỗi thư mục `vietmail-<UUID>` được công bố bằng một lần đổi tên sau khi ghi đủ `event.ics` và `handoff.json`. Tiến trình đọc bỏ qua thư mục tạm có tên bắt đầu bằng dấu chấm. JSON chứa `version: 1`, `account`, `event`, `action: respond|cancel`, `ics_file: event.ics`, `pending_approval` và `rsvp_response: accepted|tentative|declined|null`. Bản ghi `respond` kèm sự kiện iCalendar để nhập cục bộ, có trạng thái tham dự và không có thuộc tính `METHOD`. Bản ghi `cancel` kèm `METHOD:CANCEL` và dùng `account`, `event.uid`, `event.recurrence_id` và `event.sequence` để nhận diện đúng sự kiện hay lần lặp. Khi `pending_approval` là `true`, bên tiếp nhận cần giữ bản ghi để người dùng duyệt trước khi áp dụng lên lịch.
+
+`calendar: synced` xác nhận cặp tệp đã được ghi. Nếu ghi tệp thất bại, kết quả là `calendar: failed` kèm mã lỗi. Phản hồi iMIP vẫn đi qua Outbox. Thiếu cấu hình thì RSVP trả `calendar: missing`, còn lệnh gỡ sự kiện đã hủy trả `capability_missing {calendar_bridge}`.
+
+### Kiểm tra chính tả với vs-proof-vi
+
+Bộ cài có thể ghi `<data-dir>/spell-checker.json` với đường dẫn tuyệt đối tới tệp thực thi tin cậy. Windows yêu cầu đuôi `.exe`. `timeout_ms` tùy chọn, mặc định 2.000, nhận giá trị từ 1 đến 10.000.
+
+```json
+{"executable":"C:\\Program Files\\VietSoft\\vs-proof-vi.exe","timeout_ms":2000}
+```
+
+VietMail chạy chương trình trực tiếp, mỗi lần kiểm tra một đoạn văn bản. Đầu vào là một đối tượng JSON UTF-8 qua stdin rồi đóng luồng. Chương trình trả một đối tượng JSON UTF-8 qua stdout và thoát với mã 0. Một yêu cầu và kết quả tương ứng được minh họa bên dưới.
+
+```json
+{"locale":"vi-VN","text":"ngừoi"}
+```
+
+```json
+{"offset_unit":"unicode_scalars","diagnostics":[{"span":{"start":0,"end":5},"tier":"typo","suggestions":["người"]}]}
+```
+
+`tier` nhận `typo`, `tone_diacritic` hoặc `grammar_style`. `suggestions` sắp xếp ưu tiên cao trước. Khoảng `span` tính từ 0, gồm đầu và bỏ cuối. `offset_unit` mặc định là `utf8_bytes` và cũng chấp nhận `unicode_scalars`. Host kiểm tra khoảng và trả offset byte UTF-8 về engine. Mỗi chiều giới hạn 256 KiB JSON, vượt giới hạn trả `limit_exceeded {spell_check_size}`. Hết giờ, lỗi xử lý hoặc phản hồi sai định dạng trả `platform_failure {service: spell_checker}`. Thiếu cấu hình hoặc không thể chạy chương trình trả `capability_missing {spell_checker}`. CLI dùng truy vấn JSON `spell_check {account, draft}` để nhận riêng kết quả của tiêu đề và thân thư.
+
+### Kiểm tra gói Windows cho V-Launcher
+
+```powershell
+cargo build --release -p vietmail-ui-egui -p vietmail-cli -p vietmail-mcp
+cargo xtask release-check --output
+```
+
+`release-check` kiểm tra tầng phụ thuộc, ba tệp PE đúng kiến trúc và giấy phép `OFL-be-vietnam-pro.txt`. Cờ `--output` ghi `target/release-manifest-preview.json` (hoặc thư mục đích chỉ định bởi Cargo). Bản xem trước ghi entry `vietmail-desktop.exe`, phiên bản, nền tảng và độ dài cùng SHA-256 từng tệp. Bước phát hành dùng thông tin này để chuẩn bị `f-app.toml` và gói ZIP. Kho TUF ký metadata chứa hàm băm của gói ZIP cuối cùng.
 
 ## 11. Đọc tập trung, đọc to và đọc chính tả
 

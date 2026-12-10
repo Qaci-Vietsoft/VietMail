@@ -1,6 +1,4 @@
-//! User labels on plain IMAP (`LabelModel::ImapKeywords`): a Unicode display name becomes the
-//! ASCII keyword `vm-label-<slug>`; the display name itself lives in a local table
-//! (folders-labels-rules spec, Protocol-Compliant Label and Keyword Management).
+//! Comparison of mailbox label names and conversion to portable IMAP keyword labels.
 
 use unicode_normalization::UnicodeNormalization;
 use vietmail_core_types::{ErrorCode, InputField, Keyword};
@@ -9,6 +7,13 @@ use vietmail_core_types::{ErrorCode, InputField, Keyword};
 pub const LABEL_PREFIX: &str = "vm-label-";
 /// Longest slug kept (the whole keyword stays far below JMAP's 255).
 const MAX_SLUG: usize = 200;
+
+/// Comparison key for mailbox labels. Preserve accents while matching case and canonical
+/// Unicode equivalents.
+#[must_use]
+pub fn normalize_label_name(name: &str) -> String {
+    name.trim().chars().flat_map(char::to_lowercase).nfc().collect()
+}
 
 /// `"Quan trọng"` → `vm-label-quan-trong`.
 ///
@@ -54,6 +59,12 @@ mod tests {
         assert_eq!(label_keyword("  [Dự án] 2026!! ").unwrap().as_str(), "vm-label-du-an-2026");
         assert!(label_keyword("★★").is_err());
         assert!(label_keyword("").is_err());
+    }
+
+    #[test]
+    fn mailbox_label_names_compare_case_and_canonical_unicode_without_losing_accents() {
+        assert_eq!(normalize_label_name("  DU\u{031b}\u{0323} A\u{0301}N  "), "dự án");
+        assert_ne!(normalize_label_name("Dự án"), normalize_label_name("Du an"));
     }
 
     proptest! {

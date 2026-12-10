@@ -10,6 +10,7 @@ publish.workspace = true
 vietmail-core-types.workspace = true
 vietmail-engine.workspace = true
 vietmail-host = { workspace = true, features = ["seed"] }
+vietmail-ports.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true
@@ -20,7 +21,6 @@ vietmail-platform-win.workspace = true
 
 [dev-dependencies]
 vietmail-net.workspace = true
-vietmail-ports.workspace = true
 tempfile.workspace = true
 rcgen.workspace = true
 rustls.workspace = true

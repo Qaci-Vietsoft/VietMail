@@ -24,7 +24,7 @@ use vietmail_engine::{
 use vietmail_host::Host;
 use vietmail_ports::{BrowserLauncher, Clock, MessageRecord, OutboxItem, Page, RemoteMessage, SystemClock};
 
-use crate::account_form::AccountForm;
+use crate::account_form::{AccountForm, AuthMethod, FormAction, NewRequest};
 use crate::bridge::{Bridge, Done, Update};
 use crate::compose::{Compose, ComposeIntent, content_type_for};
 use crate::icons::{self, Icon};
@@ -33,6 +33,7 @@ use crate::reading::{self, AiPanel, MessageSummary, ReadContext, ReadIntent};
 use crate::settings::{Settings, SettingsIntent};
 use crate::texts;
 use crate::theme::{self, Palette, Tone};
+use crate::veco::{self, VecoState};
 use crate::widgets::{self, Kind};
 
 pub use crate::prefs::{Density, Pane};
@@ -154,6 +155,12 @@ fn toast_width(screen_width: f32) -> f32 {
     (screen_width - 24.0).clamp(160.0, 420.0)
 }
 
+/// The header drops its button words below this width (all labelled buttons, the logo and a
+/// folder name fit above it); the V-Eco pill needs room of its own.
+fn header_compact(width: f32, pill: bool) -> bool {
+    width < if pill { 1200.0 } else { 1040.0 }
+}
+
 /// Indexes of the toasts to draw, oldest first: undo toasts, then the newest others, at most
 /// [`MAX_TOASTS`] in all.
 fn visible_toasts(toasts: &[Toast]) -> Vec<usize> {
@@ -207,6 +214,10 @@ pub struct DesktopApp {
     compose: Option<Compose>,
     speech: speech::SpeechUi,
     account_form: Option<AccountForm>,
+    /// The browser sign-in of the add-account form, while it waits ("Hủy" aborts it).
+    oauth_job: Option<tokio::task::AbortHandle>,
+    /// The V-Launcher (V-Eco) session, settled by the host before the window got it.
+    veco: VecoState,
     settings: Option<Settings>,
     folder_dialog: Option<FolderDialog>,
     /// Keyword → display name of the account's labels.
@@ -233,18 +244,21 @@ pub struct DesktopApp {
 
 impl DesktopApp {
     /// Builds the app over a running host and asks for the first data. The window's own
-    /// preferences (theme, undo-send delay, reading pane, density) are read from `data_dir`.
+    /// preferences (theme, undo-send delay, reading pane, density) are read from `data_dir`;
+    /// the fonts and styles are already installed ([`crate::startup::Startup`]). `veco` is the
+    /// host's V-Launcher answer.
     #[must_use]
     pub fn new(
-        cc: &eframe::CreationContext<'_>,
+        ctx: &egui::Context,
         runtime: Arc<tokio::runtime::Runtime>,
         host: Arc<Host>,
         data_dir: PathBuf,
         notes: Vec<String>,
+        veco: VecoState,
     ) -> Self {
         let prefs = Prefs::load(&data_dir);
-        theme::install(&cc.egui_ctx, prefs.dark());
-        let ctx = cc.egui_ctx.clone();
+        theme::set_dark(ctx, prefs.dark());
+        let ctx = ctx.clone();
         let bridge = Bridge::new(runtime, host, Arc::new(move || ctx.request_repaint()));
         let mut app = Self {
             bridge,
@@ -282,6 +296,8 @@ impl DesktopApp {
             compose: None,
             speech: speech::SpeechUi::default(),
             account_form: None,
+            oauth_job: None,
+            veco,
             settings: None,
             folder_dialog: None,
             label_names: Vec::new(),
@@ -776,6 +792,7 @@ impl DesktopApp {
             }
             (Tag::AccountAdded, Done::Account(record)) => {
                 self.account_form = None;
+                self.oauth_job = None;
                 self.toast(format!("Đã thêm {}: đang đồng bộ…", record.address.addr), false);
                 self.select_account(record.id);
                 self.changed("", None, Command::SyncNow { account: record.id });
@@ -832,9 +849,16 @@ impl DesktopApp {
                 }
             }
             Tag::AccountAdded => {
+                self.oauth_job = None;
                 if let Some(f) = &mut self.account_form {
-                    f.busy = false;
-                    f.error = Some(texts::error(e));
+                    let text = match (f.method(), e) {
+                        (AuthMethod::OAuth, ErrorCode::AuthRequired { .. }) => {
+                            "Nhà cung cấp từ chối mã đăng nhập: kiểm tra Client ID / Client secret rồi thử lại."
+                                .to_owned()
+                        }
+                        _ => texts::error(e),
+                    };
+                    f.stop_waiting(Some(text));
                 }
             }
             Tag::Saved
@@ -1237,6 +1261,7 @@ impl DesktopApp {
         let mut settings = Settings::new(account, address);
         settings.undo_send_seconds = self.undo_seconds;
         settings.trust = Some(crate::settings::TrustSetup::detect(&self.data_dir));
+        settings.veco = Some(self.veco.status());
         self.settings = Some(settings);
         self.query(Tag::Settings, Query::Rules { account });
         self.query(Tag::Settings, Query::Signatures { account });
@@ -1372,14 +1397,33 @@ impl DesktopApp {
 
     fn add_account(&mut self) {
         let Some(form) = &mut self.account_form else { return };
-        match form.account() {
-            Ok(new) => {
+        match form.request() {
+            Ok(NewRequest::Password(new)) => {
                 form.busy = true;
                 form.error = None;
                 self.bridge
                     .run(Tag::AccountAdded, move |host| async move { host.add_account(new).await.map(Done::Account) });
             }
+            Ok(NewRequest::OAuth(new)) => {
+                form.start_waiting(Instant::now());
+                // The PKCE flow waits on a loopback port for up to five minutes: on the engine
+                // runtime, never on the UI thread, and abortable from the form.
+                self.oauth_job = Some(self.bridge.run_abortable(Tag::AccountAdded, move |host| async move {
+                    let browser = system_browser()?;
+                    host.add_account_oauth(new, browser).await.map(Done::Account)
+                }));
+            }
             Err(e) => form.error = Some(e),
+        }
+    }
+
+    /// Stops a waiting browser sign-in (the form stays open for another try).
+    fn cancel_sign_in(&mut self, note: Option<&str>) {
+        if let Some(job) = self.oauth_job.take() {
+            job.abort();
+        }
+        if let Some(form) = &mut self.account_form {
+            form.stop_waiting(note.map(str::to_owned));
         }
     }
 
@@ -1433,10 +1477,13 @@ impl DesktopApp {
     }
 
     /// The top bar (Artboard 7): logo, app and folder name; then sync, outbox, snoozed, display,
-    /// theme, settings and "+ Tài khoản".
+    /// theme, settings, "+ Tài khoản" and the V-Eco user pill. Narrow windows keep the icons
+    /// and move the words into the tooltips.
     fn header(&mut self, ui: &mut egui::Ui) {
         let p = Palette::get(ui);
         let ctx = ui.ctx().clone();
+        let compact = header_compact(ui.available_width(), self.veco.pill().is_some());
+        let word = |text: &'static str| (!compact).then_some(text);
         ui.horizontal_centered(|ui| {
             ui.add_space(14.0);
             let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(20.0), egui::Sense::hover());
@@ -1451,7 +1498,10 @@ impl DesktopApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(10.0);
                 ui.spacing_mut().item_spacing.x = 2.0;
-                if widgets::header_button(ui, Icon::Plus, Some("Tài khoản"), None, "Thêm tài khoản").clicked() {
+                if veco::header_pill(ui, &self.veco, if compact { 96.0 } else { 160.0 }).is_some() {
+                    ui.add_space(6.0);
+                }
+                if widgets::header_button(ui, Icon::Plus, word("Tài khoản"), None, "Thêm tài khoản").clicked() {
                     self.account_form = Some(AccountForm::default());
                 }
                 let settings = ui
@@ -1469,13 +1519,13 @@ impl DesktopApp {
                     theme::set_dark(&ctx, self.dark);
                 }
                 let view =
-                    widgets::header_button(ui, Icon::Sliders, Some("Hiển thị"), None, "Khung đọc, mật độ, sắp xếp");
+                    widgets::header_button(ui, Icon::Sliders, word("Hiển thị"), None, "Khung đọc, mật độ, sắp xếp");
                 self.view_menu(&view);
                 if !self.snoozed.is_empty()
                     && widgets::header_button(
                         ui,
                         Icon::Clock,
-                        Some("Tạm ẩn"),
+                        word("Tạm ẩn"),
                         Some(self.snoozed.len()),
                         "Thư đang tạm ẩn",
                     )
@@ -1486,7 +1536,7 @@ impl DesktopApp {
                 if widgets::header_button(
                     ui,
                     Icon::Outbox,
-                    Some("Hộp thư đi"),
+                    word("Hộp thư đi"),
                     Some(self.outbox.len()),
                     "Thư đang chờ gửi",
                 )
@@ -1494,7 +1544,7 @@ impl DesktopApp {
                 {
                     self.show_outbox = !self.show_outbox;
                 }
-                if widgets::header_button(ui, Icon::Refresh, Some("Đồng bộ"), None, "Đồng bộ ngay").clicked()
+                if widgets::header_button(ui, Icon::Refresh, word("Đồng bộ"), None, "Đồng bộ ngay").clicked()
                     && let Some(account) = self.account
                 {
                     self.changed("Đã đồng bộ.", None, Command::SyncNow { account });
@@ -2245,24 +2295,31 @@ impl eframe::App for DesktopApp {
         }
         let sidebar =
             egui::Frame::new().fill(p.card).inner_margin(egui::Margin { left: 12, right: 12, top: 16, bottom: 12 });
+        // At ~960 px the three columns start narrower, and neither side column may squeeze the
+        // reading pane below a third of the window.
+        let screen = ctx.content_rect().width();
+        let narrow = screen < 1100.0;
         egui::Panel::left("folders")
             .resizable(true)
-            .default_size(224.0)
+            .default_size(if narrow { SIDEBAR_MIN_WIDTH } else { 224.0 })
             .min_size(SIDEBAR_MIN_WIDTH)
+            .max_size((screen * 0.26).max(SIDEBAR_MIN_WIDTH))
             .frame(sidebar)
             .show(ui, |ui| self.sidebar(ui));
         let list = egui::Frame::new().fill(p.card);
         let reading = |margin: egui::Margin| egui::Frame::new().fill(p.bg).inner_margin(margin);
+        let side_margin = if narrow { 20 } else { 32 };
         match self.pane {
             Pane::Right => {
                 egui::Panel::left("list")
                     .resizable(true)
-                    .default_size(360.0)
+                    .default_size(if narrow { 300.0 } else { 360.0 })
                     .min_size(LIST_MIN_WIDTH)
+                    .max_size((screen * 0.4).max(LIST_MIN_WIDTH))
                     .frame(list)
                     .show(ui, |ui| self.list(ui));
                 egui::CentralPanel::default()
-                    .frame(reading(egui::Margin::symmetric(32, 20)))
+                    .frame(reading(egui::Margin::symmetric(side_margin, 20)))
                     .show(ui, |ui| self.reading_pane(ui));
             }
             Pane::Bottom => {
@@ -2278,7 +2335,7 @@ impl eframe::App for DesktopApp {
                     egui::CentralPanel::default().frame(list).show(ui, |ui| self.list(ui));
                 } else {
                     egui::CentralPanel::default()
-                        .frame(reading(egui::Margin::symmetric(32, 20)))
+                        .frame(reading(egui::Margin::symmetric(side_margin, 20)))
                         .show(ui, |ui| self.reading_pane(ui));
                 }
             }
@@ -2299,11 +2356,16 @@ impl eframe::App for DesktopApp {
         }
         if let Some(form) = &mut self.account_form {
             let mut open = true;
-            let submit = form.show(&ctx, &mut open);
+            let action = form.show(&ctx, &mut open);
             if !open {
+                self.cancel_sign_in(None);
                 self.account_form = None;
-            } else if submit {
-                self.add_account();
+            } else {
+                match action {
+                    Some(FormAction::Submit) => self.add_account(),
+                    Some(FormAction::CancelSignIn) => self.cancel_sign_in(Some("Đã hủy đăng nhập qua trình duyệt.")),
+                    None => {}
+                }
             }
         }
         if self.show_snoozed {
@@ -2400,6 +2462,18 @@ fn texts_salutation(p: vietmail_model::SalutationPart) -> &'static str {
     }
 }
 
+/// The system browser for an OAuth sign-in (Windows only).
+fn system_browser() -> Result<&'static dyn BrowserLauncher, ErrorCode> {
+    #[cfg(windows)]
+    {
+        Ok(&vietmail_platform_win::browser::SystemBrowser)
+    }
+    #[cfg(not(windows))]
+    {
+        Err(ErrorCode::PlatformFailure { service: vietmail_core_types::PlatformService::Browser })
+    }
+}
+
 /// Opens a link in the system browser (Windows); elsewhere the link is only shown.
 fn open_url(href: &str) -> Result<(), ErrorCode> {
     #[cfg(windows)]
@@ -2417,4 +2491,20 @@ fn open_url(href: &str) -> Result<(), ErrorCode> {
 #[must_use]
 pub fn now() -> UtcTimestamp {
     SystemClock::new().now_utc()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn narrow_windows_keep_header_icons_and_drop_their_words() {
+        // 1280 px fits every labelled button, with or without the V-Eco pill.
+        assert!(!header_compact(1280.0, false));
+        assert!(!header_compact(1280.0, true));
+        // ~960 px: icons only, words in tooltips, so nothing is clipped.
+        assert!(header_compact(960.0, false));
+        assert!(header_compact(1100.0, true));
+        assert!(toast_width(960.0) <= 420.0 && toast_width(320.0) <= 296.0);
+    }
 }

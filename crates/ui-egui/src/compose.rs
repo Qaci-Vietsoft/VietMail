@@ -330,7 +330,10 @@ impl Compose {
     ) -> Option<ComposeIntent> {
         use eframe::egui::{self, RichText, TextEdit};
         let mut intent = None;
-        egui::Window::new("Soạn thư").open(open).default_size([680.0, 560.0]).resizable(true).show(ctx, |ui| {
+        // Never larger than the window (960×720 and up).
+        let screen = ctx.content_rect();
+        let size = [(screen.width() - 48.0).clamp(360.0, 680.0), (screen.height() - 96.0).clamp(320.0, 560.0)];
+        egui::Window::new("Soạn thư").open(open).default_size(size).resizable(true).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if let Some(session) = dictation {
                     ui.add_enabled_ui(!session.pending && !session.polling, |ui| {

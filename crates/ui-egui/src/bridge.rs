@@ -8,6 +8,7 @@ use std::future::Future;
 use std::sync::{Arc, mpsc};
 
 use tokio::sync::broadcast::error::RecvError;
+use tokio::task::AbortHandle;
 use vietmail_core_types::{AccountRecord, ErrorCode};
 use vietmail_engine::{CommandResult, DomainEvent, QueryResult};
 use vietmail_host::Host;
@@ -72,15 +73,27 @@ impl<T: Send + 'static> Bridge<T> {
         F: FnOnce(Arc<Host>) -> Fut + Send + 'static,
         Fut: Future<Output = Result<Done, ErrorCode>> + Send + 'static,
     {
+        let _ = self.run_abortable(tag, job);
+    }
+
+    /// Like [`Self::run`], for a job the user may stop (a browser sign-in that waits minutes):
+    /// an aborted job sends nothing.
+    pub fn run_abortable<F, Fut>(&self, tag: T, job: F) -> AbortHandle
+    where
+        F: FnOnce(Arc<Host>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<Done, ErrorCode>> + Send + 'static,
+    {
         let host = Arc::clone(&self.host);
         let tx = self.tx.clone();
         let wake = Arc::clone(&self.wake);
-        self.runtime.spawn(async move {
-            let result = job(host).await;
-            // The UI is gone when the send fails: nothing left to tell.
-            let _ = tx.send(Update::Reply { tag, result });
-            wake();
-        });
+        self.runtime
+            .spawn(async move {
+                let result = job(host).await;
+                // The UI is gone when the send fails: nothing left to tell.
+                let _ = tx.send(Update::Reply { tag, result });
+                wake();
+            })
+            .abort_handle()
     }
 
     /// Everything delivered since the last call.

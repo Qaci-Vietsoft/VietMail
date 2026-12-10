@@ -202,7 +202,8 @@ pub fn error(e: &ErrorCode) -> String {
             "Windows chưa có giọng đọc cho ngôn ngữ này.".into()
         }
         ErrorCode::AuthRequired { .. } => "Máy chủ từ chối đăng nhập: kiểm tra tên đăng nhập / mật khẩu ứng dụng.".into(),
-        ErrorCode::NetworkUnavailable => "Không kết nối được mạng hoặc máy chủ.".into(),
+        ErrorCode::OAuthFailed { reason } => oauth_failure(*reason).into(),
+        ErrorCode::NetworkUnavailable =>"Không kết nối được mạng hoặc máy chủ.".into(),
         ErrorCode::TlsHandshakeFailed { .. } => "Kết nối bảo mật TLS thất bại.".into(),
         ErrorCode::StarttlsRefused => "Máy chủ không hỗ trợ STARTTLS: VietMail không gửi mật khẩu qua kết nối thường.".into(),
         ErrorCode::SmtpAuthDisabledByTenant => "Tổ chức đã tắt đăng nhập SMTP cho tài khoản này.".into(),
@@ -377,6 +378,141 @@ pub fn auth(w: &AuthWarning) -> String {
     }
 }
 
+/// Why a browser (OAuth 2.0 PKCE) sign-in failed.
+#[must_use]
+pub const fn oauth_failure(reason: vietmail_core_types::OAuthFailure) -> &'static str {
+    use vietmail_core_types::OAuthFailure;
+    match reason {
+        OAuthFailure::StateMismatch => {
+            "Phản hồi đăng nhập không khớp phiên đang chờ (có thể bị giả mạo): hãy đăng nhập lại."
+        }
+        OAuthFailure::AccessDenied => "Bạn hoặc nhà cung cấp đã từ chối cấp quyền truy cập hộp thư.",
+        OAuthFailure::InvalidResponse => {
+            "Nhà cung cấp trả lời đăng nhập không hợp lệ: kiểm tra Client ID, địa chỉ cấp quyền và phạm vi (scope)."
+        }
+        OAuthFailure::TimedOut => "Hết thời gian chờ đăng nhập trên trình duyệt (5 phút): hãy thử lại.",
+    }
+}
+
+/// The two `<DSCKS>` signature roles of a Vietnamese e-invoice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvoiceSigner {
+    /// `<NBan>`: the seller.
+    Seller,
+    /// `<CQT>`: the tax authority (Cơ quan thuế).
+    TaxAuthority,
+}
+
+impl InvoiceSigner {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Seller => "Chữ ký người bán",
+            Self::TaxAuthority => "Chữ ký CQT",
+        }
+    }
+}
+
+/// An e-invoice signing certificate's trust result in words: the pill's tone, the pill text and
+/// the sentence under it. `None` for a tax authority block that is not there (the CQT signs
+/// only invoices issued with a tax authority code); a missing seller signature is always shown.
+#[must_use]
+pub fn invoice_certificate(
+    role: InvoiceSigner,
+    check: &vietmail_engine::EInvoiceCertificateCheck,
+) -> Option<(crate::theme::Tone, String, String)> {
+    use crate::theme::Tone;
+    use vietmail_engine::EInvoiceCertificateStatus as Status;
+    let who = check
+        .signer
+        .as_ref()
+        .map(|c| format!("{} ", common_name(&c.subject)))
+        .unwrap_or_default();
+    let until = check.signer.as_ref().map(|c| date_time(c.not_after)).map(|d| format!(" (hiệu lực đến {d})"));
+    let (tone, state, detail) = match check.status {
+        Status::Valid => {
+            let revocation =
+                if check.revocation_checked { "" } else { " Chưa kiểm tra thu hồi chứng thư (ngoại tuyến)." };
+            (
+                Tone::Ok,
+                "hợp lệ",
+                format!(
+                    "Chứng thư {who}được xác minh tới tổ chức cấp tin cậy (kho Windows / NEAC){}.{revocation}",
+                    until.unwrap_or_default()
+                ),
+            )
+        }
+        Status::Untrusted => (
+            Tone::Wait,
+            "chưa tin cậy",
+            format!(
+                "Chứng thư {who}không thuộc tổ chức cấp tin cậy: thêm chứng thư gốc NEAC / CA vào thư mục \
+                 trust-anchors (Cài đặt › Bảo mật) nếu bạn tin nguồn này."
+            ),
+        ),
+        Status::Expired => (Tone::Bad, "hết hạn", format!("Chứng thư {who}đã hết hạn{}.", until.unwrap_or_default())),
+        Status::Revoked => (Tone::Bad, "đã thu hồi", format!("Chứng thư {who}đã bị tổ chức cấp thu hồi.")),
+        Status::Malformed => {
+            (Tone::Bad, "không hợp lệ", "Chứng thư nhúng trong khối chữ ký bị hỏng hoặc sai định dạng.".to_owned())
+        }
+        Status::Unavailable => (
+            Tone::Wait,
+            "chưa kiểm tra",
+            format!("Chưa kiểm tra được chứng thư {who}trên máy này (thiếu dịch vụ chứng thư của Windows)."),
+        ),
+        Status::Missing => match role {
+            InvoiceSigner::Seller => {
+                (Tone::Wait, "không có", "Hoá đơn không kèm chữ ký số / chứng thư của người bán.".to_owned())
+            }
+            InvoiceSigner::TaxAuthority => return None,
+        },
+    };
+    Some((tone, format!("{}: {state}", role.label()), detail))
+}
+
+/// The `CN` of an RFC 4514 subject (`CN=Công ty A,O=…,C=VN` → `Công ty A`); the whole subject
+/// when it has none. Escaped commas (`\,`) stay inside the value.
+#[must_use]
+pub fn common_name(subject: &str) -> String {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut escaped = false;
+    for c in subject.chars() {
+        match c {
+            _ if escaped => {
+                current.push(c);
+                escaped = false;
+            }
+            '\\' => escaped = true,
+            ',' | '+' => parts.push(std::mem::take(&mut current)),
+            _ => current.push(c),
+        }
+    }
+    parts.push(current);
+    parts
+        .iter()
+        .find_map(|part| {
+            let (key, value) = part.split_once('=')?;
+            (key.trim().eq_ignore_ascii_case("CN") && !value.trim().is_empty()).then(|| value.trim().to_owned())
+        })
+        .unwrap_or_else(|| subject.trim().to_owned())
+}
+
+/// Why the V-Launcher sign-in did not complete, for the status in Cài đặt › Chung. Never the
+/// server's own words (they can hold private data).
+#[must_use]
+pub fn feco_error(e: &vietmail_host::feco::FecoError) -> String {
+    use vietmail_host::feco::FecoError;
+    match e {
+        FecoError::Config { var } => format!("V-Launcher truyền thiếu hoặc sai cấu hình ({var})."),
+        FecoError::ConsentRequired => "Cần đồng ý cấp quyền cho VietMail trong V-Launcher.".into(),
+        FecoError::InvalidCode => "Mã khởi chạy của V-Launcher đã hết hạn hoặc đã được dùng: mở lại VietMail từ V-Launcher.".into(),
+        FecoError::Network(e) => error(e),
+        FecoError::Rejected { status } => format!("Máy chủ V-Eco từ chối đăng nhập (HTTP {status})."),
+        FecoError::InvalidResponse => "Máy chủ V-Eco trả lời không hợp lệ.".into(),
+    }
+}
+
 /// A value's wire code (`{"kind":"…"}` → its JSON), for anything without wording yet.
 fn code<V: serde::Serialize>(v: &V) -> String {
     serde_json::to_string(v).unwrap_or_default()
@@ -508,5 +644,82 @@ mod tests {
         assert_eq!(event_span(&unknown, None), "10/12/2026 09:00 (giờ Mars/Olympus, chưa quy đổi)");
         let day = CalendarTime { date_only: true, ..time(0, None, None) };
         assert_eq!(event_span(&day, None), "10/12/2026 (cả ngày)");
+    }
+
+    fn cert_check(status: vietmail_engine::EInvoiceCertificateStatus, revocation_checked: bool) -> vietmail_engine::EInvoiceCertificateCheck {
+        vietmail_engine::EInvoiceCertificateCheck {
+            status,
+            signer: Some(vietmail_ports::CertMetadata {
+                subject: "CN=Công ty TNHH Hoa Sen\\, Chi nhánh 1,O=Hoa Sen,C=VN".into(),
+                fingerprint_sha256: "ab".into(),
+                not_before: UtcTimestamp::from_millis(1_700_000_000_000),
+                // 2026-12-31 17:00 UTC = 2027-01-01 00:00 ICT.
+                not_after: UtcTimestamp::from_millis(1_798_736_400_000),
+            }),
+            revocation_checked,
+        }
+    }
+
+    #[test]
+    fn invoice_certificates_name_the_signer_and_every_trust_state() {
+        use crate::theme::Tone;
+        use vietmail_engine::EInvoiceCertificateStatus as S;
+        let seller = |status, checked| invoice_certificate(InvoiceSigner::Seller, &cert_check(status, checked)).unwrap();
+
+        let (tone, pill, detail) = seller(S::Valid, true);
+        assert_eq!((tone, pill.as_str()), (Tone::Ok, "Chữ ký người bán: hợp lệ"));
+        assert_eq!(
+            detail,
+            "Chứng thư Công ty TNHH Hoa Sen, Chi nhánh 1 được xác minh tới tổ chức cấp tin cậy (kho Windows / NEAC) \
+             (hiệu lực đến 01/01/2027 00:00)."
+        );
+        assert!(seller(S::Valid, false).2.ends_with("Chưa kiểm tra thu hồi chứng thư (ngoại tuyến)."));
+
+        let expect = [
+            (S::Untrusted, Tone::Wait, "Chữ ký người bán: chưa tin cậy"),
+            (S::Expired, Tone::Bad, "Chữ ký người bán: hết hạn"),
+            (S::Revoked, Tone::Bad, "Chữ ký người bán: đã thu hồi"),
+            (S::Malformed, Tone::Bad, "Chữ ký người bán: không hợp lệ"),
+            (S::Unavailable, Tone::Wait, "Chữ ký người bán: chưa kiểm tra"),
+            (S::Missing, Tone::Wait, "Chữ ký người bán: không có"),
+        ];
+        for (status, tone, pill) in expect {
+            let (t, p, detail) = seller(status, true);
+            assert_eq!((t, p.as_str()), (tone, pill), "{status:?}");
+            assert!(!detail.is_empty() && detail.ends_with('.'), "{status:?}: {detail}");
+        }
+        assert!(seller(S::Untrusted, true).2.contains("trust-anchors"));
+        assert!(seller(S::Expired, true).2.contains("01/01/2027"));
+
+        let cqt = |status| invoice_certificate(InvoiceSigner::TaxAuthority, &cert_check(status, true));
+        assert_eq!(cqt(S::Missing), None, "no CQT block: nothing to show");
+        assert_eq!(cqt(S::Valid).map(|(t, p, _)| (t, p)), Some((Tone::Ok, "Chữ ký CQT: hợp lệ".to_owned())));
+        assert_eq!(cqt(S::Untrusted).map(|(t, _, _)| t), Some(Tone::Wait));
+
+        let anonymous = vietmail_engine::EInvoiceCertificateCheck { status: S::Malformed, signer: None, revocation_checked: false };
+        let (_, _, detail) = invoice_certificate(InvoiceSigner::Seller, &anonymous).unwrap();
+        assert!(!detail.contains("  "), "no double space without a signer: {detail}");
+    }
+
+    #[test]
+    fn common_names_come_from_rfc4514_subjects() {
+        assert_eq!(common_name("CN=Tổng cục Thuế,O=Bộ Tài chính,C=VN"), "Tổng cục Thuế");
+        assert_eq!(common_name("C=VN, O=A, cn = Công ty B "), "Công ty B");
+        assert_eq!(common_name("CN=A\\, B,C=VN"), "A, B");
+        assert_eq!(common_name("O=Không có CN"), "O=Không có CN");
+    }
+
+    #[test]
+    fn launcher_and_oauth_failures_are_explained_in_vietnamese() {
+        use vietmail_core_types::OAuthFailure;
+        use vietmail_host::feco::FecoError;
+        assert!(feco_error(&FecoError::InvalidCode).contains("V-Launcher"));
+        assert!(feco_error(&FecoError::Rejected { status: 403 }).contains("HTTP 403"));
+        assert!(feco_error(&FecoError::Config { var: "FECO_CLIENT_ID" }).contains("FECO_CLIENT_ID"));
+        assert_eq!(feco_error(&FecoError::Network(ErrorCode::NetworkUnavailable)), error(&ErrorCode::NetworkUnavailable));
+        for reason in [OAuthFailure::StateMismatch, OAuthFailure::AccessDenied, OAuthFailure::InvalidResponse, OAuthFailure::TimedOut] {
+            assert_eq!(error(&ErrorCode::OAuthFailed { reason }), oauth_failure(reason));
+        }
+        assert!(oauth_failure(OAuthFailure::TimedOut).contains("5 phút"));
     }
 }

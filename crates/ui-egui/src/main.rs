@@ -1,5 +1,6 @@
-//! `vietmail-desktop`: opens the data directory (seeding the sample mailbox on first run),
-//! starts the engine with background sync, and shows the window.
+//! `vietmail-desktop`: opens the data directory (seeding the sample mailbox on first run) and
+//! shows the window at once, while the engine starts with background sync on another thread;
+//! when V-Launcher started it, the host also exchanges the launch code for a V-Eco session.
 //!
 //! `vietmail-desktop [--data-dir <dir>] [--renderer glow|wgpu]`; the default data directory is
 //! the V-Launcher's `FECO_APP_DATA_DIR`, else `%LOCALAPPDATA%\VietMail`. It also holds the
@@ -16,7 +17,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use vietmail_host::{Host, HostOptions, default_data_dir};
-use vietmail_ui_egui::{app, sample, texts};
+use vietmail_ui_egui::{app, sample, startup, texts, veco};
 
 /// The value after `--<name>` on the command line.
 fn arg(name: &str) -> Option<String> {
@@ -92,33 +93,33 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("vietmail-engine").build() {
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("vietmail-engine").build()
+    {
         Ok(rt) => Arc::new(rt),
         Err(e) => {
             eprintln!("vietmail-desktop: {e}");
             return ExitCode::FAILURE;
         }
     };
-    let host = match runtime.block_on(Host::open(options(dir.clone()))) {
-        Ok(host) => Arc::new(host),
-        Err(e) => {
-            eprintln!("vietmail-desktop: {}", texts::error(&e));
-            return ExitCode::FAILURE;
-        }
-    };
-    for (account, e) in host.attach_errors() {
-        notes.push(format!("Tài khoản {account} chưa kết nối được: {}", texts::error(e)));
-    }
+    // The window opens at once; the host (store, engine, accounts and the V-Launcher sign-in)
+    // opens on another thread behind "Đang mở hộp thư…".
+    let veco = veco::VecoState::at_launch(|key| std::env::var_os(key));
+    let open_rt = Arc::clone(&runtime);
+    let open_dir = dir.clone();
+    let open = move || open_rt.block_on(Host::open(options(open_dir)));
     let native = eframe::NativeOptions {
         renderer: renderer(&runtime),
-        viewport: eframe::egui::ViewportBuilder::default().with_title("VietMail").with_inner_size([1280.0, 800.0]),
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_title("VietMail")
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([960.0, 640.0]),
         ..Default::default()
     };
     let rt = Arc::clone(&runtime);
     let result = eframe::run_native(
         "VietMail",
         native,
-        Box::new(move |cc| Ok(Box::new(app::DesktopApp::new(cc, rt, host, dir, notes)))),
+        Box::new(move |cc| Ok(Box::new(startup::Startup::new(cc, rt, dir, notes, veco, open)))),
     );
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -2,8 +2,8 @@
 //! speaks codes; only the frontend chooses words.
 
 use vietmail_core_types::{
-    AttachmentBlockReason, AuthWarning, CalendarTime, ErrorCode, PhishingWarning, RequiredCapability, SignatureCoverage, SignatureReport,
-    SignatureStatus, UnverifiableReason, UtcTimestamp,
+    AttachmentBlockReason, AuthWarning, CalendarTime, CryptoAlgorithm, ErrorCode, IoKind, KeyTokenIssue, PhishingWarning, PlatformService,
+    RecipientKeyProblem, RequiredCapability, SignatureCoverage, SignatureReport, SignatureStatus, UnverifiableReason, UtcTimestamp,
 };
 use vietmail_engine::CalendarSync;
 
@@ -12,6 +12,9 @@ pub const ICT_OFFSET_MINUTES: i64 = 7 * 60;
 
 /// Why the blocked-images banner of a message in Thư rác offers no way to show them.
 pub const JUNK_IMAGES_BLOCKED: &str = "Thư trong Thư rác luôn bị chặn ảnh để đảm bảo an toàn; chuyển thư ra khỏi Thư rác nếu bạn tin người gửi.";
+
+/// The toast after "In ngay": Windows opened the print page; the user picks the printer there.
+pub const PRINT_HANDED_OVER: &str = "Đã mở bản in bằng Windows: chọn máy in và bấm In trong cửa sổ vừa mở.";
 
 /// The toast after answering a meeting invitation. The iMIP reply waits in Hộp thư đi until
 /// the outbox sends it, so it is "queued", never "sent", at this point.
@@ -70,6 +73,37 @@ pub fn short_date(at: UtcTimestamp, now: UtcTimestamp) -> String {
         format!("{:02}:{:02}", c.hour, c.minute)
     } else {
         format!("{:02}/{:02}", c.day, c.month)
+    }
+}
+
+/// An invoice amount as written (`11000000`, `1250000.5`) in Vietnamese notation
+/// (`11.000.000`, `1.250.000,5`). Text that is not a plain decimal number is kept as it is.
+#[must_use]
+pub fn amount(text: &str) -> String {
+    let text = text.trim();
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    let (sign, digits) = whole.strip_prefix('-').map_or(("", whole), |d| ("-", d));
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return text.to_owned();
+    }
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            grouped.push('.');
+        }
+        grouped.push(c);
+    }
+    let fraction = fraction.trim_end_matches('0');
+    if fraction.is_empty() { format!("{sign}{grouped}") } else { format!("{sign}{grouped},{fraction}") }
+}
+
+/// `YYYY-MM-DD` as written in an invoice → `dd/mm/yyyy`; anything else is kept as it is.
+#[must_use]
+pub fn invoice_date(text: &str) -> String {
+    let mut parts = text.trim().splitn(3, '-');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(y), Some(m), Some(d)) if y.len() == 4 && m.len() == 2 && d.len() == 2 => format!("{d}/{m}/{y}"),
+        _ => text.trim().to_owned(),
     }
 }
 
@@ -181,6 +215,50 @@ pub fn error(e: &ErrorCode) -> String {
         ErrorCode::CapabilityMissing { capability: vietmail_core_types::RequiredCapability::AiAssistant } => {
             "Chưa bật Trợ lý AI: chọn nhà cung cấp trong Cài đặt › Trợ lý AI.".into()
         }
+        ErrorCode::CapabilityMissing { capability: vietmail_core_types::RequiredCapability::PrintService } => {
+            "Chưa có dịch vụ in hệ thống trong phiên này: dùng \"Xuất bản in (HTML)\" rồi in từ trình duyệt.".into()
+        }
+        ErrorCode::PlatformFailure { service } => platform_failure(*service),
+        ErrorCode::CryptoToken { issue } => token_issue(*issue).into(),
+        ErrorCode::CryptoIdentityMissing => {
+            "Chưa có chứng thư / khóa của bạn để ký hoặc mã hóa: nhập tệp .pfx / .p12 trong Cài đặt › Bảo mật, \
+             hoặc cắm USB Token chứa chứng thư số."
+                .into()
+        }
+        ErrorCode::CryptoNoDecryptionKey => {
+            "Thư được mã hóa cho một chứng thư / khóa không có trên máy này: không giải mã được. \
+             Nếu chứng thư nằm trên USB Token, hãy cắm token rồi mở lại thư."
+                .into()
+        }
+        ErrorCode::CryptoDecryptionFailed => {
+            "Không giải mã được thư: dữ liệu hỏng hoặc không khớp khóa. VietMail không hiện nội dung chưa được kiểm tra toàn vẹn.".into()
+        }
+        ErrorCode::CryptoRecipientKey { address, problem: RecipientKeyProblem::Missing } => {
+            format!("Chưa có chứng thư / khóa công khai của {address} nên chưa mã hóa được: xin người nhận gửi một thư đã ký trước.")
+        }
+        ErrorCode::CryptoRecipientKey { address, problem: RecipientKeyProblem::Unconfirmed } => {
+            format!("Khóa OpenPGP của {address} chưa được xác nhận: đối chiếu dấu vân tay trong Cài đặt › Bảo mật trước khi mã hóa.")
+        }
+        ErrorCode::CryptoWeakAlgorithm { algorithm } => {
+            let what = match algorithm {
+                CryptoAlgorithm::Md5 => "MD5",
+                CryptoAlgorithm::Sha1 => "SHA-1",
+                CryptoAlgorithm::RsaKeyTooShort => "khóa RSA dưới 2048 bit",
+                CryptoAlgorithm::LegacyCipher => "thuật toán mã hóa cũ (3DES, RC2, DES…)",
+            };
+            format!("Thư dùng {what}, không còn đủ an toàn: VietMail không coi kết quả này là tin cậy.")
+        }
+        ErrorCode::CryptoMissingMdc => {
+            "Thư OpenPGP thiếu mã kiểm tra toàn vẹn (MDC): VietMail từ chối giải mã để tránh nội dung bị sửa.".into()
+        }
+        ErrorCode::CryptoUnsupported { .. } => "Thư dùng thuật toán hoặc định dạng mã hóa mà VietMail chưa hỗ trợ.".into(),
+        ErrorCode::CryptoMalformed => "Chứng thư, chữ ký hoặc khối mã hóa bị hỏng, không đọc được.".into(),
+        ErrorCode::StorageIo { kind: IoKind::StorageFull } => "Ổ đĩa đã đầy: giải phóng dung lượng rồi thử lại.".into(),
+        ErrorCode::StorageIo { kind: IoKind::PermissionDenied } => {
+            "Windows không cho VietMail ghi vào thư mục dữ liệu: kiểm tra quyền thư mục.".into()
+        }
+        ErrorCode::StorageIo { .. } => "Đọc / ghi dữ liệu trên máy này thất bại: thử lại.".into(),
+        ErrorCode::StorageCorrupted => "Dữ liệu trên máy bị hỏng ở một mục: VietMail bỏ qua mục đó để bảo vệ phần còn lại.".into(),
         ErrorCode::CapabilityMissing { capability } => format!("Máy này chưa có {}.", self::capability(capability)),
         ErrorCode::EncryptedContentBlockedForCloudAi => {
             "Thư (hoặc hội thoại) đã mã hóa S/MIME / OpenPGP: VietMail không gửi nội dung này tới AI đám mây. Dùng mô hình chạy trên máy (Ollama, LM Studio) nếu cần.".into()
@@ -205,6 +283,51 @@ pub fn error(e: &ErrorCode) -> String {
         ErrorCode::LimitExceeded { limit } => format!("Vượt giới hạn: {}.", code(limit)),
         ErrorCode::EngineShutDown => "Engine đã dừng.".into(),
         other => format!("Lỗi: {}", code(other)),
+    }
+}
+
+/// An operating-system service that failed, with what still works and what to do next.
+#[must_use]
+pub fn platform_failure(service: PlatformService) -> String {
+    match service {
+        PlatformService::GpgAgent => {
+            "Không kết nối được Gpg4win (gpg-agent): thư OpenPGP tạm thời chưa ký / giải mã được. \
+             S/MIME vẫn hoạt động độc lập. Mở Kleopatra (hoặc chạy gpg-agent) rồi thử lại."
+        }
+        PlatformService::KeyStore => {
+            "Windows không dùng được khóa riêng của chứng thư S/MIME: kiểm tra USB Token đã cắm và trình điều khiển của nhà cung cấp đã cài."
+        }
+        PlatformService::CertificateStore => {
+            "Windows không kiểm tra được chuỗi chứng thư. Với chứng thư số trong nước (NEAC, VNPT, Viettel, BKAV, FPT), \
+             chép chứng thư gốc vào thư mục trust-anchors (xem Cài đặt › Bảo mật) rồi mở lại VietMail."
+        }
+        PlatformService::Printing => {
+            "Windows không mở được bản in: thử lại, hoặc dùng \"Xuất bản in (HTML)\" rồi in từ trình duyệt."
+        }
+        PlatformService::CredentialStore => {
+            "Không đọc / ghi được Windows Credential Manager: mật khẩu chưa được lưu. Thử lại hoặc khởi động lại máy."
+        }
+        PlatformService::Browser => "Windows không mở được trình duyệt mặc định.",
+        PlatformService::Notifications => "Windows không hiện được thông báo: kiểm tra Cài đặt › Thông báo của Windows.",
+        PlatformService::MarkOfTheWeb => {
+            "Không gắn được nhãn \"tải từ Internet\" (Mark-of-the-Web) cho tệp: VietMail chưa lưu tệp để đảm bảo an toàn."
+        }
+        PlatformService::RandomNumbers => "Windows không cung cấp được số ngẫu nhiên an toàn: thao tác đã dừng.",
+        PlatformService::SuiteApp => "Không khởi động được ứng dụng VietSoft Suite: thử mở ứng dụng trước rồi thử lại.",
+        PlatformService::SpeechRecognition => "Nhận dạng giọng nói của Windows gặp lỗi: thử lại sau.",
+        PlatformService::TextToSpeech => "Giọng đọc của Windows gặp lỗi: thử lại sau.",
+    }
+    .into()
+}
+
+/// A smart-card / USB-token problem the user can fix.
+#[must_use]
+pub fn token_issue(issue: KeyTokenIssue) -> &'static str {
+    match issue {
+        KeyTokenIssue::DeviceUnavailable => "Không thấy USB Token / thẻ ký số: cắm lại token rồi thử lại.",
+        KeyTokenIssue::PinRequired => "Cần nhập mã PIN của USB Token để tiếp tục.",
+        KeyTokenIssue::PinRejected => "Mã PIN của USB Token không đúng. Lưu ý: nhập sai nhiều lần có thể khóa token.",
+        KeyTokenIssue::Cancelled => "Đã hủy nhập mã PIN: thư chưa được ký hoặc giải mã.",
     }
 }
 
@@ -300,6 +423,51 @@ mod tests {
     }
 
     #[test]
+    fn secure_mail_failures_say_what_still_works_and_what_to_do() {
+        let gpg = error(&ErrorCode::PlatformFailure { service: PlatformService::GpgAgent });
+        assert!(gpg.contains("Gpg4win") && gpg.contains("S/MIME vẫn hoạt động"), "{gpg}");
+        let chain = error(&ErrorCode::PlatformFailure { service: PlatformService::CertificateStore });
+        assert!(chain.contains("trust-anchors") && chain.contains("NEAC"), "{chain}");
+        let print = error(&ErrorCode::PlatformFailure { service: PlatformService::Printing });
+        assert!(print.contains("Xuất bản in (HTML)"), "{print}");
+        for issue in [KeyTokenIssue::DeviceUnavailable, KeyTokenIssue::PinRequired, KeyTokenIssue::PinRejected, KeyTokenIssue::Cancelled] {
+            let text = error(&ErrorCode::CryptoToken { issue });
+            assert!(text.contains("token") || text.contains("PIN"), "{text}");
+        }
+        let missing = ErrorCode::CryptoRecipientKey { address: "binh@vietsoft.vn".into(), problem: RecipientKeyProblem::Missing };
+        assert!(error(&missing).contains("binh@vietsoft.vn"));
+        // Every platform service and every new crypto code is worded: no wire code leaks out.
+        let services = [
+            PlatformService::CredentialStore,
+            PlatformService::Browser,
+            PlatformService::Notifications,
+            PlatformService::MarkOfTheWeb,
+            PlatformService::RandomNumbers,
+            PlatformService::KeyStore,
+            PlatformService::CertificateStore,
+            PlatformService::GpgAgent,
+            PlatformService::Printing,
+            PlatformService::SuiteApp,
+            PlatformService::SpeechRecognition,
+            PlatformService::TextToSpeech,
+        ];
+        let crypto = [
+            ErrorCode::CryptoIdentityMissing,
+            ErrorCode::CryptoNoDecryptionKey,
+            ErrorCode::CryptoDecryptionFailed,
+            ErrorCode::CryptoMissingMdc,
+            ErrorCode::CryptoMalformed,
+            ErrorCode::CryptoWeakAlgorithm { algorithm: CryptoAlgorithm::Sha1 },
+            ErrorCode::CryptoUnsupported { feature: vietmail_core_types::CryptoFeature::Algorithm },
+            ErrorCode::StorageIo { kind: IoKind::StorageFull },
+        ];
+        for e in services.map(|service| ErrorCode::PlatformFailure { service }).into_iter().chain(crypto) {
+            let text = error(&e);
+            assert!(!text.contains('_') && !text.contains('{') && !text.starts_with("Lỗi:"), "worded: {text}");
+        }
+    }
+
+    #[test]
     fn an_answered_invitation_is_queued_not_sent() {
         for calendar in [CalendarSync::Synced, CalendarSync::Missing, CalendarSync::Failed { error: ErrorCode::NetworkUnavailable }] {
             let (text, _) = rsvp_queued(&calendar);
@@ -308,6 +476,19 @@ mod tests {
         }
         assert!(rsvp_queued(&CalendarSync::Missing).0.contains("chưa có VietCalendar"));
         assert!(rsvp_queued(&CalendarSync::Failed { error: ErrorCode::NetworkUnavailable }).1, "a calendar failure is an error toast");
+    }
+
+    #[test]
+    fn invoice_amounts_and_dates_use_vietnamese_notation() {
+        assert_eq!(amount("11000000"), "11.000.000");
+        assert_eq!(amount("1250000.50"), "1.250.000,5");
+        assert_eq!(amount("999"), "999");
+        assert_eq!(amount("-1000"), "-1.000");
+        assert_eq!(amount("1000.00"), "1.000");
+        assert_eq!(amount("12,5 triệu"), "12,5 triệu");
+        assert_eq!(amount(""), "");
+        assert_eq!(invoice_date("2026-12-08"), "08/12/2026");
+        assert_eq!(invoice_date("08/12/2026"), "08/12/2026");
     }
 
     #[test]

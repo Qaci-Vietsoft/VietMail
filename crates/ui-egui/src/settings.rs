@@ -1,21 +1,31 @@
-//! The settings window of one account: filter rules, automatic replies, signatures, security
-//! (organisation domains, S/MIME certificate, OpenPGP public keys), the AI assistant (BYOK API
-//! key or a model on this machine; no AI account sign-in) and the account itself (shared
-//! mailboxes, sign-in again, removal).
+//! The settings window of one account: the window's own preferences (undo-send delay), filter
+//! rules, automatic replies, signatures, security (organisation domains, then S/MIME and OpenPGP
+//! as two independent cards: S/MIME runs on Windows CNG with the local `trust-anchors` folder for
+//! domestic root CAs, OpenPGP on Gpg4win's `gpg-agent`), the AI assistant (BYOK API key or a
+//! model on this machine; no AI account sign-in) and the account itself (shared mailboxes, sign-in
+//! again, removal).
 //!
 //! Like the compose window it edits copies and hands whole values back to the engine
 //! ([`Command::SaveRules`], [`Command::SetSignatures`], [`Command::SetSecurityPolicy`]), which
 //! validates them.
 
+use std::path::{Path, PathBuf};
+
 use vietmail_core_types::{AccountId, AiProviderConfig, AiProviderKind, EmailAddress, MailboxId, RuleId, UtcTimestamp};
 use vietmail_engine::{SecurityPolicy, SignatureBlock, Signatures};
 use vietmail_model::{Action, AutoReply, Condition, MatchMode, QuickAction, QuickStep, Rule, RuleField, TextOp};
 
+use crate::icons::Icon;
+use crate::prefs::{self, UNDO_CHOICES};
 use crate::texts;
+use crate::theme::{self, Palette, Tone};
+use crate::widgets;
 
 /// The tabs of the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
+    /// The window's own preferences (this machine, every account).
+    General,
     Rules,
     QuickSteps,
     AutoReply,
@@ -28,6 +38,8 @@ pub enum Tab {
 /// What the user asked of the settings window this frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingsIntent {
+    /// Keep sent mail this many seconds in Hộp thư đi before it leaves (5–30).
+    UndoSendSeconds(u32),
     SaveRules(Vec<Rule>),
     SaveAutoReply(AutoReply),
     SaveQuickSteps(Vec<QuickStep>),
@@ -70,6 +82,55 @@ pub struct Settings {
     purge: bool,
     pub note: Option<(String, bool)>,
     pub busy: bool,
+    /// The undo-send delay in force.
+    pub undo_send_seconds: u32,
+    /// What this machine offers S/MIME and OpenPGP (`None`: not looked at).
+    pub trust: Option<TrustSetup>,
+}
+
+/// The local side of secure mail: where domestic root certificates go, how many are there, and
+/// whether Gpg4win's agent was found. S/MIME needs none of the Gpg4win part.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustSetup {
+    /// `<data_dir>/trust-anchors`: `.pem` / `.cer` / `.crt` / `.der` root certificates there are
+    /// trusted for S/MIME next to the Windows store (NEAC, VNPT-CA, Viettel-CA, BKAV-CA, FPT-CA).
+    pub anchors_dir: PathBuf,
+    /// Certificate files found in it.
+    pub anchors: usize,
+    /// `gpg-agent`'s socket file exists (Gpg4win installed and started once).
+    pub gpg_agent: bool,
+}
+
+/// The extensions the Windows certificate adapter reads from the `trust-anchors` folder.
+const ANCHOR_EXTENSIONS: [&str; 4] = ["pem", "cer", "crt", "der"];
+
+impl TrustSetup {
+    /// Looks at the data directory and the Gpg4win socket (file checks only, no connection).
+    /// The `trust-anchors` folder is created when missing, so the path shown can be used at once.
+    #[must_use]
+    pub fn detect(data_dir: &Path) -> Self {
+        let anchors_dir = data_dir.join("trust-anchors");
+        let _ = std::fs::create_dir_all(&anchors_dir);
+        let anchors = count_anchors(&anchors_dir);
+        let gpg_agent = vietmail_platform_win::gpg_agent::GpgAgent::discover().is_some();
+        Self { anchors_dir, anchors, gpg_agent }
+    }
+}
+
+/// Root certificate files in `dir` (0 when it does not exist yet).
+#[must_use]
+pub fn count_anchors(dir: &Path) -> usize {
+    std::fs::read_dir(dir).map_or(0, |entries| {
+        entries
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .filter(|e| {
+                e.path().extension().and_then(std::ffi::OsStr::to_str).is_some_and(|ext| {
+                    ANCHOR_EXTENSIONS.iter().any(|candidate| ext.eq_ignore_ascii_case(candidate))
+                })
+            })
+            .count()
+    })
 }
 
 impl Settings {
@@ -78,7 +139,7 @@ impl Settings {
         Self {
             account,
             address,
-            tab: Tab::Rules,
+            tab: Tab::General,
             rules: None,
             auto_reply: None,
             quick_steps: None,
@@ -90,6 +151,8 @@ impl Settings {
             purge: false,
             note: None,
             busy: false,
+            undo_send_seconds: prefs::DEFAULT_UNDO_SECONDS,
+            trust: None,
         }
     }
 
@@ -124,10 +187,14 @@ impl Settings {
     ) -> Option<SettingsIntent> {
         use eframe::egui;
         let mut intent = None;
-        egui::Window::new(format!("Cài đặt — {}", self.address)).open(open).default_size([640.0, 480.0]).show(
+        let tab_before = self.tab;
+        // Tall enough for the security cards at 1280×800; never taller than the window.
+        let height = (ctx.content_rect().height() - 120.0).clamp(320.0, 620.0);
+        egui::Window::new(format!("Cài đặt — {}", self.address)).open(open).default_size([680.0, height]).show(
             ctx,
             |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut self.tab, Tab::General, "Chung");
                     ui.selectable_value(&mut self.tab, Tab::Rules, "Bộ lọc");
                     ui.selectable_value(&mut self.tab, Tab::QuickSteps, "Thao tác nhanh");
                     ui.selectable_value(&mut self.tab, Tab::AutoReply, "Trả lời tự động");
@@ -138,6 +205,7 @@ impl Settings {
                 });
                 ui.separator();
                 egui::ScrollArea::vertical().max_height(ui.available_height() - 40.0).show(ui, |ui| match self.tab {
+                    Tab::General => intent = self.general_tab(ui),
                     Tab::Rules => intent = self.rules_tab(ui, folders, now),
                     Tab::QuickSteps => intent = self.quick_steps_tab(ui, folders),
                     Tab::AutoReply => intent = self.auto_reply_tab(ui),
@@ -160,7 +228,8 @@ impl Settings {
                 }
             },
         );
-        if intent.is_some() {
+        // A note belongs to the tab it was given on.
+        if intent.is_some() || self.tab != tab_before {
             self.note = None;
         }
         intent
@@ -254,11 +323,99 @@ impl Settings {
         None
     }
 
+    /// "Chung": how long sent mail waits for "Hoàn tác"; the theme, reading pane and density
+    /// chosen in the header are remembered on their own.
+    fn general_tab(&mut self, ui: &mut eframe::egui::Ui) -> Option<SettingsIntent> {
+        use eframe::egui::RichText;
+        let mut intent = None;
+        section(ui, Icon::Undo, "Hoàn tác gửi", None, |ui| {
+            ui.label("Sau khi bấm Gửi, thư chờ trong Hộp thư đi để bạn kịp bấm \"Hoàn tác\":");
+            ui.add_space(4.0);
+            let mut seconds = self.undo_send_seconds;
+            let labels: Vec<(u32, String)> = UNDO_CHOICES.iter().map(|s| (*s, format!("{s} giây"))).collect();
+            let options: Vec<(u32, &str)> = labels.iter().map(|(s, l)| (*s, l.as_str())).collect();
+            if widgets::segmented(ui, &mut seconds, &options) {
+                intent = Some(SettingsIntent::UndoSendSeconds(seconds));
+            }
+            if !UNDO_CHOICES.contains(&self.undo_send_seconds) {
+                ui.label(RichText::new(format!("Đang dùng: {} giây.", self.undo_send_seconds)).weak());
+            }
+        });
+        section(ui, Icon::Sliders, "Giao diện", None, |ui| {
+            ui.label(
+                RichText::new(
+                    "Giao diện sáng / tối, vị trí khung đọc và mật độ danh sách (nút Hiển thị trên thanh tiêu đề) \
+                     được ghi nhớ trên máy này cho lần mở sau.",
+                )
+                .weak(),
+            );
+        });
+        intent
+    }
+
     fn security_tab(&mut self, ui: &mut eframe::egui::Ui) -> Option<SettingsIntent> {
         use eframe::egui::{RichText, TextEdit};
         let mut intent = None;
-        ui.label(RichText::new("Tổ chức").strong());
-        match &mut self.policy {
+        let trust = self.trust.clone();
+        section(
+            ui,
+            Icon::ShieldCheck,
+            "S/MIME — chữ ký số và mã hoá bằng chứng thư",
+            Some(("Độc lập với Gpg4win", Tone::Ok)),
+            |ui| {
+                ui.label(
+                    "Dùng kho chứng thư và USB Token của Windows (CNG). Hoạt động ngay cả khi máy không cài Gpg4win.",
+                );
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Mật khẩu tệp .pfx:");
+                    ui.add(TextEdit::singleline(&mut self.pfx_password).password(true).desired_width(160.0));
+                    if ui.button("Nhập tệp .pfx / .p12…").clicked() {
+                        intent =
+                            Some(SettingsIntent::ImportPkcs12 { password: std::mem::take(&mut self.pfx_password) });
+                    }
+                });
+                ui.label(
+                    RichText::new("Khóa riêng được đưa vào kho chứng thư của Windows, không lưu trong VietMail.").weak(),
+                );
+                if let Some(trust) = &trust {
+                    ui.add_space(8.0);
+                    anchors_note(ui, trust);
+                }
+            },
+        );
+        let pgp_badge = trust.as_ref().map(|t| {
+            if t.gpg_agent { ("Đã tìm thấy gpg-agent", Tone::Ok) } else { ("Chưa thấy Gpg4win", Tone::Wait) }
+        });
+        section(ui, Icon::Lock, "OpenPGP — qua Gpg4win (gpg-agent)", pgp_badge, |ui| {
+            match &trust {
+                Some(t) if !t.gpg_agent => {
+                    ui.label(
+                        "Chưa tìm thấy gpg-agent: thư OpenPGP chưa ký / giải mã được trên máy này. S/MIME vẫn dùng bình thường. \
+                         Cài Gpg4win và mở Kleopatra một lần, rồi mở lại VietMail.",
+                    );
+                }
+                _ => {
+                    ui.label("Khóa riêng OpenPGP nằm trong Gpg4win; VietMail chỉ nhờ gpg-agent ký và giải mã.");
+                }
+            }
+            ui.add_space(4.0);
+            if ui.button("Nhập khóa công khai của người nhận…").clicked() {
+                intent = Some(SettingsIntent::ImportPublicKey);
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Xác nhận dấu vân tay:");
+                ui.add(
+                    TextEdit::singleline(&mut self.fingerprint)
+                        .hint_text("40 ký tự hex, đã đối chiếu trực tiếp")
+                        .desired_width(300.0),
+                );
+                if ui.button("Xác nhận").clicked() && !self.fingerprint.trim().is_empty() {
+                    intent = Some(SettingsIntent::ConfirmFingerprint(self.fingerprint.trim().replace(' ', "")));
+                }
+            });
+        });
+        section(ui, Icon::Globe, "Tổ chức", None, |ui| match &mut self.policy {
             None => {
                 ui.spinner();
             }
@@ -281,32 +438,6 @@ impl Settings {
                     let authserv_id = Some(authserv.trim().to_owned()).filter(|a| !a.is_empty());
                     intent = Some(SettingsIntent::SavePolicy(SecurityPolicy { organization_domains, authserv_id }));
                 }
-            }
-        }
-        ui.separator();
-        ui.label(RichText::new("Chứng thư S/MIME").strong());
-        ui.horizontal(|ui| {
-            ui.label("Mật khẩu tệp .pfx:");
-            ui.add(TextEdit::singleline(&mut self.pfx_password).password(true).desired_width(160.0));
-            if ui.button("Nhập tệp .pfx / .p12…").clicked() {
-                intent = Some(SettingsIntent::ImportPkcs12 { password: std::mem::take(&mut self.pfx_password) });
-            }
-        });
-        ui.label(RichText::new("Khóa riêng được đưa vào kho chứng thư của Windows, không lưu trong VietMail.").weak());
-        ui.separator();
-        ui.label(RichText::new("OpenPGP").strong());
-        if ui.button("Nhập khóa công khai của người nhận…").clicked() {
-            intent = Some(SettingsIntent::ImportPublicKey);
-        }
-        ui.horizontal(|ui| {
-            ui.label("Xác nhận dấu vân tay:");
-            ui.add(
-                TextEdit::singleline(&mut self.fingerprint)
-                    .hint_text("40 ký tự hex, đã đối chiếu trực tiếp")
-                    .desired_width(300.0),
-            );
-            if ui.button("Xác nhận").clicked() && !self.fingerprint.trim().is_empty() {
-                intent = Some(SettingsIntent::ConfirmFingerprint(self.fingerprint.trim().replace(' ', "")));
             }
         });
         intent
@@ -553,6 +684,61 @@ impl Settings {
         }
         intent
     }
+}
+
+/// One group of settings: a bordered block with an icon, a title, an optional status pill on
+/// the right, then its content.
+fn section(
+    ui: &mut eframe::egui::Ui,
+    icon: Icon,
+    title: &str,
+    badge: Option<(&str, Tone)>,
+    add: impl FnOnce(&mut eframe::egui::Ui),
+) {
+    use eframe::egui;
+    let p = Palette::get(ui);
+    egui::Frame::new()
+        .fill(p.bg)
+        .stroke(egui::Stroke::new(1.0, p.border))
+        .corner_radius(theme::radius(theme::R_SM))
+        .inner_margin(egui::Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                crate::icons::show(ui, icon, 18.0, p.heading);
+                ui.label(theme::bold(title, theme::SIZE_BODY).color(p.heading));
+                if let Some((text, tone)) = badge {
+                    widgets::pill(ui, None, text, tone);
+                }
+            });
+            ui.add_space(4.0);
+            add(ui);
+        });
+    ui.add_space(10.0);
+}
+
+/// Where domestic root certificates go, with what is there now and a button to copy the path.
+fn anchors_note(ui: &mut eframe::egui::Ui, trust: &TrustSetup) {
+    use eframe::egui::RichText;
+    let p = Palette::get(ui);
+    ui.label(theme::bold("Chứng thư gốc trong nước (NEAC, VNPT-CA, Viettel-CA, BKAV-CA, FPT-CA)", theme::SIZE_BODY));
+    ui.label(
+        "Nếu chữ ký báo \"chứng thư không thuộc tổ chức cấp tin cậy\", chép chứng thư gốc (.pem, .cer, .crt hoặc .der) \
+         vào thư mục dưới đây rồi mở lại VietMail:",
+    );
+    let path = trust.anchors_dir.display().to_string();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(&path).monospace().color(p.heading));
+        if ui.small_button("Sao chép đường dẫn").clicked() {
+            ui.ctx().copy_text(path.clone());
+        }
+    });
+    let found = match trust.anchors {
+        0 if !trust.anchors_dir.is_dir() => "Thư mục chưa có: tạo thư mục này rồi chép chứng thư vào.".to_owned(),
+        0 => "Chưa có chứng thư gốc nào trong thư mục.".to_owned(),
+        n => format!("Đang tin cậy thêm {n} chứng thư gốc từ thư mục này."),
+    };
+    ui.label(RichText::new(found).weak());
 }
 
 /// The AI provider being edited. The API key typed here is handed to the engine once and

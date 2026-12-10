@@ -2,7 +2,9 @@
 //! starts the engine with background sync, and shows the window.
 //!
 //! `vietmail-desktop [--data-dir <dir>] [--renderer glow|wgpu]`; the default data directory is
-//! `%LOCALAPPDATA%\VietMail`. The renderer can also be set with `VIETMAIL_RENDERER`.
+//! the V-Launcher's `FECO_APP_DATA_DIR`, else `%LOCALAPPDATA%\VietMail`. It also holds the
+//! window preferences (`ui-prefs.json`) and the S/MIME root certificates (`trust-anchors\`).
+//! The renderer can also be set with `VIETMAIL_RENDERER`.
 //!
 //! Renderer: `wgpu` (when built with the `wgpu` feature) if a GPU adapter is found and the session
 //! is not Remote Desktop; otherwise `glow` (OpenGL), which also runs on VMs and over RDP.
@@ -97,7 +99,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let host = match runtime.block_on(Host::open(options(dir))) {
+    let host = match runtime.block_on(Host::open(options(dir.clone()))) {
         Ok(host) => Arc::new(host),
         Err(e) => {
             eprintln!("vietmail-desktop: {}", texts::error(&e));
@@ -116,7 +118,7 @@ fn main() -> ExitCode {
     let result = eframe::run_native(
         "VietMail",
         native,
-        Box::new(move |cc| Ok(Box::new(app::DesktopApp::new(cc, rt, host, notes)))),
+        Box::new(move |cc| Ok(Box::new(app::DesktopApp::new(cc, rt, host, dir, notes)))),
     );
     match result {
         Ok(()) => ExitCode::SUCCESS,

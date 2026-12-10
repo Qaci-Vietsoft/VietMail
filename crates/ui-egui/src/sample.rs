@@ -1,7 +1,9 @@
 //! The sample mailbox the demo opens on: an offline account whose mail shows what the engine
 //! does without a server (conversations, search without accents, sender and link warnings,
 //! blocked remote images, unsubscribe, attachment checks, Junk isolation, meeting invitations
-//! from a colleague and from a stranger, office files for the VietSoft Suite).
+//! from a colleague and from a stranger, office files for the VietSoft Suite, a Thông tư 78 /
+//! Nghị định 123 e-invoice XML for the invoice card and the CSV export, and a request for a read
+//! receipt for the MDN banner).
 //!
 //! Written only into an empty data directory, so a real account is never mixed with it unless
 //! the user adds one next to it.
@@ -10,7 +12,7 @@ use std::path::Path;
 
 use base64::Engine as _;
 use vietmail_core_types::{ErrorCode, Keyword, MailboxRole, UtcTimestamp};
-use vietmail_host::seed::{Seed, SeedMessage};
+use vietmail_host::seed::{Seed, SeedMessage, demo_invoice_message, demo_read_receipt_message};
 
 /// The sample account's address. Its domain is the organisation's own: mail from elsewhere is
 /// "external", and a look-alike of it is a homograph.
@@ -37,8 +39,10 @@ pub fn seed_if_empty(data_dir: &Path, now: UtcTimestamp) -> Result<bool, ErrorCo
     if seed.has_accounts()? {
         return Ok(false);
     }
+    let mut all = samples();
+    all.extend(host_samples()?);
     let (account, _) = seed.account(SAMPLE_ADDRESS)?;
-    for sample in samples() {
+    for sample in all {
         let mailbox = seed.mailbox(account, sample.folder)?;
         let m = SeedMessage {
             from: "",
@@ -179,6 +183,18 @@ fn docx(paragraph: &str) -> Vec<u8> {
                  <w:body><w:p><w:r><w:t>{paragraph}</w:t></w:r></w:p></w:body></w:document>"
             ),
         ),
+    ])
+}
+
+/// The host's shared fixtures, addressed to the sample account: an e-invoice (`HD_0001234.xml`,
+/// `<HDon><DLHDon>`) and a message asking for a read receipt (`Disposition-Notification-To`).
+///
+/// # Errors
+/// MIME encoding errors.
+fn host_samples() -> Result<Vec<Sample>, ErrorCode> {
+    Ok(vec![
+        Sample { folder: MailboxRole::Inbox, minutes_ago: 70, keywords: &[], raw: demo_invoice_message(SAMPLE_ADDRESS)? },
+        Sample { folder: MailboxRole::Inbox, minutes_ago: 15, keywords: &[], raw: demo_read_receipt_message(SAMPLE_ADDRESS)? },
     ])
 }
 

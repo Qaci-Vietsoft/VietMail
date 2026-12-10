@@ -441,11 +441,12 @@ fn more_menu(
             ask(ReadIntent::ImmersiveReader);
         }
         SubMenuButton::new((icons::atom(Icon::Printer, 16.0), "In")).ui(ui, |ui| {
-            if ui.button("Xuất bản in HTML…").clicked() {
-                ask(ReadIntent::Print);
-            }
-            if ui.button("In ra máy in").clicked() {
+            // "In ngay" goes through the Windows print service; the HTML export always works.
+            if item(ui, Icon::Printer, "In ngay") {
                 ask(ReadIntent::PrintDevice);
+            }
+            if item(ui, Icon::Download, "Xuất bản in (HTML)…") {
+                ask(ReadIntent::Print);
             }
         });
         ui.separator();
@@ -805,14 +806,22 @@ fn invoice_card(ui: &mut Ui, inv: &vietmail_engine::EInvoiceView) {
         (false, _) => (Tone::Wait, "Không có chữ ký số của người bán."),
     };
     widgets::banner(ui, tone, Some(Icon::File), |ui| {
-        ui.label(theme::bold(format!("Hoá đơn {} số {} — ngày {}", s.series, s.number, s.issued_on), theme::SIZE_BODY));
+        ui.label(
+            theme::bold(
+                format!("Hoá đơn {} số {} — ngày {}", s.series, s.number, texts::invoice_date(&s.issued_on)),
+                theme::SIZE_BODY,
+            ),
+        );
         let party = |p: &vietmail_core_types::EInvoiceParty| match &p.tax_code {
             Some(mst) => format!("{} (MST {mst})", p.name),
             None => p.name.clone(),
         };
         ui.label(format!("Bán: {}", party(&s.seller)));
         ui.label(format!("Mua: {}", party(&s.buyer)));
-        ui.label(format!("Tổng thanh toán: {} {}", s.total, s.currency.as_deref().unwrap_or("")));
+        ui.label(format!("Tổng thanh toán: {} {}", texts::amount(&s.total), s.currency.as_deref().unwrap_or("")).trim_end());
+        if let Some(words) = s.total_in_words.as_deref().filter(|w| !w.trim().is_empty()) {
+            ui.label(RichText::new(format!("Bằng chữ: {words}")).italics());
+        }
         if let Some(code) = &s.tax_authority_code {
             ui.label(RichText::new(format!("Mã CQT: {code}")).small());
         }

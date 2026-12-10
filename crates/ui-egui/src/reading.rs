@@ -87,6 +87,7 @@ pub enum ReadIntent {
     Rsvp {
         response: RsvpResponse,
     },
+    OpenVietCalendar,
     /// Remove a cancelled meeting from VietCalendar.
     RemoveCancelled,
     /// Save attachment `index` into a folder the user picks.
@@ -761,7 +762,7 @@ fn invitation_card(ui: &mut Ui, inv: &InvitationView, ask: &mut impl FnMut(ReadI
         if let Some(answer) = inv.answered {
             ui.label(theme::bold(format!("Bạn đã trả lời: {}.", rsvp_word(answer)), theme::SIZE_BODY));
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if cancelled {
                 if ui.button("Xoá khỏi lịch").clicked() {
                     ask(ReadIntent::RemoveCancelled);
@@ -776,6 +777,9 @@ fn invitation_card(ui: &mut Ui, inv: &InvitationView, ask: &mut impl FnMut(ReadI
                         ask(ReadIntent::Rsvp { response });
                     }
                 }
+            }
+            if ui.button((icons::atom(Icon::ExternalLink, 14.0), "Mở trong VietCalendar")).clicked() {
+                ask(ReadIntent::OpenVietCalendar);
             }
         });
     });

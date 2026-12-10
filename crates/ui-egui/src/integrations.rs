@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 
 use vietmail_core_types::SuiteApp;
 use vietmail_host::{
-    CALENDAR_BRIDGE_FILE, FileCalendarBridge, ProcessSpellChecker, ProcessSuiteLauncher, SPELL_CHECKER_FILE,
-    SUITE_APPS_FILE,
+    CALENDAR_BRIDGE_FILE, CalendarBridgeConfig, CalendarTarget, ProcessSpellChecker, ProcessSuiteLauncher,
+    SPELL_CHECKER_FILE, SUITE_APPS_FILE,
 };
 use vietmail_ports::SuiteAppLauncher;
 
@@ -128,18 +128,25 @@ pub fn detect(data_dir: &Path) -> Vec<Integration> {
 
 fn state_of(kind: IntegrationKind, path: &Path) -> IntegrationState {
     match kind {
-        IntegrationKind::Calendar => match FileCalendarBridge::load(path) {
+        IntegrationKind::Calendar => match CalendarBridgeConfig::load(path) {
             Ok(None) => IntegrationState::NotConfigured,
-            Ok(Some(bridge)) => {
-                let dir = bridge.drop_dir();
-                let ready = dir.is_dir();
-                let detail = if ready {
-                    format!("Chuyển lời mời vào thư mục {}.", dir.display())
-                } else {
-                    format!("Chưa có thư mục chuyển giao {}: mở VietCalendar một lần để tạo.", dir.display())
-                };
-                IntegrationState::Configured { ready, detail }
-            }
+            Ok(Some(config)) => match config.target() {
+                CalendarTarget::Directory(dir) => {
+                    let ready = dir.is_dir();
+                    let detail = if ready {
+                        format!("Chuyển lời mời vào thư mục {}.", dir.display())
+                    } else {
+                        format!("Chưa có thư mục chuyển giao {}: mở VietCalendar một lần để tạo.", dir.display())
+                    };
+                    IntegrationState::Configured { ready, detail }
+                }
+                CalendarTarget::Http { base_url, calendar_id } => {
+                    let target =
+                        calendar_id.map_or_else(|| "Tự chọn lịch mặc định".to_owned(), |id| format!("Lịch {id}"));
+                    let detail = format!("Máy chủ {base_url} · {target}");
+                    IntegrationState::Configured { ready: true, detail }
+                }
+            },
             Err(_) => IntegrationState::Invalid,
         },
         IntegrationKind::SpellChecker => match ProcessSpellChecker::load(path) {
@@ -162,8 +169,11 @@ fn state_of(kind: IntegrationKind, path: &Path) -> IntegrationState {
             }
             match ProcessSuiteLauncher::load(path) {
                 Ok(launcher) => {
-                    let installed: Vec<_> =
-                        SuiteApp::ALL.into_iter().filter(|app| launcher.is_installed(*app)).map(SuiteApp::name).collect();
+                    let installed: Vec<_> = SuiteApp::ALL
+                        .into_iter()
+                        .filter(|app| launcher.is_installed(*app))
+                        .map(SuiteApp::name)
+                        .collect();
                     let detail = if installed.is_empty() {
                         "Chưa tìm thấy tệp chạy của ứng dụng nào trong danh sách.".to_owned()
                     } else {
@@ -234,4 +244,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn http_mode_shows_the_server_and_calendar_without_login_details() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CALENDAR_BRIDGE_FILE);
+        for (calendar_id, target) in [(None, "Tự chọn lịch mặc định"), (Some("team"), "Lịch team")] {
+            let config = serde_json::json!({
+                "mode": "http", "base_url": "https://calendar.example",
+                "calendar_id": calendar_id, "email": "bridge@calendar.example", "password": "test password",
+            });
+            std::fs::write(&path, config.to_string()).unwrap();
+            let card = detect(dir.path()).remove(0);
+            assert_eq!(card.badge(), ("Đã cấu hình", Tone::Ok));
+            assert_eq!(card.summary(), format!("Máy chủ https://calendar.example/ · {target}"));
+        }
+    }
 }

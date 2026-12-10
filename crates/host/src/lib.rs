@@ -43,7 +43,7 @@ use zeroize::Zeroizing;
 use vietmail_storage::FileMailStore;
 
 pub use oauth::NewOAuthAccount;
-pub use calendar_bridge::{CALENDAR_BRIDGE_FILE, FileCalendarBridge};
+pub use calendar_bridge::{CALENDAR_BRIDGE_FILE, CalendarBridgeConfig, CalendarTarget, FileCalendarBridge};
 pub use spell_checker::{ProcessSpellChecker, SPELL_CHECKER_FILE};
 pub use servers::{EndpointConfig, OAuthConfig, ServerConfig, TlsMode};
 use servers::StoredServer;
@@ -106,6 +106,7 @@ pub struct NewAccount {
 /// The running engine with its accounts connected.
 pub struct Host {
     engine: EngineFacade,
+    calendar: Option<Arc<calendar_bridge::CalendarIntegration>>,
     store: Arc<FileMailStore>,
     secrets: Arc<dyn SecretStore>,
     clock: Arc<dyn Clock>,
@@ -144,8 +145,8 @@ impl Host {
         // One-click unsubscribe (RFC 8058) is an HTTPS POST through the same TLS trust.
         let unsubscribe = Arc::new(HttpClient::new(&trust, NETWORK_TIMEOUT)?);
         let suite_launcher = Arc::new(ProcessSuiteLauncher::load(&data_dir.join(SUITE_APPS_FILE))?);
-        let calendar_bridge = FileCalendarBridge::load(&data_dir.join(CALENDAR_BRIDGE_FILE))?
-            .map(|bridge| Arc::new(bridge) as Arc<dyn vietmail_ports::CalendarBridge>);
+        let calendar = calendar_bridge::CalendarIntegration::load(&data_dir, &trust)?;
+        let calendar_bridge = calendar.clone().map(|bridge| bridge as Arc<dyn vietmail_ports::CalendarBridge>);
         let spell_checker = ProcessSpellChecker::load(&data_dir.join(SPELL_CHECKER_FILE))?
             .map(|checker| Arc::new(checker) as Arc<dyn vietmail_ports::SpellChecker>);
         let open_dir = data_dir.join(OPEN_ATTACHMENTS_DIR);
@@ -205,7 +206,7 @@ impl Host {
         )?;
         engine.start().await?;
         let mut host = Self {
-            engine, store, secrets, clock, trust, data_dir, attach_errors: Vec::new(),
+            engine, calendar, store, secrets, clock, trust, data_dir, attach_errors: Vec::new(),
             feco_session: tokio::sync::OnceCell::new(),
             account_changes: tokio::sync::Mutex::new(()),
             oauth_vault_changes: Arc::default(),
@@ -227,6 +228,17 @@ impl Host {
     #[must_use]
     pub const fn engine(&self) -> &EngineFacade {
         &self.engine
+    }
+
+    /// Opens the linked event or the VietCalendar application when an event ID is unavailable.
+    ///
+    /// # Errors
+    /// The bridge is unconfigured, stored links cannot be read, or the application could not be launched.
+    pub fn open_in_vietcalendar(&self, account: AccountId, event: &vietmail_core_types::CalendarEvent) -> Result<(), ErrorCode> {
+        let calendar = self.calendar.as_ref().ok_or(ErrorCode::CapabilityMissing {
+            capability: vietmail_core_types::RequiredCapability::CalendarBridge,
+        })?;
+        calendar.open(account, event)
     }
 
     /// Accounts left unconnected at start-up.

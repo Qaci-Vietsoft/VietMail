@@ -91,6 +91,7 @@ pub enum Tag {
     Files(MessageId),
     /// An answered invitation (re-read afterwards).
     Answered(MessageId),
+    OpenVietCalendar,
     /// Answers for the settings window.
     Settings,
     /// A settings change: the note to show when it worked.
@@ -882,6 +883,10 @@ impl DesktopApp {
 
     fn on_error(&mut self, tag: Tag, e: &ErrorCode) {
         match tag {
+            Tag::OpenVietCalendar => self.toast(
+                "Không mở được VietCalendar. Vui lòng kiểm tra cài đặt VietCalendar trong mục Tích hợp.",
+                true,
+            ),
             Tag::ReadAloud => self.read_aloud_error(e),
             Tag::DictationPaused(draft) | Tag::DictationPoll(draft) => {
                 if self.speech.dictation.as_ref().is_some_and(|s| s.draft == draft) {
@@ -1028,6 +1033,16 @@ impl DesktopApp {
             ReadIntent::OpenLink { href } => self.pending_link = Some(href),
             ReadIntent::Rsvp { response } => {
                 self.command(Tag::Answered(message), Command::RespondToInvitation { account, message, response });
+            }
+            ReadIntent::OpenVietCalendar => {
+                if let Some(event) = self.views.get(&message).and_then(|view| view.as_ref().ok())
+                    .and_then(|view| view.invitation.as_ref()).map(|invitation| invitation.event.clone())
+                {
+                    self.bridge.run(Tag::OpenVietCalendar, move |host| async move {
+                        host.open_in_vietcalendar(account, &event)?;
+                        Ok(Done::Command(CommandResult::Done))
+                    });
+                }
             }
             ReadIntent::RemoveCancelled => {
                 self.changed(

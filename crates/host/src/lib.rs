@@ -113,17 +113,31 @@ pub struct Host {
     data_dir: PathBuf,
     /// Accounts that could not be connected at start-up, and why (they stay usable offline).
     attach_errors: Vec<(AccountId, ErrorCode)>,
-    feco_session: Result<Option<feco::FecoSession>, feco::FecoError>,
+    /// The launcher sign-in, set once: at open ([`Host::open`]) or by [`Host::connect_feco`].
+    feco_session: tokio::sync::OnceCell<Result<Option<feco::FecoSession>, feco::FecoError>>,
     account_changes: tokio::sync::Mutex<()>,
     oauth_vault_changes: Arc<std::sync::Mutex<()>>,
 }
 
 impl Host {
-    /// Opens the data directory and connects every configured account.
+    /// Opens the data directory, connects every configured account and, when V-Launcher started
+    /// the process, exchanges its launch code for a V-Eco session (up to the launcher timeout).
     ///
     /// # Errors
     /// Storage errors (another process holds the store) or unreadable adapter or server configuration.
     pub async fn open(options: HostOptions) -> Result<Self, ErrorCode> {
+        let host = Self::open_without_feco(options).await?;
+        host.connect_feco().await;
+        Ok(host)
+    }
+
+    /// Like [`Host::open`] but without the network: the mailbox is usable at once and the
+    /// launcher sign-in waits for [`Host::connect_feco`] (until then [`Host::feco_status`] is
+    /// [`feco::FecoSessionStatus::Pending`]).
+    ///
+    /// # Errors
+    /// Storage errors (another process holds the store) or unreadable adapter or server configuration.
+    pub async fn open_without_feco(options: HostOptions) -> Result<Self, ErrorCode> {
         let HostOptions { data_dir, secrets, crypto, trust, background } = options;
         let store = Arc::new(FileMailStore::open(&data_dir)?);
         let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
@@ -190,9 +204,9 @@ impl Host {
             EngineConfig { background, attachment_open_dir: Some(open_dir), ..EngineConfig::default() },
         )?;
         engine.start().await?;
-        let feco_session = feco::session_from_launcher(&trust).await;
         let mut host = Self {
-            engine, store, secrets, clock, trust, data_dir, attach_errors: Vec::new(), feco_session,
+            engine, store, secrets, clock, trust, data_dir, attach_errors: Vec::new(),
+            feco_session: tokio::sync::OnceCell::new(),
             account_changes: tokio::sync::Mutex::new(()),
             oauth_vault_changes: Arc::default(),
         };
@@ -221,9 +235,29 @@ impl Host {
         &self.attach_errors
     }
 
-    /// Launcher identity or the reason an active launcher sign-in could not complete.
+    /// Launcher identity or the reason an active launcher sign-in could not complete; `Ok(None)`
+    /// for a standalone launch and while the sign-in is still pending.
     pub fn feco_session(&self) -> Result<Option<&feco::FecoSession>, &feco::FecoError> {
-        self.feco_session.as_ref().map(Option::as_ref)
+        self.feco_session.get().map_or(Ok(None), |result| result.as_ref().map(Option::as_ref))
+    }
+
+    /// Where the launcher sign-in stands.
+    #[must_use]
+    pub fn feco_status(&self) -> feco::FecoSessionStatus {
+        self.feco_session.get().map_or(feco::FecoSessionStatus::Pending, feco::FecoSessionStatus::of)
+    }
+
+    /// Exchanges the process's launch code (`FECO_LAUNCH_CODE` and the other launcher variables)
+    /// for a V-Eco session. The code is single-use: the exchange runs once, concurrent and later
+    /// calls wait for and return its outcome.
+    pub async fn connect_feco(&self) -> feco::FecoSessionStatus {
+        self.connect_feco_with(|key| std::env::var_os(key)).await
+    }
+
+    /// [`Host::connect_feco`] with the launcher variables read through `read` (embedders, tests).
+    pub async fn connect_feco_with(&self, read: impl Fn(&str) -> Option<OsString>) -> feco::FecoSessionStatus {
+        let result = self.feco_session.get_or_init(|| feco::session_from_vars(read, &self.trust)).await;
+        feco::FecoSessionStatus::of(result)
     }
 
     /// Saves the server and the password, then connects: on any failure nothing is kept.

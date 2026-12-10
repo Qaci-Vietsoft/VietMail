@@ -51,6 +51,12 @@ impl FileCalendarBridge {
         }
         Ok(Some(Self { drop_dir }))
     }
+
+    /// The directory VietCalendar picks hand-offs up from.
+    #[must_use]
+    pub fn drop_dir(&self) -> &Path {
+        &self.drop_dir
+    }
 }
 
 impl CalendarBridge for FileCalendarBridge {

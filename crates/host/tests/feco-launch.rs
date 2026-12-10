@@ -6,11 +6,14 @@ mod support;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use support::{listen, serve_http};
-use vietmail_host::feco::{FecoError, FecoLaunchEnv, exchange_launch_code};
+use vietmail_host::feco::{FecoError, FecoLaunchEnv, FecoSessionStatus, exchange_launch_code};
+use vietmail_host::seed::MemorySecrets;
+use vietmail_host::{Host, HostOptions};
 use vietmail_net::oauth::challenge_for;
 use vietmail_net::tls::TrustAnchors;
 
@@ -103,4 +106,74 @@ async fn launcher_maps_consent_invalid_code_and_network_failure() {
     drop(listener);
     let error = exchange_launch_code(config(&format!("http://127.0.0.1:{port}/")), &TrustAnchors::Platform).await.err();
     assert!(matches!(error, Some(FecoError::Network(_))));
+}
+
+fn launcher_vars(base: String) -> impl Fn(&str) -> Option<OsString> {
+    move |key| match key {
+        "FECO_LAUNCH_CODE" => Some("launcher-secret".into()),
+        "FECO_CLIENT_ID" => Some("registered-app".into()),
+        "FECO_ISSUER_URL" | "FECO_SERVER_URL" => Some(base.clone().into()),
+        _ => None,
+    }
+}
+
+async fn local_host(dir: &std::path::Path) -> Host {
+    Host::open_without_feco(HostOptions {
+        data_dir: dir.to_owned(),
+        secrets: Arc::new(MemorySecrets::default()),
+        crypto: None,
+        trust: TrustAnchors::Platform,
+        background: false,
+    })
+    .await
+    .unwrap()
+}
+
+/// The desktop opens the mailbox without the network, then signs in: the launch code is
+/// exchanged once, however many times the sign-in is asked for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_opened_without_feco_signs_in_later_exactly_once() {
+    let (listener, port) = listen().await;
+    let base = format!("http://127.0.0.1:{port}/");
+    let token = format!("{base}token");
+    let exchanges = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&exchanges);
+    serve_http(listener, move |request| match request.path.as_str() {
+        "/.well-known/openid-configuration" => (200, json!({"token_endpoint": token}).to_string()),
+        "/v1/launch-codes/exchange" => {
+            counted.fetch_add(1, Ordering::SeqCst);
+            (200, r#"{"authorization_code":"from-feco"}"#.into())
+        }
+        "/token" => (200, r#"{"access_token":"feco-access","expires_in":3600}"#.into()),
+        "/v1/me" => (200, r#"{"sub":"feco-user-42","name":"Nguyễn An"}"#.into()),
+        _ => panic!("unexpected launcher request"),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let host = local_host(dir.path()).await;
+    assert_eq!(host.feco_status(), FecoSessionStatus::Pending);
+    assert!(matches!(host.feco_session(), Ok(None)));
+
+    let (first, second) = tokio::join!(host.connect_feco_with(launcher_vars(base.clone())), host.connect_feco_with(launcher_vars(base)));
+    let FecoSessionStatus::SignedIn(identity) = &first else { panic!("{first:?}") };
+    assert_eq!((identity.sub.as_str(), identity.name.as_deref()), ("feco-user-42", Some("Nguyễn An")));
+    assert_eq!(first, second);
+    assert_eq!(host.feco_status(), first);
+    assert_eq!(host.feco_session().unwrap().unwrap().identity.sub, "feco-user-42");
+    assert_eq!(exchanges.load(Ordering::SeqCst), 1, "a launch code is single-use");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deferred_sign_in_reports_standalone_and_failure_without_blocking_the_mailbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = local_host(dir.path()).await;
+    assert_eq!(host.connect_feco_with(|_| None).await, FecoSessionStatus::Standalone);
+
+    let dir = tempfile::tempdir().unwrap();
+    let host = local_host(dir.path()).await;
+    let incomplete = |key: &str| (key == "FECO_LAUNCH_CODE").then(|| OsString::from("launcher-secret"));
+    let status = host.connect_feco_with(incomplete).await;
+    assert_eq!(status, FecoSessionStatus::Failed(FecoError::Config { var: "FECO_CLIENT_ID" }));
+    assert_eq!(host.feco_session().err(), Some(&FecoError::Config { var: "FECO_CLIENT_ID" }));
+    // The mailbox stays usable.
+    assert!(host.engine().query(vietmail_engine::Query::Accounts).await.is_ok());
 }

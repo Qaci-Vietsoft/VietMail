@@ -317,6 +317,9 @@ pub fn platform_failure(service: PlatformService) -> String {
         PlatformService::SuiteApp => "Không khởi động được ứng dụng VietSoft Suite: thử mở ứng dụng trước rồi thử lại.",
         PlatformService::SpeechRecognition => "Nhận dạng giọng nói của Windows gặp lỗi: thử lại sau.",
         PlatformService::TextToSpeech => "Giọng đọc của Windows gặp lỗi: thử lại sau.",
+        PlatformService::SpellChecker => {
+            "Không chạy được bộ kiểm tra chính tả vs-proof-vi: kiểm tra spell-checker.json (xem Cài đặt › Tích hợp) rồi thử lại."
+        }
     }
     .into()
 }
@@ -586,6 +589,7 @@ mod tests {
             PlatformService::SuiteApp,
             PlatformService::SpeechRecognition,
             PlatformService::TextToSpeech,
+            PlatformService::SpellChecker,
         ];
         let crypto = [
             ErrorCode::CryptoIdentityMissing,

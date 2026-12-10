@@ -1,12 +1,13 @@
 //! The V-Launcher (F-Eco) session as the window shows it: a V-Eco user pill in the header when
 //! signed in, and a status line in Cài đặt › Chung otherwise.
 //!
-//! The launch code is exchanged by the host while it opens (`Host::open`), which the desktop
-//! runs off the UI thread: the window shows [`VecoState::Connecting`] until the host is ready,
-//! then the host's answer. A failed exchange never blocks the mailbox: VietMail runs standalone.
+//! The desktop opens the mailbox from local storage at once (`Host::open_without_feco`) and only
+//! then exchanges the launch code (`Host::connect_feco`) on the engine runtime: the header shows
+//! [`VecoState::Connecting`] meanwhile, then the settled answer ([`VecoState::from_status`]).
+//! A failed exchange never blocks the mailbox: VietMail runs standalone.
 
 use eframe::egui::{self, Color32, FontId, Rect, Sense, Ui, Vec2, vec2};
-use vietmail_host::feco::{FecoError, FecoIdentity};
+use vietmail_host::feco::{FecoIdentity, FecoSessionStatus};
 
 use crate::icons::{self, Icon};
 use crate::texts;
@@ -64,15 +65,24 @@ impl VecoState {
         if launched { Self::Connecting } else { Self::Standalone }
     }
 
-    /// The host's answer (`Host::feco_session`): a session, a standalone launch, or why the
-    /// sign-in failed.
+    /// The host's answer (`Host::connect_feco` / `Host::feco_status`): a session, a standalone
+    /// launch, or why the sign-in failed; still connecting while it is pending.
     #[must_use]
-    pub fn resolve(result: Result<Option<&FecoIdentity>, &FecoError>) -> Self {
-        match result {
-            Ok(Some(identity)) => Self::SignedIn(VecoUser::of(identity)),
-            Ok(None) => Self::Standalone,
-            Err(e) => Self::Failed(texts::feco_error(e)),
+    pub fn from_status(status: &FecoSessionStatus) -> Self {
+        match status {
+            FecoSessionStatus::Pending => Self::Connecting,
+            FecoSessionStatus::Standalone => Self::Standalone,
+            FecoSessionStatus::SignedIn(identity) => Self::SignedIn(VecoUser::of(identity)),
+            FecoSessionStatus::Failed(e) => Self::Failed(texts::feco_error(e)),
         }
+    }
+
+    /// The toast to show when the state moves from `self` to `next`: only a launcher sign-in
+    /// that failed while the mailbox was already open is worth interrupting for.
+    #[must_use]
+    pub fn transition_note(&self, next: &Self) -> Option<&'static str> {
+        (matches!(next, Self::Failed(_)) && !matches!(self, Self::Failed(_)))
+            .then_some("Không kết nối được V-Eco — đang chạy độc lập.")
     }
 
     /// The header pill: initials, name and its tooltip, only while connecting or signed in.
@@ -151,8 +161,13 @@ mod tests {
     use std::ffi::OsString;
 
     use vietmail_core_types::ErrorCode;
+    use vietmail_host::feco::FecoError;
 
     use super::*;
+
+    fn signed_in(identity: FecoIdentity) -> VecoState {
+        VecoState::from_status(&FecoSessionStatus::SignedIn(identity))
+    }
 
     fn identity(name: Option<&str>, email: Option<&str>) -> FecoIdentity {
         FecoIdentity {
@@ -179,15 +194,33 @@ mod tests {
 
     #[test]
     fn the_host_answer_settles_the_state() {
-        let signed = VecoState::resolve(Ok(Some(&identity(Some("Nguyễn Minh Anh"), Some("anh@vietsoft.vn")))));
+        let signed = signed_in(identity(Some("Nguyễn Minh Anh"), Some("anh@vietsoft.vn")));
         let VecoState::SignedIn(user) = &signed else { panic!("{signed:?}") };
         assert_eq!(
             (user.display_name.as_str(), user.initials().as_str(), user.account.as_str()),
             ("Nguyễn Minh Anh", "MA", "u-42")
         );
-        assert_eq!(VecoState::resolve(Ok(None)), VecoState::Standalone);
-        let failed = VecoState::resolve(Err(&FecoError::Network(ErrorCode::NetworkUnavailable)));
+        assert_eq!(VecoState::from_status(&FecoSessionStatus::Standalone), VecoState::Standalone);
+        assert_eq!(VecoState::from_status(&FecoSessionStatus::Pending), VecoState::Connecting);
+        let failed =
+            VecoState::from_status(&FecoSessionStatus::Failed(FecoError::Network(ErrorCode::NetworkUnavailable)));
         assert!(matches!(&failed, VecoState::Failed(why) if why == &texts::error(&ErrorCode::NetworkUnavailable)));
+    }
+
+    #[test]
+    fn the_header_pill_moves_live_from_connecting_to_the_settled_state() {
+        let connecting = VecoState::at_launch(|key| (key == LAUNCH_CODE_VAR).then(|| OsString::from("code")));
+        assert_eq!(connecting.pill().map(|p| p.1), Some("Đang kết nối V-Eco…".to_owned()));
+
+        let signed = signed_in(identity(Some("Phạm Thu"), None));
+        assert_eq!(connecting.transition_note(&signed), None);
+        assert_eq!(signed.pill().map(|p| p.1), Some("Phạm Thu".to_owned()));
+
+        let failed = VecoState::from_status(&FecoSessionStatus::Failed(FecoError::InvalidCode));
+        assert_eq!(connecting.transition_note(&failed), Some("Không kết nối được V-Eco — đang chạy độc lập."));
+        assert_eq!(failed.transition_note(&failed), None, "told once");
+        assert_eq!(failed.pill(), None);
+        assert_eq!(connecting.transition_note(&VecoState::Standalone), None);
     }
 
     #[test]
@@ -198,7 +231,7 @@ mod tests {
 
     #[test]
     fn only_a_session_shows_the_header_pill() {
-        let signed = VecoState::resolve(Ok(Some(&identity(Some("Trần Bình"), Some("binh@vietsoft.vn")))));
+        let signed = signed_in(identity(Some("Trần Bình"), Some("binh@vietsoft.vn")));
         let (initials, name, tip) = signed.pill().unwrap();
         assert_eq!((initials.as_str(), name.as_str()), ("TB", "Trần Bình"));
         assert!(tip.contains("binh@vietsoft.vn") && tip.contains("V-Launcher"));
@@ -214,7 +247,7 @@ mod tests {
         let (tone, _, text) = VecoState::Failed(texts::feco_error(&FecoError::InvalidCode)).status();
         assert_eq!(tone, Tone::Bad);
         assert!(text.starts_with("Không kết nối được V-Eco — đang chạy độc lập."));
-        let signed = VecoState::resolve(Ok(Some(&identity(Some("Lê Hoa"), Some("hoa@vietsoft.vn")))));
+        let signed = signed_in(identity(Some("Lê Hoa"), Some("hoa@vietsoft.vn")));
         assert_eq!(signed.status().2, "Đã đăng nhập V-Eco: Lê Hoa (hoa@vietsoft.vn), qua V-Launcher.");
     }
 

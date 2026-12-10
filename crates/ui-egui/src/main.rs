@@ -1,6 +1,7 @@
 //! `vietmail-desktop`: opens the data directory (seeding the sample mailbox on first run) and
 //! shows the window at once, while the engine starts with background sync on another thread;
-//! when V-Launcher started it, the host also exchanges the launch code for a V-Eco session.
+//! when V-Launcher started it, the launch code is exchanged for a V-Eco session afterwards, in
+//! the background, so the mailbox never waits on the network.
 //!
 //! `vietmail-desktop [--data-dir <dir>] [--renderer glow|wgpu]`; the default data directory is
 //! the V-Launcher's `FECO_APP_DATA_DIR`, else `%LOCALAPPDATA%\VietMail`. It also holds the
@@ -101,12 +102,12 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // The window opens at once; the host (store, engine, accounts and the V-Launcher sign-in)
-    // opens on another thread behind "Đang mở hộp thư…".
+    // The window opens at once; the host (store, engine, accounts) opens on another thread
+    // behind "Đang mở hộp thư…". The V-Launcher sign-in follows once the mailbox shows.
     let veco = veco::VecoState::at_launch(|key| std::env::var_os(key));
     let open_rt = Arc::clone(&runtime);
     let open_dir = dir.clone();
-    let open = move || open_rt.block_on(Host::open(options(open_dir)));
+    let open = move || open_rt.block_on(Host::open_without_feco(options(open_dir)));
     let native = eframe::NativeOptions {
         renderer: renderer(&runtime),
         viewport: eframe::egui::ViewportBuilder::default()

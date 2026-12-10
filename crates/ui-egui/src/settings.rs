@@ -16,6 +16,7 @@ use vietmail_engine::{SecurityPolicy, SignatureBlock, Signatures};
 use vietmail_model::{Action, AutoReply, Condition, MatchMode, QuickAction, QuickStep, Rule, RuleField, TextOp};
 
 use crate::icons::Icon;
+use crate::integrations::Integration;
 use crate::prefs::{self, UNDO_CHOICES};
 use crate::texts;
 use crate::theme::{self, Palette, Tone};
@@ -32,6 +33,8 @@ pub enum Tab {
     Signatures,
     Security,
     Ai,
+    /// VietCalendar, vs-proof-vi and the VietSoft Suite (read-only status).
+    Integrations,
     Account,
 }
 
@@ -88,6 +91,8 @@ pub struct Settings {
     pub trust: Option<TrustSetup>,
     /// The V-Launcher (V-Eco) status: tone, badge and sentence (`None`: not shown).
     pub veco: Option<(Tone, &'static str, String)>,
+    /// The VietSoft integrations configured beside the store (`None`: not looked at).
+    pub integrations: Option<Vec<Integration>>,
 }
 
 /// The local side of secure mail: where domestic root certificates go, how many are there, and
@@ -156,6 +161,7 @@ impl Settings {
             undo_send_seconds: prefs::DEFAULT_UNDO_SECONDS,
             trust: None,
             veco: None,
+            integrations: None,
         }
     }
 
@@ -204,6 +210,7 @@ impl Settings {
                     ui.selectable_value(&mut self.tab, Tab::Signatures, "Chữ ký");
                     ui.selectable_value(&mut self.tab, Tab::Security, "Bảo mật");
                     ui.selectable_value(&mut self.tab, Tab::Ai, "Trợ lý AI");
+                    ui.selectable_value(&mut self.tab, Tab::Integrations, "Tích hợp");
                     ui.selectable_value(&mut self.tab, Tab::Account, "Tài khoản");
                 });
                 ui.separator();
@@ -215,6 +222,7 @@ impl Settings {
                     Tab::Signatures => intent = self.signatures_tab(ui),
                     Tab::Security => intent = self.security_tab(ui),
                     Tab::Ai => intent = self.ai_tab(ui),
+                    Tab::Integrations => self.integrations_tab(ui),
                     Tab::Account => intent = self.account_tab(ui),
                 });
                 if let Some((note, error)) = &self.note {
@@ -361,6 +369,34 @@ impl Settings {
             });
         }
         intent
+    }
+
+    /// One read-only card per VietSoft integration: its state and its configuration file.
+    fn integrations_tab(&self, ui: &mut eframe::egui::Ui) {
+        use eframe::egui::RichText;
+        let p = Palette::get(ui);
+        ui.label(
+            RichText::new(
+                "Bộ cài VietSoft ghi các tệp cấu hình này cạnh dữ liệu VietMail; thay đổi có hiệu lực khi mở lại VietMail.",
+            )
+            .weak(),
+        );
+        ui.add_space(8.0);
+        for card in self.integrations.iter().flatten() {
+            let kind = card.kind;
+            section(ui, kind.icon(), kind.title(), Some(card.badge()), |ui| {
+                ui.label(kind.purpose());
+                ui.label(RichText::new(card.summary()).color(p.muted_fg));
+                ui.add_space(4.0);
+                let path = card.path.display().to_string();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&path).monospace().color(p.heading));
+                    if ui.small_button("Sao chép đường dẫn").clicked() {
+                        ui.ctx().copy_text(path.clone());
+                    }
+                });
+            });
+        }
     }
 
     fn security_tab(&mut self, ui: &mut eframe::egui::Ui) -> Option<SettingsIntent> {

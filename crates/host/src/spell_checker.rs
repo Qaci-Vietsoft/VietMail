@@ -83,6 +83,12 @@ impl ProcessSpellChecker {
         Ok(Some(Self { executable, timeout: Duration::from_millis(timeout_ms) }))
     }
 
+    /// The configured `vs-proof-vi` executable.
+    #[must_use]
+    pub fn executable(&self) -> &Path {
+        &self.executable
+    }
+
     async fn run(&self, request: &[u8]) -> Result<Vec<u8>, ErrorCode> {
         let mut cmd = Command::new(&self.executable);
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);

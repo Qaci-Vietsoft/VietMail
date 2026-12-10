@@ -10,7 +10,7 @@ use vietmail_core_types::{
     AccountId, AccountRecord, EmailAddress, ErrorCode, Keyword, MailboxId, MailboxRole, MessageId, ProviderKind,
     ServerMailboxRef, UtcTimestamp,
 };
-use vietmail_mime_codec::{ParseLimits, parse};
+use vietmail_mime_codec::{Attachment, Body, OutgoingMessage, ParseLimits, build, parse};
 use vietmail_ports::{MailStore, MailboxRecord, MessageRecord, SecretBytes, SecretKey, SecretStore, StoreMutation};
 use zeroize::Zeroizing;
 use vietmail_storage::FileMailStore;
@@ -32,6 +32,77 @@ pub struct SeedMessage<'a> {
     pub keywords: &'a [&'a str],
 }
 
+/// The offline fixture IDs to use with the engine's message commands and queries.
+pub struct DemoMailbox {
+    pub account: AccountId,
+    pub inbox: MailboxId,
+    pub invoice: MessageId,
+    pub read_receipt: MessageId,
+}
+
+const DEMO_ADDRESS: &str = "an@vietmail.example";
+const DEMO_DATE: UtcTimestamp = UtcTimestamp::from_unix_seconds(1_796_688_000);
+const INVOICE_SENDER: &str = "hoadon@vietsoft-demo.example";
+const RECEIPT_SENDER: &str = "hopdong@vietsoft-demo.example";
+const INVOICE_SUBJECT: &str = "Hóa đơn tháng 12";
+const RECEIPT_SUBJECT: &str = "Xác nhận đã nhận hợp đồng";
+
+const INVOICE_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<HDon><DLHDon Id="hoa-don-0001234">
+  <TTChung><PBan>2.1.0</PBan><THDon>Hóa đơn giá trị gia tăng</THDon><KHMSHDon>1</KHMSHDon><KHHDon>C26TAA</KHHDon><SHDon>0001234</SHDon><NLap>2026-12-08</NLap><DVTTe>VND</DVTTe><HTTToan>CK</HTTToan></TTChung>
+  <NDHDon>
+    <NBan><Ten>Công ty TNHH Phần mềm Minh Hà</Ten><MST>0101234567</MST></NBan>
+    <NMua><Ten>Công ty CP Dịch vụ An Phú</Ten><MST>0309876543</MST></NMua>
+    <DSHHDVu><HHDVu><TChat>1</TChat><STT>1</STT><THHDVu>Bảo trì phần mềm tháng 12</THHDVu><DVTinh>Tháng</DVTinh><SLuong>1</SLuong><DGia>10000000</DGia><ThTien>10000000</ThTien><TSuat>10%</TSuat></HHDVu></DSHHDVu>
+    <TToan><TgTCThue>10000000</TgTCThue><TgTThue>1000000</TgTThue><TgTTTBSo>11000000</TgTTTBSo><TgTTTBChu>Mười một triệu đồng</TgTTTBChu></TToan>
+  </NDHDon>
+</DLHDon></HDon>"#;
+
+fn demo_message(from: &str, recipient: &str, subject: &str, message_id: &str, text: &str) -> OutgoingMessage {
+    OutgoingMessage {
+        from: EmailAddress::new(from),
+        to: vec![EmailAddress::new(recipient)],
+        cc: Vec::new(),
+        reply_to: Vec::new(),
+        subject: subject.into(),
+        message_id: message_id.into(),
+        date: DEMO_DATE,
+        in_reply_to: None,
+        references: Vec::new(),
+        body: Body::Plain { text: text.into() },
+        inline_images: Vec::new(),
+        attachments: Vec::new(),
+        forwarded_message: None,
+        calendar: None,
+        disposition_notification_to: None,
+        disposition_report: None,
+    }
+}
+
+/// Builds a Vietnamese message with a sample e-invoice XML attachment.
+///
+/// # Errors
+/// `invalid_input` if the recipient cannot be encoded as a mail address.
+pub fn demo_invoice_message(recipient: &str) -> Result<Vec<u8>, ErrorCode> {
+    let mut message = demo_message(INVOICE_SENDER, recipient, INVOICE_SUBJECT, "invoice-0001234@vietsoft-demo.example", "Kính gửi quý khách hóa đơn bảo trì phần mềm tháng 12.");
+    message.attachments.push(Attachment {
+        filename: "HD_0001234.xml".into(),
+        content_type: "application/xml".into(),
+        data: INVOICE_XML.as_bytes().to_vec(),
+    });
+    build(&message)
+}
+
+/// Builds a Vietnamese message that requests a read receipt for the sender.
+///
+/// # Errors
+/// `invalid_input` if the recipient cannot be encoded as a mail address.
+pub fn demo_read_receipt_message(recipient: &str) -> Result<Vec<u8>, ErrorCode> {
+    let mut message = demo_message(RECEIPT_SENDER, recipient, RECEIPT_SUBJECT, "receipt-contract@vietsoft-demo.example", "Xin anh xác nhận đã nhận được thư về hợp đồng bảo trì.");
+    message.disposition_notification_to = Some(message.from.clone());
+    build(&message)
+}
+
 impl Seed {
     /// # Errors
     /// Storage errors.
@@ -45,6 +116,32 @@ impl Seed {
     /// Storage errors.
     pub fn has_accounts(&self) -> Result<bool, ErrorCode> {
         Ok(!self.store.accounts()?.is_empty())
+    }
+
+    /// Seeds the demo mailbox in an empty store. Returns `None` if an account already exists.
+    ///
+    /// # Errors
+    /// Storage or MIME encoding errors.
+    pub fn demo_mailbox(&self) -> Result<Option<DemoMailbox>, ErrorCode> {
+        if self.has_accounts()? {
+            return Ok(None);
+        }
+        let invoice = demo_invoice_message(DEMO_ADDRESS)?;
+        let receipt = demo_read_receipt_message(DEMO_ADDRESS)?;
+        let (account, inbox) = self.account(DEMO_ADDRESS)?;
+        let result = (|| {
+            let invoice = self.message(account, inbox, &SeedMessage {
+                from: INVOICE_SENDER, subject: INVOICE_SUBJECT, received_at: DEMO_DATE, raw: &invoice, keywords: &[],
+            })?;
+            let read_receipt = self.message(account, inbox, &SeedMessage {
+                from: RECEIPT_SENDER, subject: RECEIPT_SUBJECT, received_at: DEMO_DATE, raw: &receipt, keywords: &[],
+            })?;
+            Ok(Some(DemoMailbox { account, inbox, invoice, read_receipt }))
+        })();
+        if result.is_err() {
+            self.store.purge_account(account)?;
+        }
+        result
     }
 
     /// An IMAP account with Inbox, Drafts, Sent, Junk, Trash and Archive; returns it and its Inbox.
@@ -80,7 +177,10 @@ impl Seed {
                 },
             });
         }
-        self.store.apply(account, txn)?;
+        if let Err(error) = self.store.apply(account, txn) {
+            self.store.purge_account(account)?;
+            return Err(error);
+        }
         Ok((account, inbox.ok_or(ErrorCode::StorageCorrupted)?))
     }
 

@@ -1,7 +1,7 @@
 //! `vietmail-mcp`: the MCP server binary. Speaks JSON-RPC 2.0 over stdio, one message per line;
 //! stdout carries protocol messages only, diagnostics go to stderr.
 //!
-//! Usage: `vietmail-mcp [--data-dir DIR]` (default `%LOCALAPPDATA%\VietMail`). The desktop app and
+//! Usage: `vietmail-mcp [--data-dir DIR]` (defaults to `FECO_APP_DATA_DIR` or `%LOCALAPPDATA%\VietMail`). The desktop app and
 //! this server cannot hold the same data directory at once (the store is locked by its owner).
 #![forbid(unsafe_code)]
 

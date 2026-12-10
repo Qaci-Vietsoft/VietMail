@@ -302,6 +302,10 @@ fn verify(der_in: &[u8], detached: Option<&[u8]>, ctx: &VerifyContext<'_>) -> Re
         out.report = report(unverifiable(UnverifiableReason::SignerMismatchesFrom), false, ctx);
         return Ok(out);
     }
+    if !cert::has_email_protection(signer)? {
+        out.report = report(unverifiable(UnverifiableReason::UntrustedChain), false, ctx);
+        return Ok(out);
+    }
     let intermediates: Vec<Vec<u8>> =
         certs.iter().filter(|c| !std::ptr::eq(**c, signer)).filter_map(|c| c.to_der().ok()).collect();
     out.report = match ctx.chain.verify_email_protection(&signer_der, &intermediates, at, ctx.revocation) {

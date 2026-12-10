@@ -76,8 +76,7 @@ pub trait Notifier: Send + Sync {
     fn notify(&self, notification: &Notification) -> Result<(), ErrorCode>;
 }
 
-/// Hands a message to the OS print system (Windows print spooler; "Microsoft Print to PDF"
-/// covers exporting to PDF).
+/// Hands a message to the OS for printing or print preview.
 ///
 /// Contract for implementations: print `html` as a static page (it is self-contained, carries
 /// its own Content-Security-Policy and needs no script), or lay out `document` natively; load
@@ -85,7 +84,7 @@ pub trait Notifier: Send + Sync {
 /// none. Opening the system print dialog is the adapter's choice.
 pub trait PrintService: Send + Sync {
     /// # Errors
-    /// `platform_failure { printing }` when the spooler refuses the job or the user cancels it.
+    /// `platform_failure { printing }` when the system cannot accept the print or preview request.
     fn print(&self, document: &PrintDocument, html: &str) -> Result<(), ErrorCode>;
 }
 

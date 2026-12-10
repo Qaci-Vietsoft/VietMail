@@ -218,6 +218,7 @@ impl Core {
             Command::ExportPrint { account, message } => self.cmd_export_print(account, message).await,
             Command::PrintMessage { account, message } => self.cmd_print(account, message).await,
             Command::ImportPkcs12 { account, pfx, password } => self.cmd_import_pkcs12(account, pfx, &password),
+            Command::SetSmimeIdentity { account, handle } => self.cmd_set_smime_identity(account, &handle),
             Command::SetPgpIdentity { account, certificate, signing, decryption } => {
                 self.cmd_set_pgp_identity(account, certificate, signing, decryption)
             }

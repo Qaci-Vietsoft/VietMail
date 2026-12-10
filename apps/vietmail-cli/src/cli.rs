@@ -13,6 +13,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use vietmail_core_types::{AccountId, EmailAddress, ErrorCode, ProviderKind};
 use vietmail_engine::{Command, Query, QueryResult};
+use vietmail_host::seed::Seed;
 use vietmail_host::{EndpointConfig, Host, HostOptions, NewAccount, ServerConfig, TlsMode};
 use zeroize::Zeroizing;
 
@@ -25,6 +26,7 @@ vietmail-cli [--data-dir DIR] <command>
               The password (or app password) is read from the first line of stdin.
   account list
   account remove ACCOUNT_ID [--purge]
+  demo seed                  create an offline invoice and read-receipt mailbox in an empty store
   exec  COMMAND_JSON | -     one engine Command, e.g. '{\"command\":\"sync_now\",\"account\":\"…\"}'
   query QUERY_JSON | -       one engine Query, e.g. '{\"kind\":\"accounts\"}'
   run                        JSON lines on stdin, each a Command or a Query; background sync on
@@ -62,6 +64,9 @@ pub async fn run(
         let _ = out.write_all(USAGE.as_bytes());
         return if args.is_empty() { EXIT_USAGE } else { EXIT_OK };
     }
+    if args.first().is_some_and(|arg| arg == "demo") {
+        return demo(&data_dir, args.get(1..).unwrap_or_default(), out);
+    }
     let host = match Host::open(options(data_dir, background)).await {
         Ok(h) => h,
         Err(e) => return refused(out, &e),
@@ -94,6 +99,19 @@ pub async fn run(
         Ok(Ok(value)) => answer(out, &json!({"ok": value}), EXIT_OK),
         Ok(Err(e)) => refused(out, &e),
         Err(e) => invalid(out, &e),
+    }
+}
+
+fn demo(data_dir: &std::path::Path, args: &[String], out: &mut impl Write) -> i32 {
+    if args != ["seed"] {
+        return invalid(out, &Invalid::new("demo seed"));
+    }
+    match Seed::open(data_dir).and_then(|seed| seed.demo_mailbox()) {
+        Ok(Some(mailbox)) => answer(out, &json!({"ok": {
+            "account": mailbox.account, "inbox": mailbox.inbox, "invoice": mailbox.invoice, "read_receipt": mailbox.read_receipt,
+        }}), EXIT_OK),
+        Ok(None) => invalid(out, &Invalid::new("demo seed requires a data directory without accounts")),
+        Err(error) => refused(out, &error),
     }
 }
 

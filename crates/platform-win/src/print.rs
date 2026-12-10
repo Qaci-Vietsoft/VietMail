@@ -1,0 +1,113 @@
+//! Hand a static print page to the Windows HTML viewer for preview and printing.
+#![allow(unsafe_code)]
+
+use std::io::Write;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+use std::ptr;
+use std::sync::Mutex;
+
+use tempfile::{Builder, TempDir, TempPath};
+use vietmail_core_types::{ErrorCode, PlatformService, PrintDocument};
+use vietmail_ports::PrintService;
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize};
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+fn printing_failed() -> ErrorCode {
+    ErrorCode::PlatformFailure { service: PlatformService::Printing }
+}
+
+/// Keeps previews in a dedicated, randomly named folder until the host closes. The viewer
+/// may asynchronously open a file after Windows accepts the request.
+#[derive(Debug, Default)]
+pub struct WindowsPrintService {
+    directory: Mutex<Option<TempDir>>,
+}
+
+impl WindowsPrintService {
+    fn write_page(&self, html: &str) -> Result<TempPath, ErrorCode> {
+        let mut directory = self.directory.lock().map_err(|_| printing_failed())?;
+        if directory.is_none() {
+            *directory = Some(Builder::new().prefix("vietmail-print-").tempdir().map_err(|_| printing_failed())?);
+        }
+        let directory = directory.as_ref().ok_or_else(printing_failed)?;
+        let mut file = Builder::new()
+            .prefix("message-")
+            .suffix(".html")
+            .tempfile_in(directory.path())
+            .map_err(|_| printing_failed())?;
+        file.write_all(html.as_bytes()).map_err(|_| printing_failed())?;
+        Ok(file.into_temp_path())
+    }
+}
+
+fn preview(path: &Path) -> Result<(), ErrorCode> {
+    let verb: Vec<u16> = "open".encode_utf16().chain([0]).collect();
+    let file: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: the reserved pointer is null. Initialize the calling thread for shell handlers
+    // that use apartment-threaded COM, and balance a successful initialization below.
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }
+        .ok()
+        .map_err(|_| printing_failed())?;
+    // SAFETY: both buffers are NUL-terminated and live for the call. The path comes from the
+    // temporary file we just created. There is no command line, user-supplied verb or parameter.
+    let result = unsafe {
+        ShellExecuteW(ptr::null_mut(), verb.as_ptr(), file.as_ptr(), ptr::null(), ptr::null(), SW_SHOWNORMAL)
+    };
+    // SAFETY: balances the successful CoInitializeEx on this thread.
+    unsafe { CoUninitialize() };
+    if result as usize <= 32 {
+        return Err(printing_failed());
+    }
+    Ok(())
+}
+
+impl PrintService for WindowsPrintService {
+    fn print(&self, _document: &PrintDocument, html: &str) -> Result<(), ErrorCode> {
+        // The port supplies the engine's static, CSP-protected render, never the original mail.
+        let file = self.write_page(html)?;
+        preview(&file)?;
+        file.keep().map_err(|_| printing_failed())?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vietmail_core_types::UtcTimestamp;
+    use vietmail_html_blocks::{PrintLabels, print_html};
+
+    use super::*;
+
+    #[test]
+    fn previews_keep_the_static_render_and_use_generated_paths() {
+        let print = WindowsPrintService::default();
+        let doc = PrintDocument {
+            subject: "..\\..\\Báo giá <script>alert(1)</script> & calc.exe".into(),
+            from: vec![],
+            to: vec![],
+            cc: vec![],
+            date: UtcTimestamp::from_millis(0),
+            attachments: vec![],
+            blocks: vec![],
+        };
+        let html = print_html(&doc, &PrintLabels::default(), 420);
+        let path = print.write_page(&html).unwrap().keep().unwrap();
+        let other = print.write_page(&html).unwrap();
+
+        assert!(path.is_absolute());
+        assert_eq!(path.parent(), other.parent());
+        assert_ne!(path, *other);
+        assert_eq!(path.extension(), Some(std::ffi::OsStr::new("html")));
+        assert!(path.file_name().unwrap().to_string_lossy().starts_with("message-"));
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(saved, html);
+        assert!(saved.contains("default-src 'none'"));
+        assert!(saved.contains("&lt;script&gt;") && !saved.contains("<script>"));
+
+        drop(other);
+        drop(print);
+        assert!(!path.exists());
+    }
+}

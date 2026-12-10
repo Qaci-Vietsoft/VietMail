@@ -16,6 +16,7 @@ aes-gcm.workspace = true
 url.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+tempfile.workspace = true
 windows-sys.workspace = true
 windows = { workspace = true, features = [
     "Devices_Enumeration", "Media_Core", "Media_Playback", "Media_SpeechSynthesis",
@@ -23,7 +24,10 @@ windows = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+p256.workspace = true
+rcgen.workspace = true
 tempfile.workspace = true
+vietmail-html-blocks.workspace = true
 vietmail-openpgp.workspace = true
 vietmail-mime-codec.workspace = true
 pgp.workspace = true

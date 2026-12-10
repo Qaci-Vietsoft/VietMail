@@ -118,6 +118,9 @@ pub enum ErrorCode {
     /// Signing or encrypting needs the user's own certificate / key, and none is configured.
     #[error("crypto_identity_missing")]
     CryptoIdentityMissing,
+    /// A hardware key provider needs the user to reconnect or unlock the token.
+    #[error("crypto_token")]
+    CryptoToken { issue: KeyTokenIssue },
     /// A certificate, CMS structure or OpenPGP packet could not be decoded.
     #[error("crypto_malformed")]
     CryptoMalformed,
@@ -328,6 +331,16 @@ pub enum CryptoFeature {
     RecipientKind,
     /// A key type the key provider cannot use.
     KeyType,
+}
+
+/// Actionable failures from a smart-card or USB-token key provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyTokenIssue {
+    DeviceUnavailable,
+    PinRequired,
+    PinRejected,
+    Cancelled,
 }
 
 /// What is wrong with a recipient's public key.

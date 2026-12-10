@@ -64,7 +64,7 @@ Thao tác trên thư được ghi cục bộ trước và đưa vào hàng đợ
 | Chuyển tiếp ra ngoài | `confirm_forwarding {target}`, `disable_forwarding {target}` | `done` |
 | Soạn | `put_attachment`, `create_draft`, `create_agent_draft`, `update_draft`, `change_draft_from`, `discard_draft`, `set_signatures`, `save_template`, `convert_attachments_to_links` | `attachment` / `draft` / `signatures_saved` |
 | Gửi | `send {schedule, acknowledge_no_attachment}`, `undo_send`, `cancel_scheduled`, `retry_send`, `resolve_review`, `process_outbox` | `outbox` / `draft` / `done` |
-| Bảo mật | `import_pkcs12`, `set_pgp_identity`, `import_public_key`, `confirm_key_fingerprint`, `allow_remote_images`, `set_security_policy` | `certificate` / `keys` / `done` |
+| Bảo mật | `import_pkcs12`, `set_smime_identity {account, handle}`, `set_pgp_identity`, `import_public_key`, `confirm_key_fingerprint`, `allow_remote_images`, `set_security_policy` | `certificate` / `keys` / `done` |
 | Lịch họp | `respond_to_invitation {response: accepted\|tentative\|declined}`, `remove_cancelled_event` | `invitation_answered {item, calendar: synced\|failed\|missing}` / `done` |
 | Tệp đính kèm | `save_attachment {index, dir}`, `open_attachment {index}` | `saved_file {path}` / `opened_file {app, path}` |
 | Trợ lý AI — cấu hình | `configure_ai {config: AiProviderConfig, api_key?}`, `clear_ai` | `done` |
@@ -200,7 +200,17 @@ Hàng rào an toàn (kiểm thử trong `apps/vietmail-mcp/src/tests.rs`):
 
 ## 10. Composition root (`crates/host`)
 
-`Host::open(HostOptions)` mở kho, dựng engine, nối mọi tài khoản trong `servers.json`; `add_account` lưu mật khẩu vào `SecretStore`, ghi cấu hình rồi kết nối (lỗi thì không giữ lại gì); `remove_account` xóa bí mật và cấu hình. `HostOptions::windows(data_dir, background)` chọn Credential Manager, CNG/CryptoAPI và `gpg-agent` (nếu Gpg4win đang chạy). Frontend desktop nên dùng cùng `Host` để không lặp phần nối.
+`Host::open(HostOptions)` mở kho, dựng engine, nối mọi tài khoản trong `servers.json`; `add_account` lưu mật khẩu vào `SecretStore`, ghi cấu hình rồi kết nối (lỗi thì không giữ lại gì); `remove_account` xóa bí mật và cấu hình. `HostOptions::windows(data_dir, background)` luôn nối Credential Manager và CNG/CryptoAPI cho S/MIME. Tác vụ dùng khóa riêng OpenPGP trả `platform_failure {service: gpg_agent}` khi thiếu `gpg-agent` của Gpg4win. Xác minh chữ ký OpenPGP bằng khóa công khai đã lưu vẫn hoạt động khi agent tắt.
+
+`default_data_dir()` ưu tiên `FECO_APP_DATA_DIR` do V-Launcher cấp nếu giá trị không rỗng. Khi chạy độc lập, mặc định là `%LOCALAPPDATA%\VietMail` (hoặc `VietMail` trong thư mục hiện tại nếu biến `LOCALAPPDATA` không tồn tại). Tham số CLI `--data-dir` ưu tiên hơn cả hai biến.
+
+S/MIME kiểm tra Windows Certificate Store trước. Nếu chuỗi không có neo tin cậy, adapter thử lại với các chứng thư CA gốc đã cấu hình trong `<data-dir>/trust-anchors/`. Mỗi tệp `.pem`, `.der`, `.cer` hoặc `.crt` chứa một chứng thư PEM hoặc DER. Cấu hình dùng cho S/MIME và không thay đổi kho chứng thư Windows hay cấu hình TLS. Người triển khai có thể đặt chứng thư gốc NEAC đã xác minh nguồn gốc trong thư mục này cùng các neo CA gốc Việt Nam được tổ chức chấp thuận. Chứng thư lá phải có EKU Email Protection (`1.3.6.1.5.5.7.3.4`).
+
+`set_smime_identity` chọn khóa đã có trong kho Windows Personal. `handle` là thumbprint SHA-1 của chứng thư ở dạng hex in hoa, không có dấu cách. CNG ký và giải mã bằng handle do KSP cung cấp. `crypto_token {issue}` phân biệt `device_unavailable`, `pin_required`, `pin_rejected` và `cancelled`. Kiểm thử tự động dùng chuỗi CA thử nghiệm và khóa phần mềm CNG. Việc xác nhận chứng thư NEAC/VNPT/Viettel/BKAV/FPT thật và USB Token trên thiết bị thật vẫn đang chờ.
+
+Khi `background = true` trên Windows, `Host` nối thông báo hệ thống và dịch vụ in. Windows hiển thị thông báo nếu shortcut Start Menu đã đăng ký AppUserModelID `VietSoft.VietMail`. `print_message` ghi trang HTML tĩnh có CSP vào thư mục tạm riêng của tiến trình và mở trình xem HTML mặc định để xem trước và in. Tệp xem trước chứa nội dung được người dùng yêu cầu in, kể cả nội dung đã giải mã, và được dọn khi host đóng bình thường. `export_print` vẫn dùng được với CLI một lần và không tạo tệp qua adapter Windows.
+
+Để thử ngoại tuyến, chạy `vietmail-cli --data-dir vietmail-demo demo seed` với thư mục chưa có tài khoản. Kết quả JSON chứa ID `account`, `inbox`, `invoice` và `read_receipt`. Dùng các ID này với `e_invoices`, `e_invoice_report` (`csv` hoặc `json`), `read_message`, `send_read_receipt` hoặc `decline_read_receipt`. Xác nhận đã đọc khi ngoại tuyến tạo mục Hộp thư đi để kiểm tra luồng xác nhận. Việc gửi qua máy chủ cần một tài khoản đã kết nối. Hộp thư mẫu cũng đọc và tìm kiếm được bằng các công cụ MCP hiện có, khi tiến trình CLI đã đóng kho.
 
 Tìm kiếm trong tệp đính kèm dùng port `vietmail_ports::AttachmentTextExtractor::extract(source, data, budget)` trả `Result<String, ErrorCode>`. `TextSource` gồm `PlainText`, `Pdf`, `Docx`, `Xlsx`. `Host` nối bộ trích xuất mặc định qua `EngineDeps.attachment_text`; khi thiếu adapter, tìm kiếm vẫn khớp theo tên tệp.
 

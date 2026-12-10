@@ -5821,10 +5821,13 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm 0.11.1",
  "getrandom 0.4.4",
+ "p256",
  "pgp",
+ "rcgen",
  "tempfile",
  "url",
  "vietmail-core-types",
+ "vietmail-html-blocks",
  "vietmail-mime-codec",
  "vietmail-openpgp",
  "vietmail-ports",

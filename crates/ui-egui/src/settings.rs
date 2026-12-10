@@ -34,16 +34,23 @@ pub enum SettingsIntent {
     SaveSignatures(Signatures),
     SavePolicy(SecurityPolicy),
     /// Pick a `.pfx` / `.p12` file and import it with this password.
-    ImportPkcs12 { password: String },
+    ImportPkcs12 {
+        password: String,
+    },
     /// Pick an armoured OpenPGP public key file.
     ImportPublicKey,
     ConfirmFingerprint(String),
     /// Save the AI provider; `api_key`: a new key to store (`None` keeps the stored one).
-    SaveAi { config: AiProviderConfig, api_key: Option<String> },
+    SaveAi {
+        config: AiProviderConfig,
+        api_key: Option<String>,
+    },
     ClearAi,
     RefreshShared,
     ResumeAccount,
-    RemoveAccount { purge: bool },
+    RemoveAccount {
+        purge: bool,
+    },
 }
 
 /// The open settings window.
@@ -115,43 +122,56 @@ impl Settings {
         folders: &[(MailboxId, String)],
         now: UtcTimestamp,
     ) -> Option<SettingsIntent> {
-        use eframe::egui::{self, RichText};
+        use eframe::egui;
         let mut intent = None;
-        egui::Window::new(format!("Cài đặt — {}", self.address)).open(open).default_size([640.0, 480.0]).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.tab, Tab::Rules, "Bộ lọc");
-                ui.selectable_value(&mut self.tab, Tab::QuickSteps, "Thao tác nhanh");
-                ui.selectable_value(&mut self.tab, Tab::AutoReply, "Trả lời tự động");
-                ui.selectable_value(&mut self.tab, Tab::Signatures, "Chữ ký");
-                ui.selectable_value(&mut self.tab, Tab::Security, "Bảo mật");
-                ui.selectable_value(&mut self.tab, Tab::Ai, "Trợ lý AI");
-                ui.selectable_value(&mut self.tab, Tab::Account, "Tài khoản");
-            });
-            ui.separator();
-            egui::ScrollArea::vertical().max_height(ui.available_height() - 40.0).show(ui, |ui| match self.tab {
-                Tab::Rules => intent = self.rules_tab(ui, folders, now),
-                Tab::QuickSteps => intent = self.quick_steps_tab(ui, folders),
-                Tab::AutoReply => intent = self.auto_reply_tab(ui),
-                Tab::Signatures => intent = self.signatures_tab(ui),
-                Tab::Security => intent = self.security_tab(ui),
-                Tab::Ai => intent = self.ai_tab(ui),
-                Tab::Account => intent = self.account_tab(ui),
-            });
-            if let Some((note, error)) = &self.note {
-                let color = if *error { egui::Color32::from_rgb(190, 40, 40) } else { egui::Color32::from_rgb(30, 120, 60) };
-                ui.label(RichText::new(note).color(color));
-            }
-            if self.busy {
-                ui.spinner();
-            }
-        });
+        egui::Window::new(format!("Cài đặt — {}", self.address)).open(open).default_size([640.0, 480.0]).show(
+            ctx,
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.tab, Tab::Rules, "Bộ lọc");
+                    ui.selectable_value(&mut self.tab, Tab::QuickSteps, "Thao tác nhanh");
+                    ui.selectable_value(&mut self.tab, Tab::AutoReply, "Trả lời tự động");
+                    ui.selectable_value(&mut self.tab, Tab::Signatures, "Chữ ký");
+                    ui.selectable_value(&mut self.tab, Tab::Security, "Bảo mật");
+                    ui.selectable_value(&mut self.tab, Tab::Ai, "Trợ lý AI");
+                    ui.selectable_value(&mut self.tab, Tab::Account, "Tài khoản");
+                });
+                ui.separator();
+                egui::ScrollArea::vertical().max_height(ui.available_height() - 40.0).show(ui, |ui| match self.tab {
+                    Tab::Rules => intent = self.rules_tab(ui, folders, now),
+                    Tab::QuickSteps => intent = self.quick_steps_tab(ui, folders),
+                    Tab::AutoReply => intent = self.auto_reply_tab(ui),
+                    Tab::Signatures => intent = self.signatures_tab(ui),
+                    Tab::Security => intent = self.security_tab(ui),
+                    Tab::Ai => intent = self.ai_tab(ui),
+                    Tab::Account => intent = self.account_tab(ui),
+                });
+                if let Some((note, error)) = &self.note {
+                    use crate::theme::Tone;
+                    let (tone, icon) = if *error {
+                        (Tone::Bad, crate::icons::Icon::Alert)
+                    } else {
+                        (Tone::Ok, crate::icons::Icon::Check)
+                    };
+                    crate::widgets::banner(ui, tone, Some(icon), |ui| ui.label(note));
+                }
+                if self.busy {
+                    ui.spinner();
+                }
+            },
+        );
         if intent.is_some() {
             self.note = None;
         }
         intent
     }
 
-    fn rules_tab(&mut self, ui: &mut eframe::egui::Ui, folders: &[(MailboxId, String)], now: UtcTimestamp) -> Option<SettingsIntent> {
+    fn rules_tab(
+        &mut self,
+        ui: &mut eframe::egui::Ui,
+        folders: &[(MailboxId, String)],
+        now: UtcTimestamp,
+    ) -> Option<SettingsIntent> {
         use eframe::egui::{self, RichText};
         let Some(rules) = &mut self.rules else {
             ui.spinner();
@@ -170,12 +190,20 @@ impl Settings {
                     ui.checkbox(&mut rule.enabled, "");
                     ui.text_edit_singleline(&mut rule.name);
                     egui::ComboBox::from_id_salt(("mode", i))
-                        .selected_text(if rule.match_mode == MatchMode::All { "khớp mọi điều kiện" } else { "khớp một điều kiện" })
+                        .selected_text(if rule.match_mode == MatchMode::All {
+                            "khớp mọi điều kiện"
+                        } else {
+                            "khớp một điều kiện"
+                        })
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut rule.match_mode, MatchMode::All, "khớp mọi điều kiện");
                             ui.selectable_value(&mut rule.match_mode, MatchMode::Any, "khớp một điều kiện");
                         });
-                    if ui.small_button("🗑").on_hover_text("Xóa bộ lọc").clicked() {
+                    if ui
+                        .small_button(crate::icons::atom(crate::icons::Icon::Trash, 14.0))
+                        .on_hover_text("Xóa bộ lọc")
+                        .clicked()
+                    {
                         remove = Some(i);
                     }
                 });
@@ -216,8 +244,12 @@ impl Settings {
         ui.label("Chữ ký khi trả lời / chuyển tiếp:");
         ui.add(TextEdit::multiline(reply).desired_rows(3).desired_width(f32::INFINITY));
         if ui.button(RichText::new("Lưu chữ ký").strong()).clicked() {
-            let block = |t: &str| (!t.trim().is_empty()).then(|| SignatureBlock { text: t.to_owned(), html: String::new() });
-            return Some(SettingsIntent::SaveSignatures(Signatures { new_message: block(new_message), reply_forward: block(reply) }));
+            let block =
+                |t: &str| (!t.trim().is_empty()).then(|| SignatureBlock { text: t.to_owned(), html: String::new() });
+            return Some(SettingsIntent::SaveSignatures(Signatures {
+                new_message: block(new_message),
+                reply_forward: block(reply),
+            }));
         }
         None
     }
@@ -232,12 +264,20 @@ impl Settings {
             }
             Some((domains, authserv)) => {
                 ui.label("Tên miền nội bộ (thư từ ngoài các miền này được gắn nhãn \"bên ngoài\"):");
-                ui.add(TextEdit::singleline(domains).hint_text("vietsoft.vn, chinhanh.vietsoft.vn").desired_width(f32::INFINITY));
+                ui.add(
+                    TextEdit::singleline(domains)
+                        .hint_text("vietsoft.vn, chinhanh.vietsoft.vn")
+                        .desired_width(f32::INFINITY),
+                );
                 ui.label("Máy chủ xác thực tin cậy (authserv-id trong Authentication-Results):");
                 ui.add(TextEdit::singleline(authserv).hint_text("mx.vietsoft.vn").desired_width(f32::INFINITY));
                 if ui.button("Lưu chính sách").clicked() {
-                    let organization_domains =
-                        domains.split([',', ';', ' ']).map(str::trim).filter(|d| !d.is_empty()).map(str::to_lowercase).collect();
+                    let organization_domains = domains
+                        .split([',', ';', ' '])
+                        .map(str::trim)
+                        .filter(|d| !d.is_empty())
+                        .map(str::to_lowercase)
+                        .collect();
                     let authserv_id = Some(authserv.trim().to_owned()).filter(|a| !a.is_empty());
                     intent = Some(SettingsIntent::SavePolicy(SecurityPolicy { organization_domains, authserv_id }));
                 }
@@ -260,7 +300,11 @@ impl Settings {
         }
         ui.horizontal(|ui| {
             ui.label("Xác nhận dấu vân tay:");
-            ui.add(TextEdit::singleline(&mut self.fingerprint).hint_text("40 ký tự hex, đã đối chiếu trực tiếp").desired_width(300.0));
+            ui.add(
+                TextEdit::singleline(&mut self.fingerprint)
+                    .hint_text("40 ký tự hex, đã đối chiếu trực tiếp")
+                    .desired_width(300.0),
+            );
             if ui.button("Xác nhận").clicked() && !self.fingerprint.trim().is_empty() {
                 intent = Some(SettingsIntent::ConfirmFingerprint(self.fingerprint.trim().replace(' ', "")));
             }
@@ -268,7 +312,11 @@ impl Settings {
         intent
     }
 
-    fn quick_steps_tab(&mut self, ui: &mut eframe::egui::Ui, folders: &[(MailboxId, String)]) -> Option<SettingsIntent> {
+    fn quick_steps_tab(
+        &mut self,
+        ui: &mut eframe::egui::Ui,
+        folders: &[(MailboxId, String)],
+    ) -> Option<SettingsIntent> {
         use eframe::egui::{self, RichText};
         let Some(steps) = &mut self.quick_steps else {
             ui.spinner();
@@ -289,20 +337,32 @@ impl Settings {
                 for (j, action) in step.actions.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
                         ui.label(format!("{}.", j + 1));
-                        egui::ComboBox::from_id_salt(("qs", i, j)).selected_text(quick_action_name(action)).show_ui(ui, |ui| {
-                            for choice in action_choices(folders) {
-                                let label = quick_action_name(&choice);
-                                if ui.selectable_label(std::mem::discriminant(&choice) == std::mem::discriminant(action), label).clicked() {
-                                    *action = choice;
+                        egui::ComboBox::from_id_salt(("qs", i, j)).selected_text(quick_action_name(action)).show_ui(
+                            ui,
+                            |ui| {
+                                for choice in action_choices(folders) {
+                                    let label = quick_action_name(&choice);
+                                    if ui
+                                        .selectable_label(
+                                            std::mem::discriminant(&choice) == std::mem::discriminant(action),
+                                            label,
+                                        )
+                                        .clicked()
+                                    {
+                                        *action = choice;
+                                    }
                                 }
-                            }
-                        });
+                            },
+                        );
                         match action {
                             QuickAction::AddLabel { label } => {
                                 ui.add(egui::TextEdit::singleline(label).hint_text("tên nhãn").desired_width(140.0));
                             }
                             QuickAction::MoveTo { mailbox } => {
-                                let shown = folders.iter().find(|(id, _)| id == mailbox).map_or("(chọn)", |(_, n)| n.as_str());
+                                let shown = folders
+                                    .iter()
+                                    .find(|(id, _)| id == mailbox)
+                                    .map_or("(chọn)", |(_, n)| n.as_str());
                                 egui::ComboBox::from_id_salt(("qs-to", i, j)).selected_text(shown).show_ui(ui, |ui| {
                                     for (id, name) in folders {
                                         ui.selectable_value(mailbox, *id, name);
@@ -311,7 +371,11 @@ impl Settings {
                             }
                             _ => {}
                         }
-                        if ui.small_button("×").clicked() {
+                        if ui
+                            .small_button(crate::icons::atom(crate::icons::Icon::Close, 12.0))
+                            .on_hover_text("Bỏ bước này")
+                            .clicked()
+                        {
                             drop = Some(j);
                         }
                     });
@@ -319,7 +383,8 @@ impl Settings {
                 if let Some(j) = drop {
                     step.actions.remove(j);
                 }
-                if step.actions.len() < vietmail_model::MAX_QUICK_ACTIONS && ui.small_button("+ Thêm bước").clicked() {
+                if step.actions.len() < vietmail_model::MAX_QUICK_ACTIONS && ui.small_button("+ Thêm bước").clicked()
+                {
                     step.actions.push(QuickAction::MarkRead);
                 }
             });
@@ -330,7 +395,10 @@ impl Settings {
         let mut intent = None;
         ui.horizontal(|ui| {
             if ui.button("+ Thao tác nhanh mới").clicked() {
-                steps.push(QuickStep { name: format!("Thao tác {}", steps.len() + 1), actions: vec![QuickAction::MarkRead] });
+                steps.push(QuickStep {
+                    name: format!("Thao tác {}", steps.len() + 1),
+                    actions: vec![QuickAction::MarkRead],
+                });
             }
             if ui.button("Lưu").clicked() {
                 intent = Some(SettingsIntent::SaveQuickSteps(steps.clone()));
@@ -350,7 +418,12 @@ impl Settings {
             ui.label(RichText::new("VietMail không tự trả lời từ máy này: hai thiết bị cùng mở sẽ gửi lặp.").weak());
             return None;
         }
-        ui.label(RichText::new("Máy chủ trả lời, kể cả khi máy này tắt. Mỗi người gửi nhận tối đa một thư trong số ngày đã chọn.").weak());
+        ui.label(
+            RichText::new(
+                "Máy chủ trả lời, kể cả khi máy này tắt. Mỗi người gửi nhận tối đa một thư trong số ngày đã chọn.",
+            )
+            .weak(),
+        );
         ui.checkbox(&mut form.enabled, "Bật trả lời tự động");
         ui.add_enabled_ui(form.enabled, |ui| {
             egui::Grid::new("auto_reply").num_columns(2).show(ui, |ui| {
@@ -416,13 +489,19 @@ impl Settings {
             ui.end_row();
             if form.kind.is_cloud() {
                 ui.label("API key");
-                let hint = if form.has_api_key { "đã lưu — để trống để giữ nguyên" } else { "dán API key của bạn" };
+                let hint = if form.has_api_key {
+                    "đã lưu — để trống để giữ nguyên"
+                } else {
+                    "dán API key của bạn"
+                };
                 ui.add(egui::TextEdit::singleline(&mut form.api_key).password(true).hint_text(hint));
                 ui.end_row();
             }
         });
         if !form.kind.is_cloud() {
-            ui.label(RichText::new("Mô hình cục bộ chỉ được dùng địa chỉ loopback (127.0.0.1, ::1, localhost).").weak());
+            ui.label(
+                RichText::new("Mô hình cục bộ chỉ được dùng địa chỉ loopback (127.0.0.1, ::1, localhost).").weak(),
+            );
         }
         let mut intent = None;
         ui.horizontal(|ui| {
@@ -445,18 +524,31 @@ impl Settings {
     }
 
     fn account_tab(&mut self, ui: &mut eframe::egui::Ui) -> Option<SettingsIntent> {
-        use eframe::egui::{Color32, RichText};
         let mut intent = None;
-        if ui.button("Tải lại hộp thư dùng chung").on_hover_text("Gắn các hộp thư được chia sẻ cho tài khoản này").clicked() {
+        if ui
+            .button("Tải lại hộp thư dùng chung")
+            .on_hover_text("Gắn các hộp thư được chia sẻ cho tài khoản này")
+            .clicked()
+        {
             intent = Some(SettingsIntent::RefreshShared);
         }
         if ui.button("Tiếp tục đồng bộ sau khi đăng nhập lại").clicked() {
             intent = Some(SettingsIntent::ResumeAccount);
         }
         ui.separator();
-        ui.label(RichText::new("Gỡ tài khoản").strong().color(Color32::from_rgb(190, 40, 40)));
+        ui.label(
+            crate::theme::bold("Gỡ tài khoản", crate::theme::SIZE_BODY).color(crate::theme::Palette::get(ui).danger_fg),
+        );
         ui.checkbox(&mut self.purge, "Xóa cả thư đã lưu trên máy này");
-        if ui.button("Gỡ tài khoản khỏi VietMail").clicked() {
+        if crate::widgets::button(
+            ui,
+            crate::widgets::Kind::Danger,
+            Some(crate::icons::Icon::Trash),
+            "Gỡ tài khoản khỏi VietMail",
+            32.0,
+        )
+        .clicked()
+        {
             intent = Some(SettingsIntent::RemoveAccount { purge: self.purge });
         }
         intent
@@ -477,14 +569,25 @@ pub struct AiForm {
 
 impl std::fmt::Debug for AiForm {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AiForm").field("kind", &self.kind).field("endpoint", &self.endpoint).field("model", &self.model).finish_non_exhaustive()
+        f.debug_struct("AiForm")
+            .field("kind", &self.kind)
+            .field("endpoint", &self.endpoint)
+            .field("model", &self.model)
+            .finish_non_exhaustive()
     }
 }
 
 impl AiForm {
     fn new(config: Option<&AiProviderConfig>, has_api_key: bool) -> Self {
         let c = config.cloned().unwrap_or_else(|| AiProviderConfig::new(AiProviderKind::Ollama, ""));
-        Self { kind: c.kind, endpoint: c.endpoint, model: c.model, enabled: c.enabled, api_key: String::new(), has_api_key }
+        Self {
+            kind: c.kind,
+            endpoint: c.endpoint,
+            model: c.model,
+            enabled: c.enabled,
+            api_key: String::new(),
+            has_api_key,
+        }
     }
 }
 
@@ -541,9 +644,14 @@ impl AutoReplyForm {
     /// The value to save, or what is wrong with the form.
     pub fn value(&self) -> Result<AutoReply, &'static str> {
         let when = |s: &str| -> Result<Option<UtcTimestamp>, &'static str> {
-            if s.trim().is_empty() { Ok(None) } else { texts::parse_local_time(s).map(Some).ok_or("Ngày giờ phải có dạng dd/mm/yyyy hh:mm.") }
+            if s.trim().is_empty() {
+                Ok(None)
+            } else {
+                texts::parse_local_time(s).map(Some).ok_or("Ngày giờ phải có dạng dd/mm/yyyy hh:mm.")
+            }
         };
-        let days = self.days.trim().parse::<u32>().ok().filter(|d| (1..=30).contains(d)).ok_or("Số ngày phải từ 1 đến 30.")?;
+        let days =
+            self.days.trim().parse::<u32>().ok().filter(|d| (1..=30).contains(d)).ok_or("Số ngày phải từ 1 đến 30.")?;
         Ok(AutoReply {
             enabled: self.enabled,
             subject: self.subject.trim().to_owned(),
@@ -612,7 +720,7 @@ fn condition_rows(ui: &mut eframe::egui::Ui, rule: usize, conditions: &mut Vec<C
                     ui.selectable_value(&mut c.op, TextOp::Is, "là");
                 });
             ui.text_edit_singleline(&mut c.value);
-            if ui.small_button("✕").clicked() {
+            if ui.small_button(crate::icons::atom(crate::icons::Icon::Close, 12.0)).on_hover_text("Bỏ").clicked() {
                 remove = Some(j);
             }
         });
@@ -646,7 +754,8 @@ fn action_rows(ui: &mut eframe::egui::Ui, rule: usize, actions: &mut Vec<Action>
             ui.label("thì");
             match a {
                 Action::MoveTo { mailbox } => {
-                    let current = folders.iter().find(|(id, _)| id == mailbox).map_or("?", |(_, n)| n.as_str()).to_owned();
+                    let current =
+                        folders.iter().find(|(id, _)| id == mailbox).map_or("?", |(_, n)| n.as_str()).to_owned();
                     ui.label("chuyển tới");
                     egui::ComboBox::from_id_salt(("move", rule, j)).selected_text(current).show_ui(ui, |ui| {
                         for (id, name) in folders {
@@ -665,7 +774,7 @@ fn action_rows(ui: &mut eframe::egui::Ui, rule: usize, actions: &mut Vec<Action>
                     ui.label(action_name(other, folders));
                 }
             }
-            if ui.small_button("✕").clicked() {
+            if ui.small_button(crate::icons::atom(crate::icons::Icon::Close, 12.0)).on_hover_text("Bỏ").clicked() {
                 remove = Some(j);
             }
         });
@@ -686,7 +795,8 @@ fn action_rows(ui: &mut eframe::egui::Ui, rule: usize, actions: &mut Vec<Action>
         {
             actions.push(Action::MoveTo { mailbox: *first });
         }
-        if ui.small_button("Chuyển tiếp").on_hover_text("Chỉ khi máy chủ chạy bộ lọc (Sieve)").clicked() {
+        if ui.small_button("Chuyển tiếp").on_hover_text("Chỉ khi máy chủ chạy bộ lọc (Sieve)").clicked()
+        {
             actions.push(Action::Forward { to: EmailAddress::new("") });
         }
     });

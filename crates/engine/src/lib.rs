@@ -13,6 +13,9 @@
 //! - Safe printing: a static print document and page, through the OS print service.
 //! - VietSoft Suite: meeting invitations answered by iMIP and handed to `VietCalendar`, and
 //!   office attachments opened in their Suite application with Mark-of-the-Web.
+//! - The AI assistant (BYOK cloud or a local model): thread summaries, translation, draft
+//!   rewriting and smart replies, from sanitised text only, never decrypted mail for a cloud
+//!   provider, and never sending anything (tasks 4.4, 5.2).
 //!
 //! Every outside dependency is a port ([`vietmail_ports`]); the composition root builds the
 //! store, the secret vault and each account's [`vietmail_ports::MailBackend`] and hands them
@@ -20,6 +23,7 @@
 #![forbid(unsafe_code)]
 
 mod accounts;
+mod ai;
 mod api;
 mod compose;
 mod core;
@@ -41,7 +45,7 @@ mod sync;
 mod threads;
 
 pub use api::{
-    AccountStatus, AccountView, AttachmentView, CalendarReply, CalendarSync, CloudLink, Command, CommandResult, Conflict,
+    AccountStatus, AiApiKey, AccountView, AttachmentView, CalendarReply, CalendarSync, CloudLink, Command, CommandResult, Conflict,
     DomainEvent, Draft, DraftAttachment, DraftContent, DraftKind, DraftOrigin, EInvoiceView, EngineError, InvitationApproval,
     InvitationView, MailboxView, MessageView, SnoozedView, OriginAction, Pkcs12Password, Query, QueryResult, ReadReceiptReport,
     ReadReceiptRequest, ReportFormat, ReportKind,

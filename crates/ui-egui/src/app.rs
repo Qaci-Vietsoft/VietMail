@@ -23,7 +23,7 @@ use vietmail_ports::{BrowserLauncher, Clock, MessageRecord, OutboxItem, Page, Re
 use crate::account_form::AccountForm;
 use crate::bridge::{Bridge, Done, Update};
 use crate::compose::{Compose, ComposeIntent, content_type_for};
-use crate::reading::{self, MessageSummary, ReadContext, ReadIntent};
+use crate::reading::{self, AiPanel, MessageSummary, ReadContext, ReadIntent};
 use crate::settings::{Settings, SettingsIntent};
 use crate::texts;
 
@@ -84,6 +84,8 @@ pub enum Tag {
     Snoozed(AccountId),
     Forwarding(AccountId),
     QuickSteps(AccountId),
+    /// An AI assistant answer about a message.
+    Ai(MessageId),
     /// Any other change: the toast to show when it worked.
     Changed { toast: String, reread: Option<MessageId> },
 }
@@ -141,6 +143,8 @@ pub struct DesktopApp {
     files: HashMap<MessageId, Vec<AttachmentView>>,
     invoices: HashMap<MessageId, Vec<vietmail_engine::EInvoiceView>>,
     matched_files: HashMap<MessageId, Vec<String>>,
+    /// The AI assistant's last answer per message (memory only).
+    ai: HashMap<MessageId, AiPanel>,
     selected_thread: Option<vietmail_core_types::ThreadId>,
     search: String,
     submitted_search: String,
@@ -196,6 +200,7 @@ impl DesktopApp {
             files: HashMap::new(),
             invoices: HashMap::new(),
             matched_files: HashMap::new(),
+            ai: HashMap::new(),
             selected_thread: None,
             search: String::new(),
             submitted_search: String::new(),
@@ -485,6 +490,27 @@ impl DesktopApp {
                     st.set_policy(&policy);
                 }
             }
+            (Tag::Settings, Done::Query(QueryResult::AiSettings { config, has_api_key })) => {
+                if let Some(st) = &mut self.settings {
+                    st.set_ai(config.as_ref(), has_api_key);
+                }
+            }
+            (Tag::SettingsSaved { note }, Done::Query(QueryResult::AiSettings { config, has_api_key })) => {
+                if let Some(st) = &mut self.settings {
+                    st.set_ai(config.as_ref(), has_api_key);
+                    st.busy = false;
+                    st.note = Some((note, false));
+                }
+            }
+            (Tag::Ai(id), Done::Command(CommandResult::AiSummary { summary, messages })) => {
+                self.ai.insert(id, AiPanel::Summary { summary, messages });
+            }
+            (Tag::Ai(id), Done::Command(CommandResult::AiTranslation { translation })) => {
+                self.ai.insert(id, AiPanel::Translation(translation.text));
+            }
+            (Tag::Ai(id), Done::Command(CommandResult::SmartReplies { suggestions })) => {
+                self.ai.insert(id, AiPanel::Suggestions(suggestions));
+            }
             (Tag::SettingsSaved { note }, done) => {
                 let note = match done {
                     Done::Command(CommandResult::RulesSaved { on_server }) => {
@@ -640,6 +666,9 @@ impl DesktopApp {
             Tag::Read(id) => {
                 self.views.insert(id, Err(texts::error(e)));
             }
+            Tag::Ai(id) => {
+                self.ai.insert(id, AiPanel::Error(texts::error(e)));
+            }
             Tag::Sent => {
                 if let Some(c) = &mut self.compose {
                     c.busy = false;
@@ -776,6 +805,27 @@ impl DesktopApp {
                     self.changed(toast, None, Command::SetFocusOverride { account, sender, focus: Some(focus) });
                 }
             }
+            ReadIntent::AiSummarize => {
+                self.ai.insert(message, AiPanel::Busy);
+                let language = vietmail_core_types::AiLanguage::Vietnamese;
+                self.command(Tag::Ai(message), Command::SummarizeThread { account, message, language });
+            }
+            ReadIntent::AiTranslate { target } => {
+                self.ai.insert(message, AiPanel::Busy);
+                self.command(Tag::Ai(message), Command::TranslateMessage { account, message, target });
+            }
+            ReadIntent::AiSuggestReplies => {
+                self.ai.insert(message, AiPanel::Busy);
+                let language = vietmail_core_types::AiLanguage::Vietnamese;
+                self.command(Tag::Ai(message), Command::SuggestReplies { account, message, language });
+            }
+            ReadIntent::AiUseReply { text } => {
+                self.toast("Đã mở bản nháp trả lời: đọc lại rồi tự bấm Gửi.", false);
+                self.command(Tag::OpenDraft, Command::CreateSmartReplyDraft { account, message, text });
+            }
+            ReadIntent::AiDismiss => {
+                self.ai.remove(&message);
+            }
             ReadIntent::ExportInvoices => {
                 let picked = rfd::FileDialog::new().set_title("Lưu bảng kê hóa đơn").set_file_name("bang-ke-hoa-don.csv").add_filter("CSV", &["csv"]).save_file();
                 if let Some(path) = picked {
@@ -864,6 +914,16 @@ impl DesktopApp {
                     engine.execute(Command::ChangeDraftFrom { account, draft, to_account: to }).await.map(Done::Command)
                 });
             }
+            ComposeIntent::Rewrite { tone, audience } => {
+                c.busy = true;
+                let tag = Tag::Reopened { toast: "Trợ lý AI đã viết lại bản nháp: hãy đọc lại trước khi gửi.".into() };
+                let language = vietmail_core_types::AiLanguage::Vietnamese;
+                self.bridge.run(tag, move |host| async move {
+                    let engine = host.engine();
+                    engine.execute(Command::UpdateDraft { account, draft, content }).await?;
+                    engine.execute(Command::RewriteDraft { account, draft, tone, audience, language }).await.map(Done::Command)
+                });
+            }
             ComposeIntent::Discard => self.command(Tag::Discarded, Command::DiscardDraft { account, draft }),
             ComposeIntent::AttachFiles { images } => {
                 let mut dialog = rfd::FileDialog::new().set_title(if images { "Chọn ảnh" } else { "Chọn tệp đính kèm" });
@@ -921,6 +981,7 @@ impl DesktopApp {
             quick_steps: self.quick_steps.iter().map(|s| s.name.clone()).collect(),
             invoices: self.invoices.get(&record.id).cloned().unwrap_or_default(),
             matched_files: if self.hits.is_some() { self.matched_files.get(&record.id).cloned().unwrap_or_default() } else { Vec::new() },
+            ai: self.ai.get(&record.id).cloned(),
         }
     }
 
@@ -932,6 +993,7 @@ impl DesktopApp {
         self.query(Tag::Settings, Query::Signatures { account });
         self.query(Tag::Settings, Query::SecurityPolicy { account });
         self.query(Tag::Settings, Query::AutoReply { account });
+        self.query(Tag::Settings, Query::AiSettings { account });
         self.query(Tag::QuickSteps(account), Query::QuickSteps { account });
     }
 
@@ -974,6 +1036,23 @@ impl DesktopApp {
             }
             SettingsIntent::ConfirmFingerprint(fingerprint) => {
                 self.command(saved("Đã xác nhận dấu vân tay."), Command::ConfirmKeyFingerprint { account, fingerprint });
+            }
+            SettingsIntent::SaveAi { config, api_key } => {
+                let api_key = api_key.map(vietmail_engine::AiApiKey::new);
+                let tag = saved("Đã lưu cấu hình Trợ lý AI.");
+                self.bridge.run(tag, move |host| async move {
+                    let engine = host.engine();
+                    engine.execute(Command::ConfigureAi { account, config, api_key }).await?;
+                    engine.query(Query::AiSettings { account }).await.map(Done::Query)
+                });
+            }
+            SettingsIntent::ClearAi => {
+                let tag = saved("Đã xóa cấu hình và API key.");
+                self.bridge.run(tag, move |host| async move {
+                    let engine = host.engine();
+                    engine.execute(Command::ClearAi { account }).await?;
+                    engine.query(Query::AiSettings { account }).await.map(Done::Query)
+                });
             }
             SettingsIntent::RefreshShared => self.command(saved("Đã gắn"), Command::RefreshSharedMailboxes { account }),
             SettingsIntent::ResumeAccount => self.command(saved("Đã tiếp tục đồng bộ."), Command::ResumeAccount { account }),

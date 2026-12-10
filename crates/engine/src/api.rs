@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use vietmail_core_types::{
-    AccountId, AccountRecord, AttachmentBlockReason, AuthWarning, CalendarEvent, DisplayBlock, DraftId, EmailAddress,
+    AccountId, AccountRecord, AiAudience, AiLanguage, AiProviderConfig, AiSummary, AiTone, AiTranslation, AttachmentBlockReason, AuthWarning, CalendarEvent, DisplayBlock, DraftId, EmailAddress,
     EInvoiceSummary, ErrorCode, ForwardingAlert, ForwardingSource, ItipMethod, Keyword, MailboxId, MessageId, OutboxItemId, OutboxState, PartStat, PendingOpId,
     PhishingWarning, PrintDocument, RsvpResponse, SafeFileName, SignatureReport, SuiteApp, ThreadId, UtcTimestamp,
 };
@@ -186,6 +186,63 @@ pub enum Command {
     /// then the launcher ([`CommandResult::OpenedFile`]). `capability_missing { suite_app }` when
     /// the application is not installed; never a shell or a file association.
     OpenAttachment { account: AccountId, message: MessageId, index: u32 },
+
+    // ---- AI assistant (ai-and-mcp: BYOK cloud or a local model; never sends mail) -------
+    /// Sets the account's AI provider. The endpoint policy is checked ([`AiProviderConfig::validate`]:
+    /// cloud over `https://` only, local on a loopback address only). `api_key` goes to the OS
+    /// secret store, never into the configuration: `None` keeps the stored key while provider and
+    /// endpoint stay the same (it is dropped otherwise), an empty key removes it. A cloud provider
+    /// without a key is refused (`invalid_input { ai_api_key }`). There is no OAuth sign-in.
+    ConfigureAi {
+        account: AccountId,
+        config: AiProviderConfig,
+        #[serde(default)]
+        api_key: Option<AiApiKey>,
+    },
+    /// Forgets the AI provider and its key.
+    ClearAi { account: AccountId },
+    /// Summarises the conversation holding `message` ([`CommandResult::AiSummary`]) from the
+    /// sanitised display text of its messages, inside untrusted-data markers. With a cloud
+    /// provider, `encrypted_content_blocked_for_cloud_ai` when any message of the conversation is
+    /// (or decrypts from) S/MIME or OpenPGP, before anything is sent. `capability_missing
+    /// { ai_assistant }` when no provider is configured, enabled or wired.
+    SummarizeThread {
+        account: AccountId,
+        message: MessageId,
+        #[serde(default)]
+        language: AiLanguage,
+    },
+    /// Translates a message's display text ([`CommandResult::AiTranslation`]); same rules as
+    /// [`Command::SummarizeThread`].
+    TranslateMessage {
+        account: AccountId,
+        message: MessageId,
+        #[serde(default)]
+        target: AiLanguage,
+    },
+    /// Rewrites the new text of a draft (quoted history kept) for `tone` and `audience` and
+    /// saves it ([`CommandResult::Draft`]): the result is only ever a draft. With a cloud provider,
+    /// blocked for a draft to be encrypted or answering encrypted mail.
+    RewriteDraft {
+        account: AccountId,
+        draft: DraftId,
+        tone: AiTone,
+        audience: AiAudience,
+        #[serde(default)]
+        language: AiLanguage,
+    },
+    /// At most three short replies to a message, in its forms of address
+    /// ([`CommandResult::SmartReplies`]); same rules as [`Command::SummarizeThread`].
+    SuggestReplies {
+        account: AccountId,
+        message: MessageId,
+        #[serde(default)]
+        language: AiLanguage,
+    },
+    /// The user chose a suggestion: a `Reply` draft to `message` starting with `text`
+    /// ([`CommandResult::Draft`]), left for the user to edit and send. Nothing is queued in the
+    /// outbox.
+    CreateSmartReplyDraft { account: AccountId, message: MessageId, text: String },
 }
 
 /// What a one-button report says about a message.
@@ -249,6 +306,36 @@ impl<'de> Deserialize<'de> for Pkcs12Password {
     }
 }
 
+/// A BYOK API key: wiped from memory on drop, never printed, and serialized as an empty string
+/// (a command echoed or logged does not carry it).
+#[derive(Clone, PartialEq, Eq)]
+pub struct AiApiKey(pub SecretString);
+
+impl AiApiKey {
+    #[must_use]
+    pub fn new(key: String) -> Self {
+        Self(SecretString::new(key))
+    }
+}
+
+impl std::fmt::Debug for AiApiKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AiApiKey([redacted])")
+    }
+}
+
+impl Serialize for AiApiKey {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str("")
+    }
+}
+
+impl<'de> Deserialize<'de> for AiApiKey {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Self::new)
+    }
+}
+
 /// What a command produced.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
@@ -285,6 +372,11 @@ pub enum CommandResult {
     SavedFile { path: PathBuf },
     /// An attachment handed to its Suite application.
     OpenedFile { app: SuiteApp, path: PathBuf },
+    /// A conversation summary and how many messages it covers.
+    AiSummary { summary: AiSummary, messages: u32 },
+    AiTranslation { translation: AiTranslation },
+    /// At most three reply suggestions (may be empty).
+    SmartReplies { suggestions: Vec<String> },
 }
 
 /// What became of handing an answered invitation to `VietCalendar`. The reply is sent whatever
@@ -469,6 +561,9 @@ pub enum Query {
     AutoReply { account: AccountId },
     /// Forwarding outside the organisation waiting for the user's decision.
     ForwardingAlerts { account: AccountId },
+    /// The account's AI provider and whether an API key is stored (the key itself never leaves
+    /// the secret store).
+    AiSettings { account: AccountId },
 }
 
 /// A built-in template, for the template picker.
@@ -578,6 +673,7 @@ pub enum QueryResult {
     Snoozed { items: Vec<SnoozedView> },
     AutoReply { reply: Option<AutoReply>, available: bool },
     ForwardingAlerts { alerts: Vec<ForwardingAlert> },
+    AiSettings { config: Option<AiProviderConfig>, has_api_key: bool },
 }
 
 /// One account with its live status.

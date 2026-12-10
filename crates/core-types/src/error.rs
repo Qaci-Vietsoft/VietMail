@@ -87,6 +87,10 @@ pub enum ErrorCode {
     /// moving, or changing a draft the agent did not write.
     #[error("agent_not_allowed")]
     AgentNotAllowed,
+    /// The message, or a message of the conversation, is (or was decrypted from) S/MIME or
+    /// OpenPGP mail, and the configured AI provider is a cloud service: nothing was sent to it.
+    #[error("encrypted_content_blocked_for_cloud_ai")]
+    EncryptedContentBlockedForCloudAi,
 
     // ---- cryptography -------------------------------------------------------------------
     /// A signature or encryption uses an algorithm below policy (MD5, SHA-1, RSA < 2048).
@@ -180,6 +184,8 @@ pub enum Protocol {
     Http,
     OAuth,
     Dns,
+    /// An AI provider's API (BYOK cloud or a local model server).
+    AiProvider,
 }
 
 /// A server capability an operation depends on.
@@ -218,6 +224,9 @@ pub enum RequiredCapability {
     SuiteApp { app: crate::SuiteApp },
     /// No attachment file writer (saving with Mark-of-the-Web) was wired into the engine.
     AttachmentWriter,
+    /// No AI provider is configured (or it is switched off) for the account, or no AI adapter
+    /// was wired into the engine.
+    AiAssistant,
 }
 
 /// Why an OAuth sign-in failed.
@@ -403,6 +412,17 @@ pub enum InputField {
     Calendar,
     /// An attachment index that names no file of the message, or a file with no Suite app.
     Attachment,
+    /// An AI endpoint: a cloud provider not on `https://`, a local one not on a loopback address,
+    /// or a URL with credentials, a query or a fragment.
+    AiEndpoint,
+    /// An AI model name (empty, too long, or characters outside `A-Z a-z 0-9 . _ - : /`).
+    AiModel,
+    /// An AI API key: missing for a cloud provider, or refused by it (HTTP 401 / 403).
+    AiApiKey,
+    /// A language tag for an AI answer.
+    AiLanguage,
+    /// A reply suggestion to put into a draft (empty or too long).
+    AiSuggestion,
 }
 
 #[cfg(test)]
@@ -416,6 +436,9 @@ mod tests {
         assert_eq!(json, serde_json::json!({"code": "storage_format_unsupported", "found": 9, "supported": 1}));
         assert_eq!(serde_json::from_value::<ErrorCode>(json).unwrap(), e);
         assert_eq!(e.to_string(), "storage_format_unsupported");
+        let blocked = ErrorCode::EncryptedContentBlockedForCloudAi;
+        assert_eq!(serde_json::to_value(&blocked).unwrap(), serde_json::json!({"code": "encrypted_content_blocked_for_cloud_ai"}));
+        assert_eq!(blocked.to_string(), "encrypted_content_blocked_for_cloud_ai");
     }
 
     #[test]
@@ -428,6 +451,8 @@ mod tests {
             ErrorCode::TlsHandshakeFailed { kind: TlsFailureKind::InvalidCertificate },
             ErrorCode::DangerousAttachmentBlocked { reason: AttachmentBlockReason::PasswordProtectedArchive },
             ErrorCode::UnsubscribeUnavailable { reason: UnsubscribeBlock::InJunk },
+            ErrorCode::EncryptedContentBlockedForCloudAi,
+            ErrorCode::CapabilityMissing { capability: RequiredCapability::AiAssistant },
         ] {
             let json = serde_json::to_string(&e).unwrap();
             assert_eq!(serde_json::from_str::<ErrorCode>(&json).unwrap(), e);

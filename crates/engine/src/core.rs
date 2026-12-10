@@ -11,7 +11,7 @@ use vietmail_core_types::{
     UtcTimestamp,
 };
 use vietmail_ports::{
-    AttachmentFileWriter, AttachmentTextExtractor, BlobRef, CalendarBridge, Clock, CloudAttachmentUploader, MailBackend, MailStore,
+    AiProvider, AttachmentFileWriter, AttachmentTextExtractor, BlobRef, CalendarBridge, Clock, CloudAttachmentUploader, MailBackend, MailStore,
     MailboxRecord, MailboxRights, MessageRecord, Notification, NotificationKind, Notifier, Page, PrintService,
     SecretStore, SpellChecker, StoreMutation, SuiteAppLauncher, UnsubscribeClient,
 };
@@ -48,6 +48,9 @@ pub struct EngineDeps {
     /// Reads TXT / PDF / DOCX / XLSX attachments for search; without it only their names are
     /// searchable.
     pub attachment_text: Option<Arc<dyn AttachmentTextExtractor>>,
+    /// The AI assistant's HTTP adapter (BYOK cloud / local model); without it every AI command
+    /// answers `capability_missing { ai_assistant }`. Each account still chooses its provider.
+    pub ai: Option<Arc<dyn AiProvider>>,
 }
 
 /// Tunables.
@@ -118,6 +121,7 @@ pub(crate) struct Core {
     pub suite_launcher: Option<Arc<dyn SuiteAppLauncher>>,
     pub attachment_writer: Option<Arc<dyn AttachmentFileWriter>>,
     pub attachment_text: Option<Arc<dyn AttachmentTextExtractor>>,
+    pub ai: Option<Arc<dyn AiProvider>>,
     /// Attachment text already read (memory only).
     pub text_cache: Mutex<crate::search::TextCache>,
     pub config: EngineConfig,

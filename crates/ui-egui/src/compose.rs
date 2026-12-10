@@ -5,7 +5,7 @@
 //! ([`Command::UpdateDraft`]), so every rule (signature, missing-attachment reminder, outbox)
 //! stays the engine's. Rich mode writes light markup ([`crate::rich`]) and sends its HTML.
 
-use vietmail_core_types::{AccountId, DraftId, EmailAddress, UtcTimestamp};
+use vietmail_core_types::{AccountId, AiAudience, AiTone, DraftId, EmailAddress, UtcTimestamp};
 use vietmail_engine::{Draft, DraftAttachment, DraftContent, SecureProtocol, SecurityOptions};
 
 use crate::{rich, texts};
@@ -28,6 +28,8 @@ pub enum ComposeIntent {
     ConvertToLinks,
     /// Send from another account.
     ChangeFrom { to: AccountId },
+    /// Let the AI assistant rewrite the new text (saved as the draft, never sent).
+    Rewrite { tone: AiTone, audience: AiAudience },
 }
 
 /// An open draft.
@@ -59,6 +61,9 @@ pub struct Compose {
     /// "Trả lời trực tiếp tới" (`Reply-To`), comma separated.
     pub reply_to: String,
     pub read_receipt: bool,
+    /// The AI rewrite choices.
+    pub ai_tone: AiTone,
+    pub ai_audience: AiAudience,
 }
 
 impl Compose {
@@ -87,6 +92,8 @@ impl Compose {
             link_url: "https://".into(),
             security: c.security,
             send_at: String::new(),
+            ai_tone: AiTone::default(),
+            ai_audience: AiAudience::default(),
         }
     }
 
@@ -110,6 +117,34 @@ impl Compose {
         c.reply_to = split(&self.reply_to);
         c.request_read_receipt = self.read_receipt;
         c
+    }
+
+    /// "Viết lại bằng AI": tone and recipient, then a rewrite of the new text into this draft.
+    fn ai_menu(&mut self, ui: &mut eframe::egui::Ui, intent: &mut Option<ComposeIntent>) {
+        ui.menu_button("✨ Viết lại bằng AI", |ui| {
+            ui.label("Giọng điệu");
+            for (tone, label) in
+                [(AiTone::Formal, "Trang trọng"), (AiTone::Polite, "Lịch sự"), (AiTone::Friendly, "Thân thiện"), (AiTone::Concise, "Ngắn gọn")]
+            {
+                ui.radio_value(&mut self.ai_tone, tone, label);
+            }
+            ui.separator();
+            ui.label("Gửi tới");
+            for (audience, label) in [
+                (AiAudience::Lecturer, "Giảng viên"),
+                (AiAudience::Customer, "Khách hàng / đối tác"),
+                (AiAudience::Manager, "Cấp trên"),
+                (AiAudience::Colleague, "Đồng nghiệp"),
+                (AiAudience::Internal, "Nội bộ nhóm"),
+            ] {
+                ui.radio_value(&mut self.ai_audience, audience, label);
+            }
+            ui.separator();
+            if ui.button("Viết lại phần thư mới").on_hover_text("Chỉ cập nhật bản nháp; bạn tự đọc lại và bấm Gửi").clicked() {
+                *intent = Some(ComposeIntent::Rewrite { tone: self.ai_tone, audience: self.ai_audience });
+                ui.close();
+            }
+        });
     }
 
     fn wrap(&mut self, before: &str, after: &str) {
@@ -217,6 +252,7 @@ impl Compose {
             }
             ui.separator();
             self.toolbar(ui, &mut intent);
+            self.ai_menu(ui, &mut intent);
             ui.horizontal_wrapped(|ui| {
                 if ui.button("📎 Đính kèm tệp").clicked() {
                     intent = Some(ComposeIntent::AttachFiles { images: false });

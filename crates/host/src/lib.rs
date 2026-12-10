@@ -27,6 +27,7 @@ use std::time::Duration;
 
 use vietmail_core_types::{AccountId, AccountRecord, EmailAddress, ErrorCode, MailboxId, ProviderKind};
 use vietmail_engine::{Command, CryptoDeps, EngineConfig, EngineDeps, EngineFacade};
+use vietmail_net::ai::{AI_TIMEOUT, HttpAiProvider};
 use vietmail_net::auth::Credentials;
 use vietmail_net::http::HttpClient;
 use vietmail_net::imap_backend::{ImapConfig, ImapSmtpBackend, MailboxDirectory};
@@ -140,6 +141,9 @@ impl Host {
                 suite_launcher: Some(suite_launcher),
                 attachment_writer,
                 attachment_text: Some(Arc::new(vietmail_attachment_text::Extractor)),
+                // BYOK cloud providers over the OS trust store, local models on loopback only;
+                // each account picks its provider (`Command::ConfigureAi`).
+                ai: Some(Arc::new(HttpAiProvider::new(&trust, AI_TIMEOUT)?)),
             },
             EngineConfig { background, attachment_open_dir: Some(open_dir), ..EngineConfig::default() },
         )?;

@@ -120,7 +120,7 @@ impl HttpClient {
         Ok(resp)
     }
 
-    async fn read(mut resp: reqwest::Response, max: usize) -> Result<HttpResponse, ErrorCode> {
+    pub(crate) async fn read(mut resp: reqwest::Response, max: usize) -> Result<HttpResponse, ErrorCode> {
         let status = resp.status().as_u16();
         let too_big = ErrorCode::LimitExceeded { limit: LimitKind::ServerResponse };
         if resp.content_length().is_some_and(|n| n > max as u64) {

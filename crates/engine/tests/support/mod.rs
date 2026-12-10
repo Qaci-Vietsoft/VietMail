@@ -877,6 +877,7 @@ pub struct Adapters {
     pub suite_launcher: Option<Arc<dyn SuiteAppLauncher>>,
     pub attachment_writer: Option<Arc<dyn AttachmentFileWriter>>,
     pub attachment_text: Option<Arc<dyn vietmail_ports::AttachmentTextExtractor>>,
+    pub ai: Option<Arc<dyn vietmail_ports::AiProvider>>,
 }
 
 impl Harness {
@@ -899,14 +900,12 @@ impl Harness {
 
     /// An engine with key providers, its clock at `now_ms`.
     pub fn with_crypto(crypto: CryptoDeps, now_ms: i64) -> Self {
-        Self::open(
-            Arc::new(tempfile::tempdir().unwrap()),
-            ManualClock::new(now_ms),
-            Arc::default(),
-            false,
-            Some(crypto),
-            Adapters::default(),
-        )
+        Self::with_crypto_and_adapters(crypto, now_ms, Adapters::default())
+    }
+
+    /// An engine with key providers and adapters, its clock at `now_ms`.
+    pub fn with_crypto_and_adapters(crypto: CryptoDeps, now_ms: i64, adapters: Adapters) -> Self {
+        Self::open(Arc::new(tempfile::tempdir().unwrap()), ManualClock::new(now_ms), Arc::default(), false, Some(crypto), adapters)
     }
 
     fn open(
@@ -941,6 +940,7 @@ impl Harness {
                 suite_launcher: adapters.suite_launcher.clone(),
                 attachment_writer: adapters.attachment_writer.clone(),
                 attachment_text: adapters.attachment_text.clone(),
+                ai: adapters.ai.clone(),
             },
             config,
         )

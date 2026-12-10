@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod account;
+mod ai;
 mod address;
 mod calendar;
 mod capabilities;
@@ -24,6 +25,11 @@ mod time;
 mod warning;
 
 pub use account::{AccountRecord, ProviderKind, SharedOrigin};
+pub use ai::{
+    AI_DATA_BEGIN, AI_DATA_END, AiAudience, AiLanguage, AiProviderConfig, AiProviderKind, AiRewrite, AiRewriteRequest,
+    AiSmartReplies, AiSmartReplyRequest, AiSummary, AiSummaryRequest, AiTone, AiTranslation, AiTranslationRequest,
+    MAX_SMART_REPLIES, check_ai_endpoint, is_loopback_host,
+};
 pub use address::EmailAddress;
 pub use calendar::{
     Attendee, Calendar, CalendarEvent, CalendarTime, ItipMethod, PartStat, RsvpResponse, SuiteApp, suite_app_for,

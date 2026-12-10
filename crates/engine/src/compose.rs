@@ -79,7 +79,7 @@ fn link_details(link: &CloudLink, utc_offset_minutes: i32) -> String {
     format!("{mib} MiB, hết hạn {:02}/{:02}/{:04}", d.day, d.month, d.year)
 }
 
-fn escape_html(s: &str) -> String {
+pub(crate) fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")

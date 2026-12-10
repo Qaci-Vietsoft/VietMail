@@ -4,8 +4,10 @@
 
 use std::time::Duration;
 
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
+use reqwest::Method;
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue, SET_COOKIE};
 use vietmail_core_types::{ErrorCode, LimitKind, Protocol};
+use vietmail_ports::SecretString;
 use zeroize::Zeroizing;
 
 use crate::tls::{self, TrustAnchors};
@@ -107,11 +109,47 @@ impl HttpClient {
     /// # Errors
     /// Transport errors, `limit_exceeded { server_response }` for an oversized reply.
     pub async fn post(&self, url: &str, auth: &Auth<'_>, content_type: &'static str, body: Vec<u8>) -> Result<HttpResponse, ErrorCode> {
-        let mut req = self.inner.post(self.checked_url(url)?).header(CONTENT_TYPE, content_type).body(body);
+        let resp = self.send_body(Method::POST, url, auth, content_type, body).await?;
+        Self::read(resp, MAX_BODY).await
+    }
+
+    /// `PUT` with a body.
+    ///
+    /// # Errors
+    /// As [`Self::post`].
+    pub async fn put(&self, url: &str, auth: &Auth<'_>, content_type: &'static str, body: Vec<u8>) -> Result<HttpResponse, ErrorCode> {
+        let resp = self.send_body(Method::PUT, url, auth, content_type, body).await?;
+        Self::read(resp, MAX_BODY).await
+    }
+
+    /// Posts a JSON login and extracts only the named session cookie from a successful response.
+    /// The cookie is returned as a secret. The client neither stores nor sends cookies.
+    ///
+    /// # Errors
+    /// As [`Self::post`].
+    pub async fn post_json_for_cookie(
+        &self, url: &str, body: &[u8], cookie_name: &str,
+    ) -> Result<(HttpResponse, Option<SecretString>), ErrorCode> {
+        let resp = self.send_body(Method::POST, url, &Auth::None, "application/json", body.to_vec()).await?;
+        let mut cookie = None;
+        if resp.status().is_success() {
+            cookie = resp.headers().get_all(SET_COOKIE).iter().find_map(|header| {
+                let pair = header.to_str().ok()?.split(';').next()?;
+                let (name, value) = pair.split_once('=')?;
+                (name.trim() == cookie_name && !value.trim().is_empty()).then(|| SecretString::new(value.trim().to_owned()))
+            });
+        }
+        Ok((Self::read(resp, 1024 * 1024).await?, cookie))
+    }
+
+    async fn send_body(
+        &self, method: Method, url: &str, auth: &Auth<'_>, content_type: &'static str, body: Vec<u8>,
+    ) -> Result<reqwest::Response, ErrorCode> {
+        let mut req = self.inner.request(method, self.checked_url(url)?).header(CONTENT_TYPE, content_type).body(body);
         if let Some(h) = header(auth)? {
             req = req.header(AUTHORIZATION, h);
         }
-        Self::read(req.send().await.map_err(|e| map_error(&e))?, MAX_BODY).await
+        req.send().await.map_err(|e| map_error(&e))
     }
 
     /// `POST application/x-www-form-urlencoded` (OAuth token endpoint).

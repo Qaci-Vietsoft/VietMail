@@ -29,7 +29,7 @@ jobs:
       rust: ${{ steps.paths.outputs.rust }}
       openspec: ${{ steps.paths.outputs.openspec }}
     steps:
-      - uses: dorny/paths-filter@v3
+      - uses: dorny/paths-filter@v4
         id: paths
         with:
           filters: |
@@ -56,7 +56,7 @@ jobs:
       contains(github.event.pull_request.labels.*.name, 'full-ci')) }}
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Read pinned Rust channel
         id: rust
         shell: pwsh
@@ -95,7 +95,7 @@ jobs:
       contains(github.event.pull_request.labels.*.name, 'full-ci')) }}
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install --profile minimal --no-self-update
       # The upstream cargo-deny Docker action requires a Linux runner.
@@ -107,8 +107,8 @@ jobs:
     env:
       OPENSPEC_TELEMETRY: '0'
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: '22'
       - run: npx -y @fission-ai/openspec@2.3.0 validate vietmail-complete-spec --strict --no-interactive
@@ -117,17 +117,22 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      pull-requests: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
-      - uses: gitleaks/gitleaks-action@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
-          GITLEAKS_ENABLE_COMMENTS: 'false'
-          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: 'false'
+          persist-credentials: false
+      - name: Scan Git history with Gitleaks
+        shell: bash
+        run: |
+          archive=gitleaks_8.24.2_linux_x64.tar.gz
+          tools_dir=$(mktemp -d)
+          curl --fail --silent --show-error --location \
+            --output "$tools_dir/$archive" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v8.24.2/$archive"
+          printf '%s  %s\n' fa0500f6b7e41d28791ebc680f5dd9899cd42b58629218a5f041efa899151a8e "$tools_dir/$archive" | sha256sum --check
+          tar -xzf "$tools_dir/$archive" -C "$tools_dir" gitleaks
+          "$tools_dir/gitleaks" git --redact --verbose --gitleaks-ignore-path .gitleaksignore
 
   ci-ok:
     if: always()

@@ -282,6 +282,17 @@ impl Core {
             CommandResult::Body { raw } => raw,
             _ => return Err(ErrorCode::NotFound { entity: vietmail_core_types::EntityKind::Message }),
         };
+        Ok(CommandResult::Reading { view: Box::new(self.read_view(account, message, &raw, true)?) })
+    }
+
+    /// Builds the reading view. A speech/reader query uses the cached body and does not learn keys.
+    pub(crate) fn read_view(
+        &self,
+        account: AccountId,
+        message: MessageId,
+        raw: &[u8],
+        learn_keys: bool,
+    ) -> Result<MessageView, ErrorCode> {
         let record = self.message(account, message)?;
         let identity = self.identity(account)?;
         let mut keyring = self.keyring(account)?;
@@ -299,7 +310,7 @@ impl Core {
             decrypted: false,
         };
         // Private-key operations may wait for a PIN: off the async workers.
-        self.blocking(|| reading.walk(&raw, false, true, 0));
+        self.blocking(|| reading.walk(raw, false, true, 0));
         let Reading { parts, signatures, problems, collected, attachments, decrypted, .. } = reading;
 
         let allowed: Vec<String> = self.setting(account, REMOTE_IMAGES)?.unwrap_or_default();
@@ -310,24 +321,35 @@ impl Core {
             in_junk,
             has_decrypted_part: decrypted,
         };
-        // HTML over the size limit is shown as text rather than failing the whole message.
+        // Speech only receives sanitized HTML, including when the visual reader uses the
+        // literal-text fallback for an oversized message.
         let shown: Vec<MessagePart<'_>> = parts
             .iter()
             .map(|p| MessagePart {
-                body: if p.html && p.text.len() <= MAX_HTML_BYTES { PartBody::Html(&p.text) } else { PartBody::Text(&p.text) },
+                body: if p.html && p.text.len() <= MAX_HTML_BYTES {
+                    PartBody::Html(&p.text)
+                } else if p.html && !learn_keys {
+                    let mut end = MAX_HTML_BYTES;
+                    while !p.text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    PartBody::Html(p.text.get(..end).unwrap_or_default())
+                } else {
+                    PartBody::Text(&p.text)
+                },
                 decrypted: p.decrypted,
             })
             .collect();
         let blocks = render_message(&shown, &[], &options)?;
-        let Assessment { warnings, auth_warnings, unsubscribe } = self.assess(account, &record, &raw, &blocks)?;
+        let Assessment { warnings, auth_warnings, unsubscribe } = self.assess(account, &record, raw, &blocks)?;
         let suspicious = !warnings.is_empty() || !auth_warnings.is_empty();
-        let invitation = self.invitation(account, &record, &raw, suspicious)?;
-        let read_receipt = if in_junk { None } else { self.read_receipt_request(account, &record, &raw)? };
+        let invitation = self.invitation(account, &record, raw, suspicious)?;
+        let read_receipt = if in_junk { None } else { self.read_receipt_request(account, &record, raw)? };
 
         // Keys learned from this message: certificates of intact S/MIME signatures, OpenPGP keys
         // attached to it (always `Unverified`).
         let mut txn: Vec<StoreMutation> = Vec::new();
-        if !collected.is_empty() {
+        if learn_keys && !collected.is_empty() {
             let mut certs = self.collected_certs(account)?;
             for c in collected {
                 certs.retain(|old| old.certificate != c.certificate);
@@ -335,7 +357,7 @@ impl Core {
             }
             txn.push(put_setting(SMIME_CERTS.into(), &certs, Vec::new())?);
         }
-        if let Ok(parsed) = vietmail_mime_codec::parse(&raw, &ParseLimits::default()) {
+        if learn_keys && let Ok(parsed) = vietmail_mime_codec::parse(raw, &ParseLimits::default()) {
             let before = keyring.clone();
             for a in parsed.attachments.iter().filter(|a| a.content_type.eq_ignore_ascii_case("application/pgp-keys")) {
                 // An unreadable key is just not collected.
@@ -345,8 +367,10 @@ impl Core {
                 txn.push(put_setting(PGP_KEYRING.into(), &keyring, Vec::new())?);
             }
         }
-        self.commit(account, txn)?;
-        Ok(CommandResult::Reading { view: Box::new(MessageView {
+        if learn_keys {
+            self.commit(account, txn)?;
+        }
+        Ok(MessageView {
             blocks,
             attachments,
             signatures,
@@ -357,7 +381,7 @@ impl Core {
             unsubscribe,
             invitation,
             read_receipt,
-        }) })
+        })
     }
 
     pub(crate) fn cmd_import_pkcs12(&self, account: AccountId, pfx: Vec<u8>, password: &Pkcs12Password) -> Result<CommandResult, ErrorCode> {

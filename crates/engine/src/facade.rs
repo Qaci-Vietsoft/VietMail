@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::runtime::Runtime;
 use tokio::sync::broadcast;
-use vietmail_core_types::{AccountRecord, ErrorCode, Keyword, MailboxRole};
+use vietmail_core_types::{AccountRecord, ErrorCode, Keyword, MailboxRole, RequiredCapability};
 use vietmail_ports::MailBackend;
 
 use crate::accounts::outbox_loop;
@@ -55,6 +55,7 @@ impl EngineFacade {
             attachment_writer: deps.attachment_writer,
             attachment_text: deps.attachment_text,
             ai: deps.ai,
+            speech: deps.speech,
             text_cache: Mutex::new(crate::search::TextCache::default()),
             config,
             events,
@@ -193,6 +194,27 @@ impl Core {
                 Ok(CommandResult::Done)
             }
             Command::ReadMessage { account, message } => self.cmd_read_message(account, message).await,
+            Command::StartReadAloud { account, message, locale, rate } => {
+                let speech = self.speech(RequiredCapability::TextToSpeech)?;
+                let document = self.immersive_document(account, message)?;
+                self.blocking(|| speech.speak(&document.text, &locale, rate))?;
+                Ok(CommandResult::Done)
+            }
+            Command::PauseReadAloud => self.speech_control(RequiredCapability::TextToSpeech, |s| s.pause_speaking()),
+            Command::ResumeReadAloud => self.speech_control(RequiredCapability::TextToSpeech, |s| s.resume_speaking()),
+            Command::StopReadAloud => self.speech_control(RequiredCapability::TextToSpeech, |s| s.stop_speaking()),
+            Command::StartDictation { locale } => self.speech_control(RequiredCapability::SpeechRecognition, |s| {
+                s.start_dictation(&locale)
+            }),
+            Command::PauseDictation => self.speech_control(RequiredCapability::SpeechRecognition, |s| s.pause_dictation()),
+            Command::StopDictation => self.speech_control(RequiredCapability::SpeechRecognition, |s| s.stop_dictation()),
+            Command::PollDictation => {
+                let speech = self.speech(RequiredCapability::SpeechRecognition)?;
+                Ok(CommandResult::DictationEvents { events: self.blocking(|| speech.poll_dictation())? })
+            }
+            Command::ApplyDictation { account, draft, target, cursor_char, text, is_final } => {
+                self.apply_dictation(account, draft, target, cursor_char, &text, is_final)
+            }
             Command::ExportPrint { account, message } => self.cmd_export_print(account, message).await,
             Command::PrintMessage { account, message } => self.cmd_print(account, message).await,
             Command::ImportPkcs12 { account, pfx, password } => self.cmd_import_pkcs12(account, pfx, &password),
@@ -308,6 +330,13 @@ impl Core {
             Query::SpellCheck { account, draft } => self.query_spell_check(account, draft),
             Query::SalutationCheck { account, draft } => self.query_salutation(account, draft),
             Query::MessageText { account, message } => self.query_message_text(account, message),
+            Query::ImmersiveReader { account, message } => {
+                Ok(QueryResult::ImmersiveReader { document: self.immersive_document(account, message)? })
+            }
+            Query::ReadAloudStatus => {
+                let speech = self.speech(RequiredCapability::TextToSpeech)?;
+                Ok(QueryResult::ReadAloudStatus { status: self.blocking(|| speech.read_aloud_status())? })
+            }
             Query::Attachments { account, message } => self.query_attachments(account, message),
             Query::EInvoices { account, message } => self.query_einvoices(account, message),
             Query::AttachmentMatches { account, message, query } => self.query_attachment_matches(account, message, &query),

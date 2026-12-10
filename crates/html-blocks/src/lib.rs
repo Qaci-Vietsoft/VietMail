@@ -158,8 +158,14 @@ pub fn extract_plain_text(html: &str) -> String {
         end -= 1;
     }
     let blocks = builder::build(&html[..end], &[], &RenderOptions::default());
+    blocks_plain_text(&blocks)
+}
+
+/// Extracts visible text from an already-sanitized display tree.
+#[must_use]
+pub fn blocks_plain_text(blocks: &[DisplayBlock]) -> String {
     let mut out = String::new();
-    push_blocks_text(&blocks, &mut out);
+    push_blocks_text(blocks, &mut out);
     out.truncate(out.trim_end().len());
     out
 }

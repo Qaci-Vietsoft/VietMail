@@ -878,6 +878,7 @@ pub struct Adapters {
     pub attachment_writer: Option<Arc<dyn AttachmentFileWriter>>,
     pub attachment_text: Option<Arc<dyn vietmail_ports::AttachmentTextExtractor>>,
     pub ai: Option<Arc<dyn vietmail_ports::AiProvider>>,
+    pub speech: Option<Arc<dyn vietmail_ports::SpeechEngine>>,
 }
 
 impl Harness {
@@ -941,6 +942,7 @@ impl Harness {
                 attachment_writer: adapters.attachment_writer.clone(),
                 attachment_text: adapters.attachment_text.clone(),
                 ai: adapters.ai.clone(),
+                speech: adapters.speech.clone(),
             },
             config,
         )

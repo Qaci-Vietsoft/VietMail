@@ -15,6 +15,7 @@ mod backend;
 mod compose;
 mod crypto;
 mod secrets;
+mod speech;
 mod store;
 mod system;
 mod web;
@@ -34,6 +35,7 @@ pub use crypto::{
     KeyProvider, RevocationMode, SignatureAlgorithm,
 };
 pub use secrets::{SecretBytes, SecretKey, SecretKind, SecretStore, SecretString};
+pub use speech::SpeechEngine;
 pub use store::{
     BlobHash, BlobRef, CompactStats, INLINE_BLOB_MAX, MailStore, MailboxRecord, MessageRecord, OutboxItem, Page,
     PendingOp, PendingOpKind, StoreMutation, SyncCursor, SyncScope,

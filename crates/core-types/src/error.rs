@@ -59,7 +59,7 @@ pub enum ErrorCode {
     /// A temporary server failure (SMTP 4xx, HTTP 503, IMAP `[UNAVAILABLE]`): retry later.
     #[error("server_temporarily_unavailable")]
     ServerTemporarilyUnavailable { protocol: Protocol },
-    /// The account's server lacks a capability the operation needs.
+    /// A server or local device lacks a capability the operation needs.
     #[error("capability_missing")]
     CapabilityMissing { capability: RequiredCapability },
     /// An operating-system service failed (credential vault, browser, notifications, MotW).
@@ -70,6 +70,9 @@ pub enum ErrorCode {
     /// The server granted no right for this operation on that mailbox.
     #[error("permission_denied")]
     PermissionDenied { mailbox: MailboxId },
+    /// Windows declined microphone access for dictation.
+    #[error("microphone_permission_denied")]
+    MicrophonePermissionDenied,
     /// System folders (Inbox, Sent, Drafts, Trash, Junk) cannot be deleted.
     #[error("system_folder_protected")]
     SystemFolderProtected { role: MailboxRole },
@@ -227,6 +230,8 @@ pub enum RequiredCapability {
     /// No AI provider is configured (or it is switched off) for the account, or no AI adapter
     /// was wired into the engine.
     AiAssistant,
+    SpeechRecognition,
+    TextToSpeech,
 }
 
 /// Why an OAuth sign-in failed.
@@ -263,6 +268,8 @@ pub enum PlatformService {
     Printing,
     /// Starting a VietSoft Suite application.
     SuiteApp,
+    SpeechRecognition,
+    TextToSpeech,
 }
 
 /// Why an attachment is blocked.
@@ -381,6 +388,8 @@ pub enum EntityKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputField {
+    SpeechRate,
+    DictationCursor,
     Keyword,
     MessageBytes,
     Address,

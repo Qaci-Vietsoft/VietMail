@@ -70,6 +70,7 @@ pub enum ReadIntent {
     ReportSpam,
     ReportPhishing,
     Print,
+    ImmersiveReader,
     AllowImages { sender: String },
     Unsubscribe,
     OpenLink { href: String },
@@ -228,6 +229,9 @@ pub fn message(
         }
         if ui.button("➡ Chuyển tiếp").clicked() {
             ask(ReadIntent::Forward);
+        }
+        if ui.add_enabled(view.is_some_and(Result::is_ok), egui::Button::new("Đọc tập trung")).clicked() {
+            ask(ReadIntent::ImmersiveReader);
         }
         ui.separator();
         if ui.button(if summary.pinned { "Bỏ ghim" } else { "📌 Ghim" }).clicked() {

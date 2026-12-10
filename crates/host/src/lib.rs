@@ -124,6 +124,11 @@ impl Host {
             Some(Arc::new(vietmail_platform_win::motw::MotwFileWriter));
         #[cfg(not(windows))]
         let attachment_writer: Option<Arc<dyn vietmail_ports::AttachmentFileWriter>> = None;
+        #[cfg(windows)]
+        let speech: Option<Arc<dyn vietmail_ports::SpeechEngine>> =
+            Some(Arc::new(vietmail_platform_win::speech::WindowsSpeech::default()));
+        #[cfg(not(windows))]
+        let speech = None;
         let engine = EngineFacade::new(
             EngineDeps {
                 store: Arc::clone(&store) as Arc<dyn MailStore>,
@@ -144,6 +149,7 @@ impl Host {
                 // BYOK cloud providers over the OS trust store, local models on loopback only;
                 // each account picks its provider (`Command::ConfigureAi`).
                 ai: Some(Arc::new(HttpAiProvider::new(&trust, AI_TIMEOUT)?)),
+                speech,
             },
             EngineConfig { background, attachment_open_dir: Some(open_dir), ..EngineConfig::default() },
         )?;

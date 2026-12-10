@@ -4,6 +4,8 @@
 //! Every change goes through `EngineFacade` ([`Command`] / [`Query`]); lists are refreshed from
 //! the engine after each change and on every [`DomainEvent`], never patched locally.
 
+mod speech;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -61,6 +63,12 @@ pub enum Tag {
     Undone { account: AccountId, draft: DraftId },
     AccountAdded,
     Print,
+    ImmersiveReader(AccountId, MessageId),
+    ReadAloud,
+    DictationStarted(DraftId),
+    DictationPaused(DraftId),
+    DictationStopped(DraftId),
+    DictationPoll(DraftId),
     /// The attached files of a message.
     Files(MessageId),
     /// An answered invitation (re-read afterwards).
@@ -166,6 +174,7 @@ pub struct DesktopApp {
     /// Forwarding outside the organisation waiting for the user's decision.
     alerts: Vec<ForwardingAlert>,
     compose: Option<Compose>,
+    speech: speech::SpeechUi,
     account_form: Option<AccountForm>,
     settings: Option<Settings>,
     folder_dialog: Option<FolderDialog>,
@@ -220,6 +229,7 @@ impl DesktopApp {
             show_snoozed: false,
             alerts: Vec::new(),
             compose: None,
+            speech: speech::SpeechUi::default(),
             account_form: None,
             settings: None,
             folder_dialog: None,
@@ -359,6 +369,16 @@ impl DesktopApp {
     #[allow(clippy::too_many_lines)] // one arm per kind of answer
     fn on_done(&mut self, tag: Tag, done: Done) {
         match (tag, done) {
+            (Tag::ImmersiveReader(account, message), Done::Query(QueryResult::ImmersiveReader { document })) => {
+                self.open_immersive_reader(account, message, document);
+            }
+            (Tag::ReadAloud, Done::Query(QueryResult::ReadAloudStatus { status })) => self.update_read_aloud(status),
+            (Tag::DictationStarted(draft), Done::Command(CommandResult::Done)) => self.dictation_ready(draft, false),
+            (Tag::DictationPaused(draft), Done::Command(CommandResult::Done)) => self.dictation_ready(draft, true),
+            (Tag::DictationStopped(draft), Done::Command(CommandResult::Done)) => self.dictation_ended(draft),
+            (Tag::DictationPoll(draft), Done::Command(CommandResult::DictationEvents { events })) => {
+                self.dictation_events(draft, events);
+            }
             (Tag::Accounts, Done::Query(QueryResult::Accounts { accounts })) => {
                 self.accounts = accounts;
                 let known = self.account.is_some_and(|a| self.accounts.iter().any(|v| v.record.id == a));
@@ -663,6 +683,16 @@ impl DesktopApp {
 
     fn on_error(&mut self, tag: Tag, e: &ErrorCode) {
         match tag {
+            Tag::ReadAloud => self.read_aloud_error(e),
+            Tag::DictationPaused(draft) | Tag::DictationPoll(draft) => {
+                if self.speech.dictation.as_ref().is_some_and(|s| s.draft == draft) {
+                    self.stop_dictation();
+                }
+                self.toast(texts::error(e), true);
+            }
+            Tag::DictationStarted(draft) | Tag::DictationStopped(draft) => {
+                self.dictation_error(draft, e);
+            }
             Tag::Read(id) => {
                 self.views.insert(id, Err(texts::error(e)));
             }
@@ -751,6 +781,7 @@ impl DesktopApp {
                 self.changed("Đã báo cáo lừa đảo.", None, Command::ReportMessage { account, message, kind: ReportKind::Phishing });
             }
             ReadIntent::Print => self.command(Tag::Print, Command::ExportPrint { account, message }),
+            ReadIntent::ImmersiveReader => self.query(Tag::ImmersiveReader(account, message), Query::ImmersiveReader { account, message }),
             ReadIntent::AllowImages { sender } => {
                 self.changed("Đã cho phép ảnh từ người gửi này.", Some(message), Command::AllowRemoteImages { account, sender, allow: true });
             }
@@ -858,6 +889,9 @@ impl DesktopApp {
         let Some(c) = &mut self.compose else { return };
         let (account, draft, content) = (c.account, c.draft, c.content());
         match intent {
+            ComposeIntent::StartDictation => self.start_dictation(),
+            ComposeIntent::PauseDictation => self.pause_dictation(),
+            ComposeIntent::StopDictation => self.stop_dictation(),
             ComposeIntent::Save => {
                 c.busy = true;
                 self.command(Tag::Saved, Command::UpdateDraft { account, draft, content });
@@ -1632,7 +1666,8 @@ impl eframe::App for DesktopApp {
         if let Some(compose) = &mut self.compose {
             let mut open = true;
             let senders: Vec<(AccountId, String)> = self.accounts.iter().map(|a| (a.record.id, a.record.address.addr.clone())).collect();
-            let intent = compose.show(&ctx, &mut open, &senders);
+            let dictation = self.speech.dictation.as_ref().filter(|s| s.draft == compose.draft);
+            let intent = compose.show_with_dictation(&ctx, &mut open, &senders, dictation);
             if !open {
                 // Closing the window keeps the draft (it is in Thư nháp after the last save).
                 self.compose = None;
@@ -1668,6 +1703,7 @@ impl eframe::App for DesktopApp {
         }
         self.folder_window(&ctx);
         self.link_dialog(&ctx);
+        self.show_speech(&ctx);
         self.toasts(&ctx);
     }
 }

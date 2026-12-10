@@ -26,3 +26,5 @@ pub mod credential_manager;
 pub mod motw;
 #[cfg(windows)]
 pub mod notifier;
+#[cfg(windows)]
+pub mod speech;

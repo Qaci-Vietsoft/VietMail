@@ -40,6 +40,7 @@ mod protection;
 mod search;
 mod shared;
 mod snooze;
+mod speech;
 mod suite;
 mod sync;
 mod threads;
@@ -55,3 +56,4 @@ pub use api::{
 pub use core::{EngineConfig, EngineDeps};
 pub use crypto::CryptoDeps;
 pub use facade::EngineFacade;
+pub use speech::insert_dictation;

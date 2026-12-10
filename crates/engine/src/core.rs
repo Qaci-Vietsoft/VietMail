@@ -13,7 +13,7 @@ use vietmail_core_types::{
 use vietmail_ports::{
     AiProvider, AttachmentFileWriter, AttachmentTextExtractor, BlobRef, CalendarBridge, Clock, CloudAttachmentUploader, MailBackend, MailStore,
     MailboxRecord, MailboxRights, MessageRecord, Notification, NotificationKind, Notifier, Page, PrintService,
-    SecretStore, SpellChecker, StoreMutation, SuiteAppLauncher, UnsubscribeClient,
+    SecretStore, SpeechEngine, SpellChecker, StoreMutation, SuiteAppLauncher, UnsubscribeClient,
 };
 use vietmail_search_index::SearchIndex;
 
@@ -51,6 +51,8 @@ pub struct EngineDeps {
     /// The AI assistant's HTTP adapter (BYOK cloud / local model); without it every AI command
     /// answers `capability_missing { ai_assistant }`. Each account still chooses its provider.
     pub ai: Option<Arc<dyn AiProvider>>,
+    /// OS-native recognition and synthesis. Reading clean text works without this port.
+    pub speech: Option<Arc<dyn SpeechEngine>>,
 }
 
 /// Tunables.
@@ -122,6 +124,7 @@ pub(crate) struct Core {
     pub attachment_writer: Option<Arc<dyn AttachmentFileWriter>>,
     pub attachment_text: Option<Arc<dyn AttachmentTextExtractor>>,
     pub ai: Option<Arc<dyn AiProvider>>,
+    pub speech: Option<Arc<dyn SpeechEngine>>,
     /// Attachment text already read (memory only).
     pub text_cache: Mutex<crate::search::TextCache>,
     pub config: EngineConfig,

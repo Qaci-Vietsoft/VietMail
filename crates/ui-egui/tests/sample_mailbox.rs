@@ -1,7 +1,8 @@
 //! The sample mailbox, opened on the real engine and store, shows what the demo is meant to show:
 //! a conversation, search without accents, every sender / link warning, blocked remote images,
-//! the unsubscribe option, the blocked executable, Junk isolation, the two meeting invitations
-//! and the office files for the VietSoft Suite.
+//! the unsubscribe option, the blocked executable, Junk isolation, the two meeting invitations,
+//! the office files for the VietSoft Suite, the e-invoice card with its CSV export and the read
+//! receipt request.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
 use std::sync::Arc;
@@ -145,6 +146,32 @@ async fn the_sample_mailbox_exercises_conversations_search_and_every_warning() {
         engine.execute(Command::OpenAttachment { account, message: report, index: 1 }).await,
         Err(ErrorCode::CapabilityMissing { capability: RequiredCapability::SuiteApp { app: SuiteApp::VietWord } })
     );
+
+    // E-invoice (Thông tư 78 / Nghị định 123): read from the XML attachment, exported as CSV.
+    let invoice = by_subject("Hóa đơn tháng 12");
+    let invoice_view = read(&host, account, invoice).await;
+    assert!(invoice_view.read_receipt.is_none());
+    let QueryResult::EInvoices { invoices } = engine.query(Query::EInvoices { account, message: invoice }).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(invoices.len(), 1, "{invoices:?}");
+    let summary = invoices[0].summary.as_ref().expect("the sample XML is a readable invoice");
+    assert_eq!((summary.series.as_str(), summary.number.as_str(), summary.total.as_str()), ("C26TAA", "0001234", "11000000"));
+    assert_eq!(summary.seller.tax_code.as_deref(), Some("0101234567"));
+    let QueryResult::EInvoiceReport { text } = engine
+        .query(Query::EInvoiceReport { account, messages: vec![invoice], format: vietmail_engine::ReportFormat::Csv })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(text.contains("0001234") && text.contains("11000000"), "{text}");
+
+    // Read receipt (MDN): the banner asks before anything is sent.
+    let receipt = read(&host, account, by_subject("Xác nhận đã nhận hợp đồng")).await;
+    let request = receipt.read_receipt.expect("the sample asks for a read receipt");
+    assert_eq!(request.to.addr, "hopdong@vietsoft-demo.example");
+    assert!(!request.differs_from_sender);
 }
 
 /// What the settings window, the folder and label menus and the compose toolbar ask of the

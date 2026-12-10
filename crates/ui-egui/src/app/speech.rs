@@ -10,7 +10,10 @@ use vietmail_engine::{Command, Query};
 use super::{DesktopApp, Tag};
 use crate::bridge::Done;
 use crate::compose::DictationSession;
+use crate::icons::{self, Icon};
 use crate::texts;
+use crate::theme::{self, Palette};
+use crate::widgets;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(120);
 
@@ -198,15 +201,20 @@ impl Reader {
         let response = egui::Modal::new(egui::Id::unique("immersive-reader")).show(ctx, |ui| {
             let viewport = ctx.content_rect();
             ui.set_width((viewport.width() - 48.0).clamp(240.0, 720.0));
+            let p = Palette::get(ui);
             ui.horizontal(|ui| {
-                ui.heading("Đọc tập trung");
-                if ui.button("Đóng").clicked() {
-                    self.closing = true;
-                }
+                icons::show(ui, Icon::BookOpen, 20.0, p.brand);
+                ui.label(theme::bold("Đọc tập trung", 18.0).color(p.heading));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::icon_button(ui, Icon::Close, "Đóng", 30.0).clicked() {
+                        self.closing = true;
+                    }
+                });
             });
             if !self.title.is_empty() {
-                ui.label(egui::RichText::new(&self.title).strong());
+                ui.add(egui::Label::new(theme::bold(&self.title, theme::SIZE_BODY).color(p.fg)).wrap());
             }
+            ui.add_space(4.0);
             let config = &mut self.document.config;
             ui.horizontal_wrapped(|ui| {
                 ui.add(egui::Slider::new(&mut config.font_scale_percent, 75..=250).suffix("%").text("Cỡ chữ"));

@@ -8,6 +8,7 @@
 mod speech;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -27,14 +28,15 @@ use crate::account_form::AccountForm;
 use crate::bridge::{Bridge, Done, Update};
 use crate::compose::{Compose, ComposeIntent, content_type_for};
 use crate::icons::{self, Icon};
+use crate::prefs::{Prefs, Theme};
 use crate::reading::{self, AiPanel, MessageSummary, ReadContext, ReadIntent};
 use crate::settings::{Settings, SettingsIntent};
 use crate::texts;
 use crate::theme::{self, Palette, Tone};
 use crate::widgets::{self, Kind};
 
-/// Seconds a sent message waits in the outbox, during which "Hoàn tác" brings it back.
-pub const UNDO_SECONDS: u32 = 10;
+pub use crate::prefs::{Density, Pane};
+
 /// Biggest list page the demo asks for.
 const PAGE: Page = Page { offset: 0, limit: 500 };
 /// Events closer together than this cause one refresh.
@@ -114,20 +116,6 @@ pub enum Tag {
         toast: String,
         reread: Option<MessageId>,
     },
-}
-
-/// Where the reading pane sits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Pane {
-    Right,
-    Bottom,
-    Off,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Density {
-    Comfortable,
-    Compact,
 }
 
 /// A folder's context menu choice.
@@ -231,6 +219,12 @@ pub struct DesktopApp {
     last_refresh: Instant,
     /// The dark theme is shown (light by default, as in the design).
     dark: bool,
+    /// Seconds a sent message waits in Hộp thư đi, during which "Hoàn tác" brings it back.
+    undo_seconds: u32,
+    /// Where `ui-prefs.json` and the S/MIME `trust-anchors` folder live.
+    data_dir: PathBuf,
+    /// The preferences last written to (or read from) `ui-prefs.json`.
+    saved_prefs: Prefs,
     /// Only conversations with this label keyword are listed.
     label_filter: Option<String>,
     /// The quick reply under the open conversation.
@@ -238,15 +232,18 @@ pub struct DesktopApp {
 }
 
 impl DesktopApp {
-    /// Builds the app over a running host and asks for the first data.
+    /// Builds the app over a running host and asks for the first data. The window's own
+    /// preferences (theme, undo-send delay, reading pane, density) are read from `data_dir`.
     #[must_use]
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         runtime: Arc<tokio::runtime::Runtime>,
         host: Arc<Host>,
+        data_dir: PathBuf,
         notes: Vec<String>,
     ) -> Self {
-        theme::install(&cc.egui_ctx, false);
+        let prefs = Prefs::load(&data_dir);
+        theme::install(&cc.egui_ctx, prefs.dark());
         let ctx = cc.egui_ctx.clone();
         let bridge = Bridge::new(runtime, host, Arc::new(move || ctx.request_repaint()));
         let mut app = Self {
@@ -273,8 +270,8 @@ impl DesktopApp {
             pinned_first: true,
             focus: None,
             quick_steps: Vec::new(),
-            pane: Pane::Right,
-            density: Density::Comfortable,
+            pane: prefs.pane,
+            density: prefs.density,
             templates: Vec::new(),
             outbox: Vec::new(),
             draft_subjects: HashMap::new(),
@@ -294,7 +291,10 @@ impl DesktopApp {
             toasts: Vec::new(),
             dirty: false,
             last_refresh: Instant::now(),
-            dark: false,
+            dark: prefs.dark(),
+            undo_seconds: prefs.undo_send_seconds,
+            data_dir,
+            saved_prefs: prefs,
             label_filter: None,
             quick_reply: String::new(),
         };
@@ -565,9 +565,9 @@ impl DesktopApp {
             (Tag::Sent, Done::Command(CommandResult::Outbox { item })) => {
                 self.compose = None;
                 self.toasts.push(Toast {
-                    text: format!("Đã chuyển vào hộp thư đi: gửi sau {UNDO_SECONDS} giây."),
+                    text: format!("Đã chuyển vào hộp thư đi: gửi sau {} giây.", self.undo_seconds),
                     error: false,
-                    until: Instant::now() + Duration::from_secs(u64::from(UNDO_SECONDS)),
+                    until: Instant::now() + Duration::from_secs(u64::from(self.undo_seconds)),
                     undo: self.account.map(|a| (a, item.id)),
                 });
                 self.dirty = true;
@@ -957,7 +957,7 @@ impl DesktopApp {
                 self.changed("Đã mở bằng", None, Command::OpenAttachment { account, message, index });
             }
             ReadIntent::PrintDevice => {
-                self.changed("Đã gửi tới máy in.", None, Command::PrintMessage { account, message })
+                self.changed(texts::PRINT_HANDED_OVER, None, Command::PrintMessage { account, message })
             }
             ReadIntent::MoveTo { mailbox } => {
                 let from = self
@@ -1086,10 +1086,11 @@ impl DesktopApp {
             ComposeIntent::Send { acknowledge } => {
                 c.busy = true;
                 c.reminder = None;
+                let seconds = self.undo_seconds;
                 self.bridge.run(Tag::Sent, move |host| async move {
                     let engine = host.engine();
                     engine.execute(Command::UpdateDraft { account, draft, content }).await?;
-                    let schedule = SendSchedule::UndoWindow { seconds: UNDO_SECONDS };
+                    let schedule = SendSchedule::UndoWindow { seconds };
                     engine
                         .execute(Command::Send { account, draft, schedule, acknowledge_no_attachment: acknowledge })
                         .await
@@ -1233,7 +1234,10 @@ impl DesktopApp {
     fn open_settings(&mut self) {
         let Some(account) = self.account else { return };
         let address = self.my_address().unwrap_or_default();
-        self.settings = Some(Settings::new(account, address));
+        let mut settings = Settings::new(account, address);
+        settings.undo_send_seconds = self.undo_seconds;
+        settings.trust = Some(crate::settings::TrustSetup::detect(&self.data_dir));
+        self.settings = Some(settings);
         self.query(Tag::Settings, Query::Rules { account });
         self.query(Tag::Settings, Query::Signatures { account });
         self.query(Tag::Settings, Query::SecurityPolicy { account });
@@ -1243,6 +1247,15 @@ impl DesktopApp {
     }
 
     fn on_settings_intent(&mut self, intent: SettingsIntent) {
+        // A window preference: kept on this machine, nothing for the engine to do.
+        if let SettingsIntent::UndoSendSeconds(seconds) = intent {
+            self.undo_seconds = crate::prefs::clamp_undo(seconds);
+            if let Some(st) = &mut self.settings {
+                st.undo_send_seconds = self.undo_seconds;
+                st.note = Some((format!("Thư gửi đi sẽ chờ {} giây để bạn kịp hoàn tác.", self.undo_seconds), false));
+            }
+            return;
+        }
         let Some(st) = &mut self.settings else { return };
         let account = st.account;
         let saved = |note: &str| Tag::SettingsSaved { note: note.to_owned() };
@@ -1323,6 +1336,8 @@ impl DesktopApp {
             SettingsIntent::RemoveAccount { purge } => {
                 self.command(Tag::AccountRemoved, Command::RemoveAccount { account, purge_local_data: purge });
             }
+            // Answered at the top: a window preference never reaches the engine.
+            SettingsIntent::UndoSendSeconds(_) => {}
         }
     }
 
@@ -1365,6 +1380,29 @@ impl DesktopApp {
                     .run(Tag::AccountAdded, move |host| async move { host.add_account(new).await.map(Done::Account) });
             }
             Err(e) => form.error = Some(e),
+        }
+    }
+
+    /// The window preferences as they are on screen now.
+    fn prefs(&self) -> Prefs {
+        Prefs {
+            theme: if self.dark { Theme::Dark } else { Theme::Light },
+            undo_send_seconds: self.undo_seconds,
+            pane: self.pane,
+            density: self.density,
+        }
+    }
+
+    /// Writes `ui-prefs.json` when a preference changed since the last write (a theme toggle,
+    /// the "Hiển thị" menu, Cài đặt › Chung). A failed write is reported once, not every frame.
+    fn persist_prefs(&mut self) {
+        let prefs = self.prefs();
+        if prefs == self.saved_prefs {
+            return;
+        }
+        self.saved_prefs = prefs;
+        if let Err(e) = prefs.save(&self.data_dir) {
+            self.toast(format!("Không lưu được tùy chọn giao diện vào {}: {e}", self.data_dir.display()), true);
         }
     }
 
@@ -2289,6 +2327,7 @@ impl eframe::App for DesktopApp {
         self.link_dialog(&ctx);
         self.show_speech(&ctx);
         self.toasts(&ctx);
+        self.persist_prefs();
     }
 }
 

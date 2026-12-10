@@ -1,0 +1,152 @@
+name: CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+  push:
+    branches: [main]
+  schedule:
+    - cron: '23 19 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+
+jobs:
+  changes:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      rust: ${{ steps.paths.outputs.rust }}
+      openspec: ${{ steps.paths.outputs.openspec }}
+    steps:
+      - uses: dorny/paths-filter@v3
+        id: paths
+        with:
+          filters: |
+            rust:
+              - 'crates/**'
+              - 'apps/**'
+              - 'xtask/**'
+              - 'Cargo.*'
+              - 'rust-toolchain.toml'
+              - 'clippy.toml'
+              - 'deny.toml'
+              - '.cargo/**'
+              - 'testdata/**'
+              - '.github/workflows/ci.yml'
+            openspec:
+              - 'openspec/**'
+              - '.github/workflows/ci.yml'
+
+  windows-quality-gates:
+    needs: changes
+    if: >-
+      ${{ !cancelled() && (github.event_name != 'pull_request' ||
+      needs.changes.outputs.rust == 'true' ||
+      contains(github.event.pull_request.labels.*.name, 'full-ci')) }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read pinned Rust channel
+        id: rust
+        shell: pwsh
+        run: |
+          $toolchain = Get-Content rust-toolchain.toml -Raw
+          if ($toolchain -notmatch '(?m)^channel\s*=\s*"([^"]+)"\s*$') {
+            throw 'Missing channel in rust-toolchain.toml'
+          }
+          "channel=$($Matches[1])" >> $env:GITHUB_OUTPUT
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust.outputs.channel }}
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: vietmail-windows
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Check the lockfile
+        run: cargo metadata --locked --format-version 1 > $null
+      - name: Check dependency layers
+        run: cargo xtask layers
+      - name: Lint the workspace
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings
+      - name: Lint the desktop fallback renderer
+        run: cargo clippy -p vietmail-ui-egui --no-default-features --locked --all-targets -- -D warnings
+      - name: Test the workspace
+        run: cargo test --workspace --locked
+      - name: Build the workspace
+        run: cargo build --workspace --locked
+
+  deny:
+    needs: changes
+    if: >-
+      ${{ !cancelled() && (github.event_name != 'pull_request' ||
+      needs.changes.outputs.rust == 'true' ||
+      contains(github.event.pull_request.labels.*.name, 'full-ci')) }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install --profile minimal --no-self-update
+      # The upstream cargo-deny Docker action requires a Linux runner.
+      - uses: taiki-e/install-action@cargo-deny
+      - run: cargo deny --all-features check
+
+  openspec:
+    runs-on: ubuntu-latest
+    env:
+      OPENSPEC_TELEMETRY: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npx -y @fission-ai/openspec@2.3.0 validate vietmail-complete-spec --strict --no-interactive
+
+  secrets:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
+          GITLEAKS_ENABLE_COMMENTS: 'false'
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: 'false'
+
+  ci-ok:
+    if: always()
+    needs: [changes, windows-quality-gates, deny, openspec, secrets]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check CI results
+        shell: bash
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          OPENSPEC_RESULT: ${{ needs.openspec.result }}
+          SECRETS_RESULT: ${{ needs.secrets.result }}
+        run: |
+          case " $RESULTS " in
+            *" failure "*|*" cancelled "*) exit 1 ;;
+          esac
+          test "$OPENSPEC_RESULT" = success
+          test "$SECRETS_RESULT" = success
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            test "$CHANGES_RESULT" = success
+          fi

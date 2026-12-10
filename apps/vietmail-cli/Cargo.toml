@@ -20,6 +20,9 @@ vietmail-host = { workspace = true, features = ["seed"] }
 vietmail-net.workspace = true
 vietmail-ports.workspace = true
 tempfile.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [lints]

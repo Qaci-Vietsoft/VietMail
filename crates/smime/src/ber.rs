@@ -234,6 +234,17 @@ mod tests {
         assert_eq!(to_der(&encap).unwrap(), [0x30, 0x08, 0x06, 0x01, 0x2a, 0xA0, 0x03, 0x04, 0x01, b'q']);
     }
 
+    proptest::proptest! {
+        #[test]
+        fn ber_depth_limit_applies_to_well_formed_sequences(over in 1..24usize) {
+            use proptest::prelude::*;
+
+            let nested = |depth| [b"\x30\x80".repeat(depth), b"\x00\x00".repeat(depth)].concat();
+            prop_assert!(to_der(&nested(MAX_DEPTH + 1)).is_ok());
+            prop_assert_eq!(to_der(&nested(MAX_DEPTH + 1 + over)), Err(ErrorCode::CryptoMalformed));
+        }
+    }
+
     #[test]
     fn truncated_or_trailing_or_too_deep_input_is_refused() {
         assert_eq!(to_der(&[0x30, 0x05, 0x02]), Err(ErrorCode::CryptoMalformed));

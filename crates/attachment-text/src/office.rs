@@ -157,6 +157,8 @@ mod tests {
     fn encrypted_dtd_and_non_zip_files_are_refused() {
         let locked = zip(&[("word/document.xml", DOC.as_bytes(), true)], 1);
         assert_eq!(docx(&locked, &mut budget()), Err(unreadable()));
+        let locked = zip(&[("xl/sharedStrings.xml", b"<sst/>", true)], 1);
+        assert_eq!(xlsx(&locked, &mut budget()), Err(unreadable()));
         let xxe = r#"<!DOCTYPE d [<!ENTITY x SYSTEM "file:///c:/windows/win.ini">]><w:document><w:t>&x;</w:t></w:document>"#;
         assert_eq!(docx(&zip(&[("word/document.xml", xxe.as_bytes(), true)], 0), &mut budget()), Err(unreadable()));
         // A password-protected Office file is an OLE compound file, not a ZIP.
@@ -164,11 +166,46 @@ mod tests {
         assert_eq!(xlsx(b"", &mut budget()), Err(unreadable()));
     }
 
+    proptest::proptest! {
+        #[test]
+        fn encrypted_office_entries_are_refused(
+            word in "[a-z]{1,80}",
+        ) {
+            use proptest::prelude::*;
+            use vietmail_ports::{AttachmentTextExtractor, TextSource};
+
+            let document = format!("<document><p><t>{word}</t></p></document>");
+            let spreadsheet = format!("<sst><si><t>{word}</t></si></sst>");
+            for (source, path, body) in [
+                (TextSource::Docx, "word/document.xml", document),
+                (TextSource::Xlsx, "xl/sharedStrings.xml", spreadsheet),
+            ] {
+                let entry = [(path, body.as_bytes(), true)];
+                let open = crate::Extractor.extract(source, &zip(&entry, 0), Duration::from_secs(5));
+                let encrypted = crate::Extractor.extract(source, &zip(&entry, 1), Duration::from_secs(5));
+                prop_assert_eq!(open, Ok(word.clone()));
+                prop_assert_eq!(encrypted, Err(unreadable()));
+            }
+        }
+    }
+
     #[test]
     fn a_zip_bomb_stops_at_the_limit() {
         let huge = vec![b'a'; crate::MAX_INFLATED_BYTES + 1];
         let file = zip(&[("word/document.xml", &huge, true)], 0);
         assert_eq!(docx(&file, &mut budget()), Err(over_limit()));
+    }
+
+    #[test]
+    fn workbook_inflation_limit_is_shared_across_entries() {
+        let padding = " ".repeat(crate::MAX_INFLATED_BYTES / 2);
+        let shared = format!("<sst>{padding}</sst>");
+        let sheet = format!("<worksheet>{padding}</worksheet>");
+        let file = zip(
+            &[("xl/sharedStrings.xml", shared.as_bytes(), true), ("xl/worksheets/sheet1.xml", sheet.as_bytes(), true)],
+            0,
+        );
+        assert_eq!(xlsx(&file, &mut budget()), Err(over_limit()));
     }
 
     #[test]

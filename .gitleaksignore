@@ -1,0 +1,4 @@
+# Exact historical findings for a documentation false positive and generated OpenPGP fixtures.
+f075469e44465df9648ca01e42ef8c2b3afdbefa:docs/engine-api.md:generic-api-key:162
+600ec98ace63ad9705d2ab9cc0f166a0ee7c421c:testdata/crypto/pgp/alice.sec.asc:private-key:1
+600ec98ace63ad9705d2ab9cc0f166a0ee7c421c:testdata/crypto/pgp/bob.sec.asc:private-key:1

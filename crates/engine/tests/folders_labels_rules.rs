@@ -165,10 +165,18 @@ async fn a_unicode_label_follows_each_accounts_label_model() {
 /// folders-labels-rules › Tạo bộ lọc phân loại thư (Sieve, `:mailboxid`).
 #[tokio::test(flavor = "multi_thread")]
 async fn sieve_accounts_install_a_compiled_script_addressing_mailboxes_by_id() {
+    use vietmail_model::VACATION_SCRIPT_NAME;
+
     let h = Harness::new();
     let server = FakeServer::new(Flavor::Jmap, "me@company.example");
     let a = h.add("me@company.example", Flavor::Jmap.provider(), &server).await;
     h.sync(a).await;
+    let vacation = r#"require ["vacation"]; vacation "Out of office";"#;
+    server.st().sieve.push(vietmail_ports::SieveScriptText {
+        name: VACATION_SCRIPT_NAME.into(),
+        active: true,
+        content: vacation.into(),
+    });
     let CommandResult::Mailbox { mailbox: invoices } =
         h.exec(Command::CreateFolder { account: a, name: "Hóa đơn".into(), parent: None }).await
     else {
@@ -191,6 +199,13 @@ async fn sieve_accounts_install_a_compiled_script_addressing_mailboxes_by_id() {
     let ServerMailboxRef::Jmap { id: invoices_id } = server.mailbox("Hóa đơn") else { panic!() };
     assert!(script.contains(":mailboxid") && script.contains(&format!("\"{invoices_id}\"")), "{script}");
     assert!(script.contains("billing@vendor.com"));
+    let scripts = server.st().sieve.clone();
+    let active: Vec<_> = scripts.iter().filter(|s| s.active).collect();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].name, VACATION_SCRIPT_NAME);
+    assert!(active[0].content.contains(r#"require ["vacation"];"#));
+    assert!(active[0].content.contains(r#"vacation "Out of office";"#));
+    assert!(active[0].content.contains("include :personal \"vietmail-rules\";"));
 
     // Renaming keeps the server id, so the installed rule keeps working.
     h.exec(Command::RenameFolder { account: a, mailbox: invoices, name: "Hóa đơn 2026".into() }).await;

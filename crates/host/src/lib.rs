@@ -42,7 +42,10 @@ use vietmail_ports::{Clock, MailBackend, MailStore, SecretKey, SecretKind, Secre
 use zeroize::Zeroizing;
 use vietmail_storage::FileMailStore;
 
-pub use oauth::NewOAuthAccount;
+pub use oauth::{
+    GOOGLE_CLIENT_ID_VAR, GOOGLE_CLIENT_SECRET_VAR, GOOGLE_OAUTH_FILE, GmailServers, GoogleOAuthConfig,
+    NewOAuthAccount, import_google_oauth_file,
+};
 pub use calendar_bridge::{CALENDAR_BRIDGE_FILE, FileCalendarBridge};
 pub use spell_checker::{ProcessSpellChecker, SPELL_CHECKER_FILE};
 pub use servers::{EndpointConfig, OAuthConfig, ServerConfig, TlsMode};

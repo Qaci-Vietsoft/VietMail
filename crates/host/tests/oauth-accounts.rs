@@ -15,8 +15,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use vietmail_core_types::{EmailAddress, ErrorCode, ProviderKind, UtcTimestamp};
 use vietmail_host::seed::MemorySecrets;
 use vietmail_host::{
-    EndpointConfig, Host, HostOptions, NewOAuthAccount, OAuthConfig, SERVERS_FILE, ServerConfig, TlsMode,
+    EndpointConfig, GOOGLE_CLIENT_ID_VAR, GOOGLE_CLIENT_SECRET_VAR, GOOGLE_OAUTH_FILE, GmailServers, GoogleOAuthConfig,
+    Host, HostOptions, NewOAuthAccount, OAuthConfig, SERVERS_FILE, ServerConfig, TlsMode, import_google_oauth_file,
 };
+use vietmail_core_types::OAuthFailure;
 use vietmail_net::oauth::challenge_for;
 use vietmail_platform_win::token_vault::TokenVault;
 use vietmail_ports::{BrowserLauncher, SecretKey, SecretKind, SecretStore};
@@ -249,4 +251,258 @@ async fn pkce_imap_enrollment_authenticates_with_xoauth2_and_a_refreshed_access_
     assert_eq!(saved["access"], "imap-fresh-at");
     assert_eq!(saved["refresh"], "imap-refresh");
     server.abort();
+}
+
+/// A `client_secret_*.json` as Google Cloud Console downloads it for a "Desktop app" client.
+const CONSOLE_JSON: &str = r#"{"installed":{"client_id":"123-abc.apps.googleusercontent.com","project_id":"vietmail-demo","auth_uri":"https://accounts.google.com/o/oauth2/auth","token_uri":"https://oauth2.googleapis.com/token","auth_provider_x509_cert_url":"https://www.googleapis.com/oauth2/v1/certs","client_secret":"GOCSPX-console-value","redirect_uris":["http://localhost"]}}"#;
+
+fn no_env(_: &str) -> Option<std::ffi::OsString> {
+    None
+}
+
+/// multi-account › 1-click Google: the client comes from Google Cloud Console's JSON, a flat
+/// JSON object, or the environment (which wins).
+#[test]
+fn the_google_client_loads_from_console_json_flat_json_or_the_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(GoogleOAuthConfig::load_with(dir.path(), no_env).unwrap(), None);
+
+    std::fs::write(dir.path().join(GOOGLE_OAUTH_FILE), CONSOLE_JSON).unwrap();
+    let console = GoogleOAuthConfig::load_with(dir.path(), no_env).unwrap().unwrap();
+    assert_eq!(console.client_id, "123-abc.apps.googleusercontent.com");
+    assert_eq!(console.client_secret.as_deref().map(String::as_str), Some("GOCSPX-console-value"));
+    assert_eq!(console.auth_uri, "https://accounts.google.com/o/oauth2/auth");
+    assert_eq!(console.token_uri, "https://oauth2.googleapis.com/token");
+    assert_eq!(console.userinfo_uri, "https://openidconnect.googleapis.com/v1/userinfo");
+    assert!(!format!("{console:?}").contains("GOCSPX"), "Debug never shows the secret");
+
+    let flat = GoogleOAuthConfig::parse(br#"{"client_id":" flat-id ","client_secret":""}"#).unwrap();
+    assert_eq!((flat.client_id.as_str(), flat.client_secret.is_none()), ("flat-id", true));
+    assert_eq!(flat.auth_uri, "https://accounts.google.com/o/oauth2/v2/auth");
+
+    let env = |key: &str| match key {
+        GOOGLE_CLIENT_ID_VAR => Some("env-id.apps.googleusercontent.com".into()),
+        GOOGLE_CLIENT_SECRET_VAR => Some("env-secret".into()),
+        _ => None,
+    };
+    let overridden = GoogleOAuthConfig::load_with(dir.path(), env).unwrap().unwrap();
+    assert_eq!(overridden.client_id, "env-id.apps.googleusercontent.com");
+    assert_eq!(overridden.client_secret.as_deref().map(String::as_str), Some("env-secret"));
+    assert_eq!(overridden.auth_uri, console.auth_uri, "the file's endpoints are kept");
+
+    let empty = tempfile::tempdir().unwrap();
+    let only_id = |key: &str| (key == GOOGLE_CLIENT_ID_VAR).then(|| "only-id".into());
+    let env_only = GoogleOAuthConfig::load_with(empty.path(), only_id).unwrap().unwrap();
+    assert_eq!((env_only.client_id.as_str(), env_only.client_secret.is_none()), ("only-id", true));
+    let blank = |key: &str| (key == GOOGLE_CLIENT_ID_VAR).then(|| "  ".into());
+    assert_eq!(GoogleOAuthConfig::load_with(empty.path(), blank).unwrap(), None);
+
+    let invalid = ErrorCode::InvalidInput { field: vietmail_core_types::InputField::Server };
+    for bad in [
+        &b"not json"[..],
+        br#"{"web":{"client_id":"web-id","client_secret":"x"}}"#,
+        br#"{"installed":{"client_secret":"x"}}"#,
+        br#"{"client_id":"id","token_uri":"http://oauth2.googleapis.com/token"}"#,
+        br#"{"client_id":"two words"}"#,
+    ] {
+        assert_eq!(GoogleOAuthConfig::parse(bad), Err(invalid.clone()), "{}", String::from_utf8_lossy(bad));
+    }
+    std::fs::write(dir.path().join(GOOGLE_OAUTH_FILE), "{").unwrap();
+    assert_eq!(GoogleOAuthConfig::load_with(dir.path(), no_env), Err(invalid));
+}
+
+/// multi-account › 1-click Google: a downloaded client file is checked, then saved to the data
+/// directory; a bad file leaves nothing behind.
+#[tokio::test]
+async fn a_downloaded_client_file_is_imported_into_the_data_directory() {
+    let downloads = tempfile::tempdir().unwrap();
+    let source = downloads.path().join("client_secret_123-abc.apps.googleusercontent.com.json");
+    std::fs::write(&source, CONSOLE_JSON).unwrap();
+    let bad = downloads.path().join("broken.json");
+    std::fs::write(&bad, br#"{"installed":{"client_secret":"x"}}"#).unwrap();
+    let huge = downloads.path().join("huge.json");
+    std::fs::write(&huge, vec![b' '; 70 * 1024]).unwrap();
+
+    let data = tempfile::tempdir().unwrap();
+    let target = data.path().join(GOOGLE_OAUTH_FILE);
+    for rejected in [&bad, &huge] {
+        assert!(import_google_oauth_file(data.path(), rejected).is_err());
+        assert!(!target.exists());
+    }
+    assert!(import_google_oauth_file(data.path(), &downloads.path().join("missing.json")).is_err());
+
+    let pki = Pki::new();
+    let secrets = Arc::new(MemorySecrets::default());
+    let host = Host::open(options(data.path(), &secrets, &pki)).await.unwrap();
+    let imported = host.import_google_oauth(&source).unwrap();
+    assert_eq!(imported.client_id, "123-abc.apps.googleusercontent.com");
+    let reloaded = GoogleOAuthConfig::load_with(data.path(), no_env).unwrap().unwrap();
+    assert_eq!(reloaded, imported);
+    let saved: Value = serde_json::from_slice(&std::fs::read(&target).unwrap()).unwrap();
+    assert_eq!(saved["installed"]["client_id"], "123-abc.apps.googleusercontent.com");
+    assert!(!data.path().join("google-oauth.json.tmp").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    if std::env::var_os(GOOGLE_CLIENT_ID_VAR).is_none() {
+        assert_eq!(host.google_oauth_config().unwrap(), Some(imported));
+    }
+}
+
+/// The system browser for the Google sign-in: checks the request, then answers on loopback.
+#[derive(Clone, Default)]
+struct GoogleBrowser(Arc<Mutex<Option<HashMap<String, String>>>>);
+
+impl BrowserLauncher for GoogleBrowser {
+    fn open_url(&self, url: &str) -> Result<(), ErrorCode> {
+        let query: HashMap<String, String> = url::Url::parse(url).unwrap().query_pairs().into_owned().collect();
+        assert_eq!(query["client_id"], "google-desktop.apps.googleusercontent.com");
+        assert_eq!(query["scope"], "https://mail.google.com/ openid email profile");
+        assert_eq!(query["prompt"], "select_account consent");
+        assert_eq!(query["code_challenge_method"], "S256");
+        assert!(!query.contains_key("login_hint"), "the address is not known before the sign-in");
+        assert!(!url.contains("GOCSPX"), "the secret only goes to the token endpoint");
+        let redirect = url::Url::parse(&query["redirect_uri"]).unwrap();
+        let state = query["state"].clone();
+        *self.0.lock().unwrap() = Some(query);
+        tokio::spawn(async move {
+            let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", redirect.port().unwrap())).await.unwrap();
+            let request = format!("GET /?code=google-grant&state={state} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            socket.write_all(request.as_bytes()).await.unwrap();
+            socket.read_to_end(&mut Vec::new()).await.unwrap();
+        });
+        Ok(())
+    }
+}
+
+fn google_client(port: u16) -> GoogleOAuthConfig {
+    let mut config = GoogleOAuthConfig::new(
+        "google-desktop.apps.googleusercontent.com",
+        Some(Zeroizing::new("GOCSPX-desktop-value".into())),
+    );
+    config.auth_uri = format!("https://localhost:{port}/o/oauth2/v2/auth");
+    config.token_uri = format!("https://localhost:{port}/token");
+    config.userinfo_uri = format!("https://localhost:{port}/v1/userinfo");
+    config
+}
+
+/// Token and user-info endpoints over loopback TLS; `email` is what user-info reports for the
+/// first access token.
+fn serve_google(pki: &Pki, listener: tokio::net::TcpListener, browser: &GoogleBrowser, userinfo: Value) -> Arc<Mutex<Vec<String>>> {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&events);
+    let browser = browser.clone();
+    serve_https(listener, pki.acceptor(&[b"http/1.1"]), move |request| {
+        if request.path == "/v1/userinfo" {
+            assert_eq!(request.method, "GET");
+            assert_eq!(request.header("authorization"), Some("Bearer google-first"));
+            observed.lock().unwrap().push("userinfo".into());
+            return (200, userinfo.to_string());
+        }
+        let form = form(&request);
+        assert_eq!(form["client_id"], "google-desktop.apps.googleusercontent.com");
+        assert_eq!(form["client_secret"], "GOCSPX-desktop-value");
+        observed.lock().unwrap().push(form["grant_type"].clone());
+        if form["grant_type"] == "authorization_code" {
+            assert_eq!(form["code"], "google-grant");
+            let query = browser.0.lock().unwrap();
+            let query = query.as_ref().unwrap();
+            assert_eq!(form["redirect_uri"], query["redirect_uri"]);
+            assert_eq!(challenge_for(&form["code_verifier"]), query["code_challenge"]);
+            // No id_token: the address comes from the user-info endpoint.
+            (200, r#"{"access_token":"google-first","refresh_token":"google-refresh","expires_in":0,"token_type":"Bearer","scope":"https://mail.google.com/ openid email profile"}"#.into())
+        } else {
+            assert_eq!(form["refresh_token"], "google-refresh");
+            (200, r#"{"access_token":"google-fresh","expires_in":3599,"token_type":"Bearer"}"#.into())
+        }
+    });
+    events
+}
+
+/// multi-account › 1-click Google: one click signs in, finds the Gmail address, configures Gmail
+/// IMAP/SMTP with XOAUTH2, keeps the grant and the client secret in the vault, and refreshes.
+#[tokio::test]
+async fn one_click_google_sign_in_discovers_the_gmail_address_and_connects_with_xoauth2() {
+    const GMAIL: &str = "an.nguyen@gmail.com";
+    let pki = Pki::new();
+    let (listener, port) = listen().await;
+    let browser = GoogleBrowser::default();
+    let events =
+        serve_google(&pki, listener, &browser, json!({"sub": "1", "email": GMAIL, "email_verified": true}));
+    let (listener, imap_port) = listen().await;
+    let acceptor = pki.acceptor(&[]);
+    let transcript = Transcript::default();
+    let observed = transcript.clone();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        let caps = "* CAPABILITY IMAP4rev1 AUTH=XOAUTH2 SASL-IR\r\n";
+        write(&mut tls, "* OK test server\r\n").await;
+        serve_imap(
+            &mut tls,
+            &[rule("CAPABILITY", caps, "OK capabilities"), rule("AUTHENTICATE XOAUTH2 ", "", "OK authenticated")],
+            &observed,
+        )
+        .await;
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(MemorySecrets::default());
+    let host = Host::open(options(dir.path(), &secrets, &pki)).await.unwrap();
+    let servers = GmailServers {
+        imap: EndpointConfig { host: "localhost".into(), port: imap_port, tls: TlsMode::Tls },
+        smtp: EndpointConfig { host: "localhost".into(), port: 9, tls: TlsMode::Tls },
+    };
+    let record = host.add_google_account_with(&google_client(port), &servers, &browser).await.unwrap();
+
+    assert_eq!(record.address.addr, GMAIL);
+    assert_eq!(record.provider, ProviderKind::Gmail);
+    assert_eq!(*events.lock().unwrap(), ["authorization_code", "userinfo", "refresh_token"]);
+    let wire = transcript.text();
+    let auth_line =
+        wire.lines().find_map(|line| line.split_once("AUTHENTICATE XOAUTH2 ").map(|(_, payload)| payload)).unwrap();
+    let plain = base64::engine::general_purpose::STANDARD.decode(auth_line).unwrap();
+    assert_eq!(plain, format!("user={GMAIL}\x01auth=Bearer google-fresh\x01\x01").as_bytes());
+
+    let configured = host.servers().unwrap();
+    let ServerConfig::Imap { imap, smtp, user, managesieve } = &configured[&record.id] else { panic!("IMAP account") };
+    assert_eq!((user.as_str(), imap, smtp, managesieve), (GMAIL, &servers.imap, &servers.smtp, &None));
+    let oauth = &host.oauth_configs().unwrap()[&record.id];
+    assert_eq!(oauth.scopes, ["https://mail.google.com/", "openid", "email", "profile"]);
+    let file = std::fs::read_to_string(dir.path().join(SERVERS_FILE)).unwrap();
+    for secret in ["GOCSPX-desktop-value", "google-first", "google-fresh", "google-refresh"] {
+        assert!(!file.contains(secret), "{secret} stays out of servers.json");
+    }
+    let vault = TokenVault::new(Arc::clone(&secrets) as _, dir.path());
+    let saved: Value = serde_json::from_slice(&vault.load_oauth_session(record.id).unwrap().unwrap()).unwrap();
+    assert_eq!(saved["access"], "google-fresh");
+    assert_eq!(saved["refresh"], "google-refresh");
+    assert_eq!(saved["client_secret"], "GOCSPX-desktop-value");
+    server.abort();
+}
+
+/// multi-account › 1-click Google: without a verified address nothing is added.
+#[tokio::test]
+async fn google_sign_in_without_a_verified_address_adds_nothing() {
+    let pki = Pki::new();
+    let (listener, port) = listen().await;
+    let browser = GoogleBrowser::default();
+    let events =
+        serve_google(&pki, listener, &browser, json!({"sub": "1", "email": "an@gmail.com", "email_verified": false}));
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(MemorySecrets::default());
+    let host = Host::open(options(dir.path(), &secrets, &pki)).await.unwrap();
+    let error = host.add_google_account_with(&google_client(port), &GmailServers::default(), &browser).await.unwrap_err();
+    assert_eq!(error, ErrorCode::OAuthFailed { reason: OAuthFailure::InvalidResponse });
+    assert_eq!(*events.lock().unwrap(), ["authorization_code", "userinfo"]);
+    assert!(host.servers().unwrap().is_empty());
+    match host.engine().query(vietmail_engine::Query::Accounts).await.unwrap() {
+        vietmail_engine::QueryResult::Accounts { accounts } => assert!(accounts.is_empty()),
+        other => panic!("{other:?}"),
+    }
+    if std::env::var_os(GOOGLE_CLIENT_ID_VAR).is_none() {
+        let missing = host.add_google_account(&browser).await.unwrap_err();
+        assert_eq!(missing, ErrorCode::InvalidInput { field: vietmail_core_types::InputField::Server });
+    }
 }

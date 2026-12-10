@@ -397,6 +397,32 @@ pub const fn oauth_failure(reason: vietmail_core_types::OAuthFailure) -> &'stati
     }
 }
 
+/// The 1-click "Đăng nhập bằng Google" block of the add-account dialog.
+pub mod google {
+    use vietmail_core_types::{ErrorCode, InputField};
+
+    pub const SIGN_IN: &str = "Đăng nhập bằng Google";
+    pub const READY: &str = "Mở trang đăng nhập của Google trên trình duyệt. VietMail tự nhận địa chỉ Gmail và \
+         cấu hình IMAP/SMTP (XOAUTH2); mật khẩu không đi qua VietMail.";
+    pub const MISSING: &str = "Chưa có ứng dụng Google OAuth. Trong Google Cloud Console › APIs & Services › \
+         Credentials, tạo OAuth client ID loại \"Desktop app\", tải tệp client_secret_….json rồi nhập vào đây.";
+    pub const IMPORT: &str = "Nhập tệp Google OAuth JSON…";
+    pub const PICK_TITLE: &str = "Chọn tệp client_secret_….json của Google";
+    pub const IMPORTED: &str = "Đã nhập ứng dụng Google OAuth: bấm \"Đăng nhập bằng Google\" để tiếp tục.";
+    pub const MANUAL: &str = "Hoặc nhập thủ công:";
+
+    /// Why a Google client file could not be imported.
+    #[must_use]
+    pub fn import_error(e: &ErrorCode) -> String {
+        match e {
+            ErrorCode::InvalidInput { field: InputField::Server } => "Tệp không dùng được: cần tệp \
+                 client_secret_….json của OAuth client loại \"Desktop app\" (có client_id, địa chỉ https://)."
+                .to_owned(),
+            other => format!("Không nhập được tệp Google OAuth: {}", super::error(other)),
+        }
+    }
+}
+
 /// The two `<DSCKS>` signature roles of a Vietnamese e-invoice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InvoiceSigner {

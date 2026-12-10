@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use vietmail_core_types::{AccountId, EmailAddress, ErrorCode, ProviderKind};
 use vietmail_engine::{Command, Query, QueryResult};
 use vietmail_host::seed::Seed;
-use vietmail_host::{EndpointConfig, Host, HostOptions, NewAccount, ServerConfig, TlsMode};
+use vietmail_host::{EndpointConfig, Host, HostOptions, NewAccount, NewOAuthAccount, OAuthConfig, ServerConfig, TlsMode};
 use zeroize::Zeroizing;
 
 pub const USAGE: &str = "\
@@ -24,6 +24,11 @@ vietmail-cli [--data-dir DIR] <command>
               (--jmap https://host/.well-known/jmap | --imap HOST:PORT[:starttls] --smtp HOST:PORT[:starttls]
                [--sieve HOST:PORT])
               The password (or app password) is read from the first line of stdin.
+  account add-oauth --address ADDR --provider PROVIDER [--user USER]
+                    (--jmap URL | --imap HOST:PORT[:starttls] --smtp HOST:PORT[:starttls] [--sieve HOST:PORT])
+                    --client-id ID --auth-endpoint URL --token-endpoint URL --scopes \"SCOPE ...\"
+                    [--redirect-port PORT] [--client-secret-stdin]
+              Opens the system browser. The optional desktop client secret is read from stdin.
   account list
   account remove ACCOUNT_ID [--purge]
   demo seed                  create an offline invoice and read-receipt mailbox in an empty store
@@ -170,7 +175,16 @@ async fn account(host: &Host, args: &[String], input: &mut impl BufRead) -> Resu
                 Ok(s) => s,
                 Err(e) => return Ok(Err(e)),
             };
-            Ok(Ok(json!({"accounts": accounts, "servers": servers})))
+            let oauth = match host.oauth_configs() {
+                Ok(configs) => configs,
+                Err(e) => return Ok(Err(e)),
+            };
+            let value = if oauth.is_empty() {
+                json!({"accounts": accounts, "servers": servers})
+            } else {
+                json!({"accounts": accounts, "servers": servers, "oauth": oauth})
+            };
+            Ok(Ok(value))
         }
         Some("remove") => {
             let purge = args.iter().any(|a| a == "--purge");
@@ -186,11 +200,53 @@ async fn account(host: &Host, args: &[String], input: &mut impl BufRead) -> Resu
             let new = new_account(&mut args, input)?;
             Ok(host.add_account(new).await.map(|r| to_value(&r)))
         }
-        _ => Err(Invalid::new("account add|list|remove")),
+        Some("add-oauth") => {
+            args.remove(0);
+            let new = new_oauth_account(&mut args, input)?;
+            Ok(add_oauth(host, new).await)
+        }
+        _ => Err(Invalid::new("account add|add-oauth|list|remove")),
     }
 }
 
 fn new_account(args: &mut Vec<String>, input: &mut impl BufRead) -> Result<NewAccount, Invalid> {
+    let (address, provider, server) = account_server(args)?;
+    no_extra_args(args)?;
+    let password = read_secret(input, "password")?;
+    Ok(NewAccount { address, provider, server, password })
+}
+
+fn new_oauth_account(args: &mut Vec<String>, input: &mut impl BufRead) -> Result<NewOAuthAccount, Invalid> {
+    let (address, provider, server) = account_server(args)?;
+    let oauth = OAuthConfig {
+        client_id: required_flag(args, "--client-id")?,
+        auth_endpoint: required_flag(args, "--auth-endpoint")?,
+        token_endpoint: required_flag(args, "--token-endpoint")?,
+        scopes: required_flag(args, "--scopes")?.split_whitespace().map(str::to_owned).collect(),
+        redirect_port: take_flag(args, "--redirect-port")?.map(|port| {
+            port.parse::<u16>().ok().filter(|&n| n > 0).ok_or_else(|| Invalid::new("--redirect-port requires a nonzero TCP port"))
+        }).transpose()?,
+    };
+    let secret_flag = args.iter().position(|arg| arg == "--client-secret-stdin");
+    if let Some(index) = secret_flag {
+        args.remove(index);
+    }
+    no_extra_args(args)?;
+    let client_secret = secret_flag.map(|_| read_secret(input, "desktop client secret")).transpose()?;
+    Ok(NewOAuthAccount { address, provider, server, oauth, client_secret })
+}
+
+#[cfg(windows)]
+async fn add_oauth(host: &Host, new: NewOAuthAccount) -> Result<Value, ErrorCode> {
+    host.add_account_oauth(new, &vietmail_platform_win::browser::SystemBrowser).await.map(|record| to_value(&record))
+}
+
+#[cfg(not(windows))]
+async fn add_oauth(_: &Host, _: NewOAuthAccount) -> Result<Value, ErrorCode> {
+    Err(ErrorCode::PlatformFailure { service: vietmail_core_types::PlatformService::Browser })
+}
+
+fn account_server(args: &mut Vec<String>) -> Result<(EmailAddress, ProviderKind, ServerConfig), Invalid> {
     let address = take_flag(args, "--address")?.ok_or_else(|| Invalid::new("--address is required"))?;
     let provider: ProviderKind = serde_json::from_value(Value::String(
         take_flag(args, "--provider")?.ok_or_else(|| Invalid::new("--provider is required"))?,
@@ -206,16 +262,28 @@ fn new_account(args: &mut Vec<String>, input: &mut impl BufRead) -> Result<NewAc
             user,
         },
     };
+    Ok((EmailAddress::new(address), provider, server))
+}
+
+fn required_flag(args: &mut Vec<String>, name: &str) -> Result<String, Invalid> {
+    take_flag(args, name)?.ok_or_else(|| Invalid::new(format!("{name} is required")))
+}
+
+fn no_extra_args(args: &[String]) -> Result<(), Invalid> {
     if let Some(extra) = args.first() {
         return Err(Invalid::new(format!("unexpected argument `{extra}`")));
     }
+    Ok(())
+}
+
+fn read_secret(input: &mut impl BufRead, name: &str) -> Result<Zeroizing<String>, Invalid> {
     let mut line = Zeroizing::new(String::new());
-    input.read_line(&mut line).map_err(|_| Invalid::new("could not read the password from stdin"))?;
-    let password = Zeroizing::new(line.trim_end_matches(['\r', '\n']).to_owned());
-    if password.is_empty() {
-        return Err(Invalid::new("the password is read from the first line of stdin"));
+    input.read_line(&mut line).map_err(|_| Invalid::new(format!("could not read the {name} from stdin")))?;
+    let value = Zeroizing::new(line.trim_end_matches(['\r', '\n']).to_owned());
+    if value.is_empty() {
+        return Err(Invalid::new(format!("the {name} is read from the first line of stdin")));
     }
-    Ok(NewAccount { address: EmailAddress::new(address), provider, server, password })
+    Ok(value)
 }
 
 /// `host:port` or `host:port:starttls` (`:tls` is the default).

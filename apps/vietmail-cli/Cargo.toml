@@ -15,6 +15,9 @@ serde_json.workspace = true
 zeroize.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 
+[target.'cfg(windows)'.dependencies]
+vietmail-platform-win.workspace = true
+
 [dev-dependencies]
 vietmail-net.workspace = true
 vietmail-ports.workspace = true

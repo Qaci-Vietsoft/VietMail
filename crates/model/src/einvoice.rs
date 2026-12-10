@@ -6,6 +6,7 @@
 //! even when empty. At most [`MAX_EINVOICE_BYTES`], [`MAX_DEPTH`] levels and [`MAX_NODES`]
 //! nodes are read.
 
+use base64::Engine as _;
 use roxmltree::{Document, Node, ParsingOptions};
 use vietmail_core_types::{EInvoiceParty, EInvoiceSignatures, EInvoiceSummary, ErrorCode, InputField, LimitKind};
 
@@ -14,6 +15,55 @@ pub const MAX_DEPTH: usize = 32;
 const MAX_NODES: u32 = 200_000;
 /// Longest text kept from one field.
 const MAX_FIELD_CHARS: usize = 400;
+const MAX_CERTIFICATES: usize = 16;
+const MAX_CERTIFICATE_BASE64: usize = 128 * 1024;
+
+/// DER certificates from one XML signature's KeyInfo.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub enum EmbeddedCertificates {
+    #[default]
+    Missing,
+    Malformed,
+    Der(Vec<Vec<u8>>),
+}
+
+/// Certificates in the seller and tax authority signature blocks.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct EInvoiceCertificates {
+    pub seller: EmbeddedCertificates,
+    pub tax_authority: EmbeddedCertificates,
+}
+
+fn certificates(block: Option<Node<'_, '_>>, signer: &str) -> EmbeddedCertificates {
+    let Some(signer) = block.and_then(|node| child(node, signer)) else { return EmbeddedCertificates::Missing };
+    let named = |node: &Node<'_, '_>, name: &str| node.is_element() && node.tag_name().name() == name;
+    let mut signatures = signer.descendants().filter(|n| named(n, "Signature"));
+    let Some(signature) = signatures.next() else { return EmbeddedCertificates::Missing };
+    // A role with ambiguous signatures must not get attributed to an arbitrary certificate.
+    if signatures.next().is_some() {
+        return EmbeddedCertificates::Malformed;
+    }
+    let entries = signature.children().filter(|n| named(n, "KeyInfo"))
+        .flat_map(|n| n.children().filter(|n| named(n, "X509Data")))
+        .flat_map(|n| n.children().filter(|n| named(n, "X509Certificate")));
+    let mut chain = Vec::new();
+    for entry in entries {
+        if chain.len() >= MAX_CERTIFICATES || entry.children().any(|node| node.is_element()) {
+            return EmbeddedCertificates::Malformed;
+        }
+        let base64: Vec<u8> = entry.children().filter(Node::is_text).filter_map(|node| node.text())
+            .flat_map(str::bytes).filter(|byte| !byte.is_ascii_whitespace()).take(MAX_CERTIFICATE_BASE64 + 1).collect();
+        if base64.is_empty() || base64.len() > MAX_CERTIFICATE_BASE64 {
+            return EmbeddedCertificates::Malformed;
+        }
+        let Ok(der) = base64::engine::general_purpose::STANDARD.decode(base64) else {
+            return EmbeddedCertificates::Malformed;
+        };
+        chain.push(der);
+    }
+    if chain.is_empty() { EmbeddedCertificates::Missing } else { EmbeddedCertificates::Der(chain) }
+}
+
 
 fn invalid() -> ErrorCode {
     ErrorCode::InvalidInput { field: InputField::EInvoice }
@@ -71,6 +121,21 @@ fn signatures(invoice: Node<'_, '_>) -> EInvoiceSignatures {
 /// { e_invoice }` for a file that is not UTF-8 XML, declares a DTD, has no `HDon`, or lacks
 /// the series, number, date, seller or total.
 pub fn parse_einvoice(bytes: &[u8]) -> Result<EInvoiceSummary, ErrorCode> {
+    parse(bytes, |_| ()).map(|(summary, ())| summary)
+}
+
+/// Reads an invoice and extracts certificates in the same bounded XML parse.
+///
+/// # Errors
+/// As [`parse_einvoice`]. Invalid certificate encodings are reported per signer.
+pub fn parse_einvoice_with_certificates(bytes: &[u8]) -> Result<(EInvoiceSummary, EInvoiceCertificates), ErrorCode> {
+    parse(bytes, |invoice| {
+        let block = child(invoice, "DSCKS");
+        EInvoiceCertificates { seller: certificates(block, "NBan"), tax_authority: certificates(block, "CQT") }
+    })
+}
+
+fn parse<T>(bytes: &[u8], extract: impl FnOnce(Node<'_, '_>) -> T) -> Result<(EInvoiceSummary, T), ErrorCode> {
     if bytes.len() > MAX_EINVOICE_BYTES {
         return Err(too_big());
     }
@@ -118,7 +183,7 @@ pub fn parse_einvoice(bytes: &[u8]) -> Result<EInvoiceSummary, ErrorCode> {
     if summary.seller.name.is_empty() && summary.seller.tax_code.is_none() {
         return Err(invalid());
     }
-    Ok(summary)
+    Ok((summary, extract(invoice)))
 }
 
 /// One CSV cell: quoted, and a leading `= + - @` neutralised so a spreadsheet never runs it
@@ -230,6 +295,23 @@ mod tests {
         assert!(s.signatures.seller_signed && !s.signatures.well_formed);
         let unsigned = SAMPLE.split("<DSCKS>").next().unwrap_or_default().to_owned() + "</HDon>";
         assert_eq!(parse_einvoice(unsigned.as_bytes()).map(|s| s.signatures), Ok(EInvoiceSignatures::default()));
+    }
+
+    #[test]
+    fn embedded_certs_are_bounded_and_scoped_to_signature_key_info() {
+        let entry = "<KeyInfo><X509Data><X509Certificate> YW\n Jj </X509Certificate></X509Data></KeyInfo>";
+        let xml = SAMPLE.replace("</Signature>", &format!("{entry}</Signature>"));
+        let (summary, certs) = parse_einvoice_with_certificates(xml.as_bytes()).unwrap();
+        assert_eq!(summary, parse_einvoice(SAMPLE.as_bytes()).unwrap());
+        assert_eq!(certs.seller, EmbeddedCertificates::Der(vec![b"abc".to_vec()]));
+        assert_eq!(certs.tax_authority, EmbeddedCertificates::Missing);
+
+        let outside = SAMPLE.replace("</DLHDon>", &format!("{entry}</DLHDon>"));
+        assert_eq!(parse_einvoice_with_certificates(outside.as_bytes()).unwrap().1, EInvoiceCertificates::default());
+        let malformed = xml.replace("YW\n Jj", "YW<Extra/>Jj");
+        assert_eq!(parse_einvoice_with_certificates(malformed.as_bytes()).unwrap().1.seller, EmbeddedCertificates::Malformed);
+        let excessive = xml.replace("YW\n Jj", &"A".repeat(MAX_CERTIFICATE_BASE64 + 1));
+        assert_eq!(parse_einvoice_with_certificates(excessive.as_bytes()).unwrap().1.seller, EmbeddedCertificates::Malformed);
     }
 
     #[test]

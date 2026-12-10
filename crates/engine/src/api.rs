@@ -666,6 +666,37 @@ pub struct EInvoiceView {
     /// `None` when the file is not a readable invoice; `error` says why (a DTD is refused).
     pub summary: Option<EInvoiceSummary>,
     pub error: Option<ErrorCode>,
+    /// Trust checks for certificates embedded in a readable invoice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate_checks: Option<EInvoiceCertificateChecks>,
+}
+
+/// Certificate checks for the two XML signature roles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EInvoiceCertificateChecks {
+    pub seller: EInvoiceCertificateCheck,
+    pub tax_authority: EInvoiceCertificateCheck,
+}
+
+/// The trust result for the embedded certificate chain, independent of XML signature integrity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EInvoiceCertificateCheck {
+    pub status: EInvoiceCertificateStatus,
+    pub signer: Option<vietmail_ports::CertMetadata>,
+    pub revocation_checked: bool,
+}
+
+/// The result of checking an invoice's embedded signing certificate at the current time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EInvoiceCertificateStatus {
+    Missing,
+    Malformed,
+    Valid,
+    Untrusted,
+    Expired,
+    Revoked,
+    Unavailable,
 }
 
 /// The format of an exported table.

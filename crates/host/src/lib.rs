@@ -4,8 +4,7 @@
 //! connects every configured account to its server:
 //! - where each account's server lives is kept in `servers.json` beside the store (host, port,
 //!   TLS mode, user name; never a secret);
-//! - the password lives in the OS secret store under the account's id
-//!   ([`vietmail_ports::SecretKind::Password`]) and is read only to build the backend;
+//! - passwords and OAuth sessions live in the OS secret store under the account's id;
 //! - JMAP accounts get a [`JmapBackend`], the others an [`ImapSmtpBackend`] whose mailbox names
 //!   are resolved through the store.
 //!
@@ -16,6 +15,8 @@
 //! Shared mailboxes are not listed here: the engine mounts them under their parent account.
 #![forbid(unsafe_code)]
 
+pub mod feco;
+mod oauth;
 mod servers;
 mod suite_apps;
 #[cfg(feature = "seed")]
@@ -39,7 +40,9 @@ use vietmail_ports::{Clock, MailBackend, MailStore, SecretKey, SecretKind, Secre
 use zeroize::Zeroizing;
 use vietmail_storage::FileMailStore;
 
-pub use servers::{EndpointConfig, ServerConfig, TlsMode};
+pub use oauth::NewOAuthAccount;
+pub use servers::{EndpointConfig, OAuthConfig, ServerConfig, TlsMode};
+use servers::StoredServer;
 pub use suite_apps::{ProcessSuiteLauncher, SUITE_APPS_FILE};
 
 /// File (beside the store) holding where each account's server lives.
@@ -106,6 +109,9 @@ pub struct Host {
     data_dir: PathBuf,
     /// Accounts that could not be connected at start-up, and why (they stay usable offline).
     attach_errors: Vec<(AccountId, ErrorCode)>,
+    feco_session: Result<Option<feco::FecoSession>, feco::FecoError>,
+    account_changes: tokio::sync::Mutex<()>,
+    oauth_vault_changes: Arc<std::sync::Mutex<()>>,
 }
 
 impl Host {
@@ -178,7 +184,12 @@ impl Host {
             EngineConfig { background, attachment_open_dir: Some(open_dir), ..EngineConfig::default() },
         )?;
         engine.start().await?;
-        let mut host = Self { engine, store, secrets, clock, trust, data_dir, attach_errors: Vec::new() };
+        let feco_session = feco::session_from_launcher(&trust).await;
+        let mut host = Self {
+            engine, store, secrets, clock, trust, data_dir, attach_errors: Vec::new(), feco_session,
+            account_changes: tokio::sync::Mutex::new(()),
+            oauth_vault_changes: Arc::default(),
+        };
         let servers = servers::load(&host.servers_path())?;
         for record in host.store.accounts()? {
             let Some(server) = servers.get(&record.id) else { continue };
@@ -204,6 +215,11 @@ impl Host {
         &self.attach_errors
     }
 
+    /// Launcher identity or the reason an active launcher sign-in could not complete.
+    pub fn feco_session(&self) -> Result<Option<&feco::FecoSession>, &feco::FecoError> {
+        self.feco_session.as_ref().map(Option::as_ref)
+    }
+
     /// Saves the server and the password, then connects: on any failure nothing is kept.
     ///
     /// # Errors
@@ -213,18 +229,23 @@ impl Host {
         server.validate(provider)?;
         let record = AccountRecord::new(address, provider);
         let key = SecretKey { account: record.id, kind: SecretKind::Password };
+        let _changes = self.account_changes.lock().await;
         self.secrets.put(&key, password.as_bytes())?;
+        self.attach_new(record, StoredServer { server, oauth: None }).await
+    }
+
+    async fn attach_new(&self, record: AccountRecord, server: StoredServer) -> Result<AccountRecord, ErrorCode> {
         let added = async {
-            servers::update(&self.servers_path(), |all| {
-                all.insert(record.id, server.clone());
-            })?;
             let backend = self.backend(&record, &server)?;
+            servers::update(&self.servers_path(), |all| {
+                all.insert(record.id, server);
+            })?;
             self.engine.attach_account(record.clone(), backend).await
         }
         .await;
         if added.is_err() {
             // Best effort: the original error is what the user needs to see.
-            let _ = self.secrets.delete_all_for(record.id);
+            let _ = self.forget_account_secrets(record.id);
             let _ = servers::update(&self.servers_path(), |all| {
                 all.remove(&record.id);
             });
@@ -237,7 +258,9 @@ impl Host {
     /// # Errors
     /// The engine's error.
     pub async fn remove_account(&self, account: AccountId, purge_local_data: bool) -> Result<(), ErrorCode> {
+        let _changes = self.account_changes.lock().await;
         self.engine.execute(Command::RemoveAccount { account, purge_local_data }).await?;
+        self.forget_account_secrets(account)?;
         servers::update(&self.servers_path(), |all| {
             all.remove(&account);
         })
@@ -248,35 +271,49 @@ impl Host {
     /// # Errors
     /// An unreadable `servers.json`.
     pub fn servers(&self) -> Result<std::collections::BTreeMap<AccountId, ServerConfig>, ErrorCode> {
-        servers::load(&self.servers_path())
+        Ok(servers::load(&self.servers_path())?.into_iter().map(|(id, config)| (id, config.server)).collect())
+    }
+
+    /// Public OAuth configuration for each OAuth account, without credentials.
+    ///
+    /// # Errors
+    /// An unreadable `servers.json`.
+    pub fn oauth_configs(&self) -> Result<std::collections::BTreeMap<AccountId, OAuthConfig>, ErrorCode> {
+        Ok(servers::load(&self.servers_path())?.into_iter().filter_map(|(id, config)| config.oauth.map(|oauth| (id, oauth))).collect())
     }
 
     fn servers_path(&self) -> PathBuf {
         self.data_dir.join(SERVERS_FILE)
     }
 
-    fn backend(&self, record: &AccountRecord, server: &ServerConfig) -> Result<Arc<dyn MailBackend>, ErrorCode> {
-        let key = SecretKey { account: record.id, kind: SecretKind::Password };
-        let missing = || ErrorCode::AuthRequired { account: record.id };
-        let stored = self.secrets.get(&key)?.ok_or_else(missing)?;
-        let password: SecretString = Zeroizing::new(std::str::from_utf8(&stored).map_err(|_| missing())?.to_owned());
-        Ok(match server {
-            ServerConfig::Jmap { session_url, user } => Arc::new(JmapBackend::new(JmapConfig {
+    fn backend(&self, record: &AccountRecord, server: &StoredServer) -> Result<Arc<dyn MailBackend>, ErrorCode> {
+        let user = server.server.user().to_owned();
+        let credentials = if let Some(config) = &server.oauth {
+            self.oauth_credentials(record.id, user, config)?
+        } else {
+            let key = SecretKey { account: record.id, kind: SecretKind::Password };
+            let missing = || ErrorCode::AuthRequired { account: record.id };
+            let stored = self.secrets.get(&key)?.ok_or_else(missing)?;
+            let password = Zeroizing::new(std::str::from_utf8(&stored).map_err(|_| missing())?.to_owned());
+            Credentials::Password { user, password }
+        };
+        Ok(match &server.server {
+            ServerConfig::Jmap { session_url, .. } => Arc::new(JmapBackend::new(JmapConfig {
                 account: record.id,
                 session_url: session_url.clone(),
-                credentials: Credentials::Password { user: user.clone(), password },
+                credentials,
                 http: HttpClient::new(&self.trust, NETWORK_TIMEOUT)?,
                 clock: Arc::clone(&self.clock),
                 jmap_account: None,
             })),
-            ServerConfig::Imap { imap, smtp, managesieve, user } => Arc::new(ImapSmtpBackend::new(ImapConfig {
+            ServerConfig::Imap { imap, smtp, managesieve, .. } => Arc::new(ImapSmtpBackend::new(ImapConfig {
                 account: record.id,
                 provider: record.provider,
                 address: record.address.clone(),
                 imap: imap.endpoint(),
                 smtp: smtp.endpoint(),
                 managesieve: managesieve.as_ref().map(EndpointConfig::endpoint),
-                credentials: Credentials::Password { user: user.clone(), password },
+                credentials,
                 tls: client_config(&self.trust, &[])?,
                 timeout: NETWORK_TIMEOUT,
                 mailboxes: Arc::new(StoreDirectory { store: Arc::clone(&self.store), account: record.id }),

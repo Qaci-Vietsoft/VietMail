@@ -5640,6 +5640,7 @@ dependencies = [
  "vietmail-engine",
  "vietmail-host",
  "vietmail-net",
+ "vietmail-platform-win",
  "vietmail-ports",
  "zeroize",
 ]
@@ -5695,10 +5696,15 @@ dependencies = [
 name = "vietmail-host"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "rcgen",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-rustls",
+ "url",
  "vietmail-attachment-text",
  "vietmail-core-types",
  "vietmail-engine",
@@ -5760,6 +5766,7 @@ dependencies = [
 name = "vietmail-model"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "proptest",
  "roxmltree",
  "serde",

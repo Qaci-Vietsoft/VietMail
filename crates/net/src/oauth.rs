@@ -26,7 +26,7 @@ const MAX_REQUEST: usize = 16 * 1024;
 const EXPIRY_MARGIN_MS: i64 = 60_000;
 
 /// An authorization server.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OAuthProvider {
     pub authorize_url: String,
     pub token_url: String,
@@ -34,6 +34,17 @@ pub struct OAuthProvider {
     /// Google issues a (non-confidential) secret to desktop clients; Microsoft does not.
     pub client_secret: Option<String>,
     pub scopes: Vec<String>,
+}
+
+impl std::fmt::Debug for OAuthProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthProvider")
+            .field("authorize_url", &self.authorize_url)
+            .field("token_url", &self.token_url)
+            .field("client_id", &self.client_id)
+            .field("scopes", &self.scopes)
+            .finish_non_exhaustive()
+    }
 }
 
 impl OAuthProvider {
@@ -180,7 +191,15 @@ impl LoopbackRedirect {
     /// # Errors
     /// `network_unavailable`.
     pub async fn bind() -> Result<Self, ErrorCode> {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.map_err(|_| ErrorCode::NetworkUnavailable)?;
+        Self::bind_port(0).await
+    }
+
+    /// Binds a registered loopback port, or an ephemeral one when `port` is zero.
+    ///
+    /// # Errors
+    /// `network_unavailable` when the listener cannot bind.
+    pub async fn bind_port(port: u16) -> Result<Self, ErrorCode> {
+        let listener = TcpListener::bind(("127.0.0.1", port)).await.map_err(|_| ErrorCode::NetworkUnavailable)?;
         let port = listener.local_addr().map_err(|_| ErrorCode::NetworkUnavailable)?.port();
         Ok(Self { listener, redirect_uri: format!("http://127.0.0.1:{port}/") })
     }
@@ -247,7 +266,7 @@ async fn read_request_target(sock: &mut tokio::net::TcpStream) -> Option<String>
     }
 }
 
-/// Tokens from the token endpoint. Access tokens stay in RAM only.
+/// Tokens from the token endpoint. Both are wiped when dropped.
 pub struct TokenSet {
     pub access_token: Zeroizing<String>,
     pub refresh_token: Option<Zeroizing<String>>,
@@ -319,10 +338,21 @@ pub async fn exchange_code(
 /// Called with a rotated refresh token so it can be persisted (secret store).
 pub type RotationHook = Arc<dyn Fn(&str) -> Result<(), ErrorCode> + Send + Sync>;
 
+/// Persists the new access token, its expiry, and the current refresh token together.
+pub type TokenUpdateHook = Arc<dyn Fn(&str, UtcTimestamp, &str) -> Result<(), ErrorCode> + Send + Sync>;
+
+/// Expiry of an OAuth token reply, relative to when it was requested.
+#[must_use]
+pub fn token_expiry(now: UtcTimestamp, expires_in_secs: Option<u64>) -> UtcTimestamp {
+    let ttl = i64::try_from(expires_in_secs.unwrap_or(3600)).unwrap_or(i64::MAX);
+    now.saturating_add_millis(ttl.saturating_mul(1000))
+}
+
 struct TokenState {
     refresh: Zeroizing<String>,
     access: Option<(Zeroizing<String>, UtcTimestamp)>,
     revoked: bool,
+    needs_persistence: bool,
 }
 
 /// Keeps an access token fresh using the refresh token, transparently. Once the provider
@@ -333,6 +363,7 @@ pub struct RefreshingTokens {
     account: AccountId,
     clock: Arc<dyn Clock>,
     on_rotate: Option<RotationHook>,
+    on_update: Option<TokenUpdateHook>,
     state: Mutex<TokenState>,
 }
 
@@ -352,15 +383,28 @@ impl RefreshingTokens {
             account,
             clock,
             on_rotate,
-            state: Mutex::new(TokenState { refresh: refresh_token, access: None, revoked: false }),
+            on_update: None,
+            state: Mutex::new(TokenState { refresh: refresh_token, access: None, revoked: false, needs_persistence: false }),
         }
+    }
+
+    /// Supplies the cached access token and a hook for saving each refreshed grant.
+    #[must_use]
+    pub fn with_persistence(
+        mut self,
+        access: Zeroizing<String>,
+        expires_at: UtcTimestamp,
+        on_update: TokenUpdateHook,
+    ) -> Self {
+        self.state.get_mut().access = Some((access, expires_at));
+        self.on_update = Some(on_update);
+        self
     }
 
     /// Seeds the current access token (right after the sign-in exchange).
     pub async fn seed(&self, tokens: &TokenSet) {
         let mut st = self.state.lock().await;
-        let ttl = tokens.expires_in_secs.unwrap_or(3600);
-        let exp = self.clock.now_utc().saturating_add_millis(i64::try_from(ttl).unwrap_or(i64::MAX / 2_000).saturating_mul(1000));
+        let exp = token_expiry(self.clock.now_utc(), tokens.expires_in_secs);
         st.access = Some((tokens.access_token.clone(), exp));
     }
 }
@@ -371,6 +415,12 @@ impl TokenSource for RefreshingTokens {
         let mut st = self.state.lock().await;
         if st.revoked {
             return Err(ErrorCode::AuthRequired { account: self.account });
+        }
+        if st.needs_persistence
+            && let (Some(hook), Some((access, expires_at))) = (&self.on_update, &st.access)
+        {
+            hook(access, *expires_at, &st.refresh)?;
+            st.needs_persistence = false;
         }
         let now = self.clock.now_utc();
         if let Some((tok, exp)) = &st.access
@@ -393,17 +443,23 @@ impl TokenSource for RefreshingTokens {
             }
             Err(e) => return Err(e),
         };
-        if let Some(new_refresh) = &tokens.refresh_token
+        let exp = token_expiry(now, tokens.expires_in_secs);
+        if let Some(new_refresh) = tokens.refresh_token.filter(|token| !token.is_empty())
             && new_refresh.as_str() != st.refresh.as_str()
         {
             if let Some(hook) = &self.on_rotate {
-                hook(new_refresh)?;
+                hook(&new_refresh)?;
             }
-            st.refresh = new_refresh.clone();
+            st.refresh = new_refresh;
         }
-        let ttl = i64::try_from(tokens.expires_in_secs.unwrap_or(3600)).unwrap_or(3600);
-        let exp = now.saturating_add_millis(ttl.saturating_mul(1000));
         st.access = Some((tokens.access_token.clone(), exp));
+        if let Some(hook) = &self.on_update {
+            // Keep a rotated token in RAM if the vault is temporarily unavailable. Retrying
+            // persistence must not send the already-consumed refresh token a second time.
+            st.needs_persistence = true;
+            hook(&tokens.access_token, exp, &st.refresh)?;
+            st.needs_persistence = false;
+        }
         Ok(tokens.access_token)
     }
 }

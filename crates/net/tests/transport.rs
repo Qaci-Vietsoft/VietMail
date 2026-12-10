@@ -18,7 +18,7 @@ use vietmail_net::smtp_client::SmtpClient;
 use vietmail_net::stream::{Endpoint, Security};
 use vietmail_net::tls::client_config;
 use vietmail_ports::{
-    ChangesOutcome, ChangesRequest, MailBackend, SubmitPhase, SubmitRequest, SyncCursor, SyncScope, SystemClock,
+    ChangesOutcome, ChangesRequest, Clock, MailBackend, SubmitPhase, SubmitRequest, SyncCursor, SyncScope, SystemClock,
 };
 use zeroize::Zeroizing;
 
@@ -450,7 +450,6 @@ async fn providers_that_save_sent_mail_themselves_get_no_appended_copy() {
 /// root, read-only where the server grants only `lrs`, absent from the user's own folders.
 #[tokio::test]
 async fn imap_namespace_shares_become_their_own_read_only_accounts() {
-    use vietmail_ports::MailBackend;
     let pki = Pki::new();
     let acceptor = pki.acceptor(&[]);
     let (listener, port) = listen().await;
@@ -481,7 +480,24 @@ async fn imap_namespace_shares_become_their_own_read_only_accounts() {
             tokio::spawn(async move { serve_imap(&mut tls, &rules, &Transcript::default()).await });
         }
     });
-    let main = backend(&pki, port, MailboxId::new());
+    let (smtp_listener, smtp_port) = listen().await;
+    let smtp_tls = pki.acceptor(&[]);
+    let smtp_wire = Transcript::default();
+    let log = smtp_wire.clone();
+    let smtp_task = tokio::spawn(async move {
+        // One capability probe, then one authenticated submission.
+        for _ in 0..2 {
+            let (tcp, _) = smtp_listener.accept().await.unwrap();
+            let mut tls = smtp_tls.accept(tcp).await.unwrap();
+            write(&mut tls, "220 stand-in ESMTP\r\n").await;
+            serve_smtp(&mut tls, "250-smtp\r\n250-AUTH PLAIN\r\n250 FUTURERELEASE 86400 2099-01-01T00:00:00Z\r\n",
+                "235 authenticated\r\n", &log).await.unwrap();
+        }
+    });
+    let main = backend_with(&pki, port, smtp_port, MailboxId::new(), ProviderKind::Outlook);
+    let caps = main.capabilities().await.unwrap();
+    assert!(caps.sharing);
+    assert_eq!(caps.delayed_send.unwrap().max_seconds, 86400);
     let own: Vec<String> = main.list_mailboxes().await.unwrap().into_iter().map(|m| m.name).collect();
     assert_eq!(own, ["INBOX", "Sent"]);
     let shared = main.shared_accounts().await.unwrap();
@@ -493,4 +509,18 @@ async fn imap_namespace_shares_become_their_own_read_only_accounts() {
     let shown: Vec<_> = boxes.iter().map(|m| (m.name.as_str(), m.role)).collect();
     assert_eq!(shown, [("INBOX", Some(vietmail_core_types::MailboxRole::Inbox)), ("Đã xử lý", None)]);
     assert!(boxes.iter().all(|m| !m.rights.may_remove_items && !m.rights.may_add_items && m.rights.may_read_items));
+    let at = SystemClock::new().now_utc().saturating_add_millis(3_600_000);
+    let sent = main.submit(&SubmitRequest {
+        raw: b"Subject: later\r\n\r\nHold this message\r\n".to_vec(),
+        envelope_from: EmailAddress::new("me@company.example"),
+        recipients: vec![EmailAddress::new("you@company.example")],
+        send_at: Some(at),
+        identity_id: None,
+    }).await.unwrap();
+    assert!(sent.scheduled_on_server && sent.submission_id.is_none());
+    smtp_task.await.unwrap();
+    let smtp = smtp_wire.text();
+    assert_eq!(smtp.matches("AUTH PLAIN").count(), 1, "{smtp}");
+    assert!(smtp.contains(&format!("MAIL FROM:<me@company.example> HOLDUNTIL={}\r\n", at.to_rfc3339())), "{smtp}");
+    assert!(smtp.contains("Hold this message"));
 }

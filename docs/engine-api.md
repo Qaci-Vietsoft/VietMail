@@ -43,7 +43,7 @@ storage · net · platform-win  (nối bởi composition root: crates/host)
 
 ## 3. Command (thay đổi trạng thái)
 
-Thao tác trên thư được ghi cục bộ trước và đưa vào hàng đợi `pending-ops` (idempotent), nên dùng được khi offline; thư mục và bộ lọc cần mạng.
+Thao tác trên thư được ghi cục bộ trước và đưa vào hàng đợi `pending-ops` (idempotent), nên dùng được khi offline; thư mục và bộ lọc cần mạng với tài khoản đã gắn máy chủ. Tài khoản chưa gắn máy chủ (hộp thư mẫu ngoại tuyến) tạo / đổi tên / chuyển / xóa thư mục và lưu mẫu (`save_template`, tạo thư mục `Templates` cục bộ) ngay trên máy; thư mục chỉ có cục bộ (không có tham chiếu máy chủ) luôn được sửa cục bộ và không bị đồng bộ xóa. Thư mục hệ thống vẫn bị từ chối (`system_folder_protected`), tên trùng cùng cấp trả `invalid_input {mailbox}`. Mẫu không mang chữ ký: thư tạo từ mẫu nhận chữ ký của tài khoản gửi như thư mới.
 
 | Nhóm | Command | Kết quả |
 |---|---|---|

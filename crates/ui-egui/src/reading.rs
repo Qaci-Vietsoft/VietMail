@@ -182,10 +182,39 @@ pub struct ReadContext {
     pub matched_files: Vec<String>,
     /// The AI assistant's last answer about this message.
     pub ai: Option<AiPanel>,
+    /// The message is in Thư rác: remote images stay blocked whatever the sender.
+    pub in_junk: bool,
+}
+
+/// What the blocked-images banner offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageControls {
+    /// "Luôn hiện ảnh từ người gửi này" is offered.
+    pub allow_sender: bool,
+    /// Why images cannot be allowed here.
+    pub note: Option<&'static str>,
+}
+
+/// Junk isolation wins over a sender exception, and decrypted mail never loads remote content:
+/// neither offers to allow the sender's images.
+#[must_use]
+pub fn image_controls(in_junk: bool, decrypted: bool) -> ImageControls {
+    if in_junk {
+        ImageControls { allow_sender: false, note: Some(texts::JUNK_IMAGES_BLOCKED) }
+    } else {
+        ImageControls { allow_sender: !decrypted, note: None }
+    }
 }
 
 const DANGER: Color32 = Color32::from_rgb(190, 40, 40);
 const CAUTION: Color32 = Color32::from_rgb(180, 110, 0);
+const TRUSTED: Color32 = Color32::from_rgb(30, 120, 60);
+
+/// A status colour readable on the current theme: on a dark background it is lightened, so
+/// red / amber / green text stays easy to scan.
+pub(crate) fn readable(ui: &Ui, color: Color32) -> Color32 {
+    if ui.visuals().dark_mode { color.lerp_to_gamma(Color32::WHITE, 0.45) } else { color }
+}
 
 /// Draws one message; returns the user's request, with the message it concerns.
 pub fn message(
@@ -205,7 +234,7 @@ pub fn message(
             ui.label("📌");
         }
         if summary.flagged {
-            ui.colored_label(DANGER, "⚑");
+            ui.colored_label(readable(ui, DANGER), "⚑");
         }
     });
     if !summary.to.is_empty() {
@@ -369,7 +398,7 @@ pub fn message(
             ui.spinner();
         }
         Some(Err(e)) => {
-            ui.colored_label(DANGER, e);
+            ui.colored_label(readable(ui, DANGER), e);
         }
         Some(Ok(view)) => {
             security_band(ui, &SecurityBand::of(view));
@@ -378,9 +407,14 @@ pub fn message(
             }
             let blocked = count_blocked_images(&view.blocks);
             if blocked > 0 {
+                let controls = image_controls(context.in_junk, view.decrypted);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(format!("🛡 Đã chặn {blocked} ảnh từ Internet để bảo vệ quyền riêng tư.")).color(CAUTION));
-                    if !view.decrypted && ui.small_button("Luôn hiện ảnh từ người gửi này").clicked() {
+                    let caution = readable(ui, CAUTION);
+                    ui.label(RichText::new(format!("🛡 Đã chặn {blocked} ảnh từ Internet để bảo vệ quyền riêng tư.")).color(caution));
+                    if let Some(note) = controls.note {
+                        ui.label(RichText::new(note).color(caution));
+                    }
+                    if controls.allow_sender && ui.small_button("Luôn hiện ảnh từ người gửi này").clicked() {
                         ask(ReadIntent::AllowImages { sender: summary.from_addr.clone() });
                     }
                 });
@@ -404,7 +438,7 @@ pub fn message(
                 ui.horizontal_wrapped(|ui| {
                     ui.label(format!("Người gửi yêu cầu xác nhận đã đọc (gửi tới {}).", req.to.addr));
                     if req.differs_from_sender {
-                        ui.colored_label(Color32::from_rgb(190, 40, 40), "Địa chỉ này không phải người gửi.");
+                        ui.colored_label(readable(ui, DANGER), "Địa chỉ này không phải người gửi.");
                     }
                     if ui.small_button("Gửi xác nhận").clicked() {
                         ask(ReadIntent::ReadReceipt { send: true });
@@ -433,7 +467,7 @@ pub fn message(
                     for name in &view.attachments {
                         match dangerous_extension(name.as_str()) {
                             Some(ext) => {
-                                ui.colored_label(DANGER, format!("⛔ {name}"))
+                                ui.colored_label(readable(ui, DANGER), format!("⛔ {name}"))
                                     .on_hover_text(format!("Tệp .{ext} bị chặn: không mở trực tiếp từ email."));
                             }
                             None => {
@@ -600,7 +634,7 @@ fn file_row(ui: &mut Ui, file: &AttachmentView, ask: &mut impl FnMut(ReadIntent)
         let size = format!("{} KB", file.size.div_ceil(1024));
         match &file.blocked {
             Some(reason) => {
-                ui.colored_label(DANGER, format!("⛔ {} ({size})", file.name))
+                ui.colored_label(readable(ui, DANGER), format!("⛔ {} ({size})", file.name))
                     .on_hover_text(format!("Không mở trực tiếp: {}.", texts::block_reason(reason)));
             }
             None => {
@@ -661,26 +695,30 @@ impl SecurityBand {
     }
 }
 
-fn level_color(level: BandLevel) -> Color32 {
-    match level {
-        BandLevel::Danger => DANGER,
-        BandLevel::Caution => CAUTION,
-        BandLevel::Trusted => Color32::from_rgb(30, 120, 60),
-    }
+fn level_color(ui: &Ui, level: BandLevel) -> Color32 {
+    readable(
+        ui,
+        match level {
+            BandLevel::Danger => DANGER,
+            BandLevel::Caution => CAUTION,
+            BandLevel::Trusted => TRUSTED,
+        },
+    )
 }
 
 fn security_band(ui: &mut Ui, band: &SecurityBand) {
     if band.lines.is_empty() {
         return;
     }
-    let color = level_color(band.level);
+    let color = level_color(ui, band.level);
     let title = match band.level {
         BandLevel::Danger => "⛔ Cảnh báo bảo mật",
         BandLevel::Caution => "⚠ Lưu ý",
         BandLevel::Trusted => "🛡 Bảo mật",
     };
+    let fill = if ui.visuals().dark_mode { color.gamma_multiply(0.18) } else { color.gamma_multiply(0.12) };
     egui::Frame::new()
-        .fill(color.gamma_multiply(0.12))
+        .fill(fill)
         .stroke(egui::Stroke::new(1.5, color))
         .inner_margin(6.0)
         .corner_radius(4.0)
@@ -688,7 +726,8 @@ fn security_band(ui: &mut Ui, band: &SecurityBand) {
             ui.set_width(ui.available_width());
             ui.label(RichText::new(title).color(color).strong());
             for (level, text) in &band.lines {
-                ui.add(egui::Label::new(RichText::new(format!("• {text}")).color(level_color(*level))).wrap());
+                let line = level_color(ui, *level);
+                ui.add(egui::Label::new(RichText::new(format!("• {text}")).color(line)).wrap());
             }
         });
     ui.add_space(3.0);
@@ -742,20 +781,7 @@ fn draw_block(ui: &mut Ui, block: &DisplayBlock) -> Option<String> {
         DisplayBlock::Preformatted { text } => {
             ui.label(RichText::new(text).monospace());
         }
-        DisplayBlock::Table { rows } => {
-            egui::Grid::new(ui.next_auto_id()).striped(true).show(ui, |ui| {
-                for row in rows {
-                    for cell in row {
-                        ui.vertical(|ui| {
-                            for b in cell {
-                                clicked = clicked.take().or_else(|| draw_block(ui, b));
-                            }
-                        });
-                    }
-                    ui.end_row();
-                }
-            });
-        }
+        DisplayBlock::Table { rows } => clicked = table(ui, rows),
         DisplayBlock::Image(img) => {
             let alt = img.alt.clone().unwrap_or_else(|| "ảnh".into());
             let text = match (&img.source, img.state) {
@@ -777,6 +803,105 @@ fn draw_block(ui: &mut Ui, block: &DisplayBlock) -> Option<String> {
         }
         _ => {}
     }
+    clicked
+}
+
+/// Inner padding of a table cell.
+const CELL_PAD: f32 = 6.0;
+/// Rough width of a character of body text, to size columns from their content.
+const CHAR_WIDTH: f32 = 8.0;
+
+/// The longest line of a cell, in characters.
+fn cell_chars(blocks: &[DisplayBlock]) -> usize {
+    blocks
+        .iter()
+        .map(|b| match b {
+            DisplayBlock::Paragraph { inlines } | DisplayBlock::Heading { inlines, .. } => {
+                let mut longest = 0;
+                let mut line = 0;
+                for inline in inlines {
+                    match inline {
+                        Inline::Text { text, .. } | Inline::Link { text, .. } => line += text.chars().count(),
+                        _ => {
+                            longest = longest.max(line);
+                            line = 0;
+                        }
+                    }
+                }
+                longest.max(line)
+            }
+            DisplayBlock::Preformatted { text } => text.lines().map(|l| l.chars().count()).max().unwrap_or(0),
+            DisplayBlock::Quote { blocks } => cell_chars(blocks),
+            DisplayBlock::List { items, .. } => items.iter().map(|i| cell_chars(&i.blocks) + 2).max().unwrap_or(0),
+            DisplayBlock::Table { rows } => rows.iter().map(|r| r.iter().map(|c| cell_chars(c)).sum::<usize>()).max().unwrap_or(0),
+            _ => 8,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Column widths: each column wants its longest cell (bounded, so one long cell does not
+/// starve the others); together they take at most `available`, shared in proportion.
+#[must_use]
+pub(crate) fn column_widths(wanted_chars: &[usize], available: f32) -> Vec<f32> {
+    let wants: Vec<f32> =
+        wanted_chars.iter().map(|&c| f32::from(u16::try_from(c.clamp(4, 60)).unwrap_or(60)) * CHAR_WIDTH + 2.0 * CELL_PAD).collect();
+    let natural: f32 = wants.iter().sum();
+    if natural <= 0.0 {
+        return Vec::new();
+    }
+    // A little more than the content needs, within the pane.
+    let total = (natural * 1.25).min(available.max(120.0));
+    let min = (4.0 * CHAR_WIDTH + 2.0 * CELL_PAD).min(total / f32::from(u16::try_from(wants.len()).unwrap_or(u16::MAX)));
+    wants.iter().map(|w| (w / natural * total).max(min)).collect()
+}
+
+/// A table across the reading pane: columns sized from their content, padded cells, a light
+/// grid and alternate row shading; returns a clicked link.
+fn table(ui: &mut Ui, rows: &[Vec<Vec<DisplayBlock>>]) -> Option<String> {
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if columns == 0 {
+        return None;
+    }
+    let wanted: Vec<usize> =
+        (0..columns).map(|c| rows.iter().filter_map(|r| r.get(c)).map(|cell| cell_chars(cell)).max().unwrap_or(0)).collect();
+    let widths = column_widths(&wanted, ui.available_width() - 2.0);
+    let stroke = egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color);
+    let stripe = ui.visuals().faint_bg_color;
+    let mut clicked = None;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+        for (r, row) in rows.iter().enumerate() {
+            let background = ui.painter().add(egui::Shape::Noop);
+            let left = ui.cursor().min.x;
+            let row_rect = ui
+                .horizontal_top(|ui| {
+                    for (c, width) in widths.iter().enumerate() {
+                        let layout = egui::Layout::top_down(egui::Align::Min);
+                        ui.allocate_ui_with_layout(egui::vec2(*width, 0.0), layout, |ui| {
+                            egui::Frame::new().inner_margin(CELL_PAD).show(ui, |ui| {
+                                ui.set_width(width - 2.0 * CELL_PAD);
+                                for b in row.get(c).into_iter().flatten() {
+                                    clicked = clicked.take().or_else(|| draw_block(ui, b));
+                                }
+                            });
+                        });
+                    }
+                })
+                .response
+                .rect;
+            if r % 2 == 0 {
+                ui.painter().set(background, egui::Shape::rect_filled(row_rect, 0.0, stripe));
+            }
+            let mut x = left;
+            for width in &widths {
+                let cell = egui::Rect::from_min_size(egui::pos2(x, row_rect.top()), egui::vec2(*width, row_rect.height()));
+                ui.painter().rect_stroke(cell, 0.0, stroke, egui::StrokeKind::Inside);
+                x += width;
+            }
+        }
+    });
+    ui.add_space(4.0);
     clicked
 }
 
@@ -855,6 +980,30 @@ mod tests {
             invitation: None,
             read_receipt: None,
         }
+    }
+
+    #[test]
+    fn junk_never_offers_to_allow_a_senders_images() {
+        let junk = image_controls(true, false);
+        assert!(!junk.allow_sender);
+        assert!(junk.note.is_some_and(|n| n.contains("Thư rác")), "{junk:?}");
+        assert!(!image_controls(true, true).allow_sender);
+        assert_eq!(image_controls(false, false), ImageControls { allow_sender: true, note: None });
+        assert!(!image_controls(false, true).allow_sender, "decrypted mail never loads remote content");
+    }
+
+    #[test]
+    fn table_columns_share_the_pane_in_proportion_to_their_content() {
+        // Two phrases that used to wrap word by word: each column gets room for its text.
+        let widths = column_widths(&["Yêu cầu mật khẩu".chars().count(), "Tệp nén có mật khẩu, gửi mật khẩu qua kênh khác".chars().count()], 1200.0);
+        assert_eq!(widths.len(), 2);
+        assert!(widths[0] >= 16.0 * CHAR_WIDTH, "{widths:?}");
+        assert!(widths[1] > widths[0]);
+        assert!(widths.iter().sum::<f32>() <= 1200.0 + 0.5);
+        // A narrow pane shrinks the columns proportionally but never below a readable minimum.
+        let narrow = column_widths(&[60, 60, 60], 300.0);
+        assert!(narrow.iter().all(|w| *w >= 99.0), "{narrow:?}");
+        assert!(column_widths(&[], 500.0).is_empty());
     }
 
     #[test]

@@ -16,7 +16,7 @@ use vietmail_core_types::{
     OutboxState, UtcTimestamp,
 };
 use vietmail_engine::{
-    AccountStatus, AccountView, AttachmentView, CalendarSync, Command, CommandResult, DraftKind, MailboxView, MessageView,
+    AccountStatus, AccountView, AttachmentView, Command, CommandResult, DraftKind, MailboxView, MessageView,
     Query, QueryResult, ReportKind, ReviewResolution, SendSchedule, SnoozedView, TemplateInfo, ThreadSort, ThreadView,
 };
 use vietmail_host::Host;
@@ -135,6 +135,38 @@ struct Toast {
     undo: Option<(AccountId, OutboxItemId)>,
 }
 
+/// Toasts shown at once (the newest; one offering "Hoàn tác" is always among them).
+const MAX_TOASTS: usize = 4;
+
+/// Narrowest the folder sidebar gets.
+const SIDEBAR_MIN_WIDTH: f32 = 220.0;
+
+/// A toast's width: at most 420 points, and always inside the window.
+fn toast_width(screen_width: f32) -> f32 {
+    (screen_width - 24.0).clamp(160.0, 420.0)
+}
+
+/// Indexes of the toasts to draw, oldest first: undo toasts, then the newest others, at most
+/// [`MAX_TOASTS`] in all.
+fn visible_toasts(toasts: &[Toast]) -> Vec<usize> {
+    let undo: Vec<usize> = toasts.iter().enumerate().filter(|(_, t)| t.undo.is_some()).map(|(i, _)| i).collect();
+    let room = MAX_TOASTS.saturating_sub(undo.len());
+    let others: Vec<usize> = toasts.iter().enumerate().filter(|(_, t)| t.undo.is_none()).map(|(i, _)| i).collect();
+    let mut shown: Vec<usize> = undo.into_iter().chain(others.iter().skip(others.len().saturating_sub(room)).copied()).collect();
+    shown.sort_unstable();
+    shown
+}
+
+/// Dark theme text a step brighter, so read messages, secondary text and warnings stay easy to
+/// scan on the dark background.
+fn tune_dark_contrast(ctx: &egui::Context) {
+    ctx.style_mut_of(egui::Theme::Dark, |style| {
+        style.visuals.widgets.noninteractive.fg_stroke.color = Color32::from_gray(205);
+        style.visuals.widgets.inactive.fg_stroke.color = Color32::from_gray(215);
+        style.visuals.weak_text_color = Some(Color32::from_gray(160));
+    });
+}
+
 /// The application state.
 pub struct DesktopApp {
     bridge: Bridge<Tag>,
@@ -193,6 +225,7 @@ impl DesktopApp {
     #[must_use]
     pub fn new(cc: &eframe::CreationContext<'_>, runtime: Arc<tokio::runtime::Runtime>, host: Arc<Host>, notes: Vec<String>) -> Self {
         install_fonts(&cc.egui_ctx);
+        tune_dark_contrast(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
         let bridge = Bridge::new(runtime, host, Arc::new(move || ctx.request_repaint()));
         let mut app = Self {
@@ -437,13 +470,8 @@ impl DesktopApp {
                 self.files.insert(id, attachments);
             }
             (Tag::Answered(id), Done::Command(CommandResult::InvitationAnswered { calendar, .. })) => {
-                let (text, error) = match calendar {
-                    CalendarSync::Synced => ("Đã gửi phản hồi và cập nhật VietCalendar.".to_owned(), false),
-                    CalendarSync::Missing => ("Đã gửi phản hồi. Máy chưa có VietCalendar nên lịch chưa được cập nhật.".to_owned(), false),
-                    CalendarSync::Failed { error } => {
-                        (format!("Đã gửi phản hồi, nhưng VietCalendar báo lỗi: {}", texts::error(&error)), true)
-                    }
-                };
+                // The reply waits in Hộp thư đi: it is queued here, not sent yet.
+                let (text, error) = texts::rsvp_queued(&calendar);
                 self.toast(text, error);
                 if let Some(account) = self.account {
                     self.command(Tag::Read(id), Command::ReadMessage { account, message: id });
@@ -1016,6 +1044,7 @@ impl DesktopApp {
             invoices: self.invoices.get(&record.id).cloned().unwrap_or_default(),
             matched_files: if self.hits.is_some() { self.matched_files.get(&record.id).cloned().unwrap_or_default() } else { Vec::new() },
             ai: self.ai.get(&record.id).cloned(),
+            in_junk: self.mailboxes.iter().any(|m| m.record.role == Some(MailboxRole::Junk) && record.mailboxes.contains(&m.record.id)),
         }
     }
 
@@ -1256,6 +1285,8 @@ impl DesktopApp {
         let mut pick_mailbox = None;
         let mut folder_action = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
+            // Long names end in "…" (full text on hover) instead of breaking over many lines.
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
             for a in &self.accounts {
                 let selected = self.account == Some(a.record.id);
                 let status = match a.status {
@@ -1264,7 +1295,7 @@ impl DesktopApp {
                     AccountStatus::Offline => " (ngoại tuyến)",
                 };
                 let label = format!("👤 {}{status}", a.record.address.addr);
-                if ui.selectable_label(selected, RichText::new(label).strong()).clicked() {
+                if ui.selectable_label(selected, RichText::new(label).strong()).on_hover_text(&a.record.address.addr).clicked() {
                     pick_account = Some(a.record.id);
                 }
                 if !selected {
@@ -1599,12 +1630,22 @@ impl DesktopApp {
         }
         ctx.request_repaint_after(Duration::from_millis(500));
         let mut undo = None;
-        egui::Area::new(egui::Id::unique("toasts")).anchor(egui::Align2::RIGHT_BOTTOM, [-12.0, -12.0]).show(ctx, |ui| {
-            for t in &self.toasts {
+        // Inside the window whatever its size: wrapped to a bounded width, the newest few only.
+        let screen = ctx.content_rect();
+        let width = toast_width(screen.width());
+        let shown = visible_toasts(&self.toasts);
+        egui::Area::new(egui::Id::unique("toasts"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::RIGHT_BOTTOM, [-12.0, -12.0])
+            .constrain_to(screen.shrink(8.0))
+            .show(ctx, |ui| {
+            ui.set_max_width(width);
+            for t in shown.iter().filter_map(|&i| self.toasts.get(i)) {
                 let color = if t.error { Color32::from_rgb(170, 40, 40) } else { Color32::from_rgb(40, 40, 48) };
                 egui::Frame::new().fill(color).corner_radius(6.0).inner_margin(10.0).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&t.text).color(Color32::WHITE));
+                    ui.set_max_width(width - 20.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(egui::Label::new(RichText::new(&t.text).color(Color32::WHITE)).wrap());
                         if let Some(u) = t.undo
                             && ui.button(format!("Hoàn tác ({}s)", t.until.saturating_duration_since(now).as_secs() + 1)).clicked()
                         {
@@ -1642,7 +1683,8 @@ impl eframe::App for DesktopApp {
                 .frame(egui::Frame::default().fill(Color32::from_rgb(170, 30, 30)).inner_margin(6.0))
                 .show(ui, |ui| self.forwarding_banner(ui));
         }
-        egui::Panel::left("folders").resizable(true).default_size(240.0).show(ui, |ui| self.folders(ui));
+        // Wide enough for an address and "Lưu trữ" / "Thư nháp" with their counts on one line.
+        egui::Panel::left("folders").resizable(true).default_size(270.0).min_size(SIDEBAR_MIN_WIDTH).show(ui, |ui| self.folders(ui));
         match self.pane {
             Pane::Right => {
                 egui::Panel::left("list").resizable(true).default_size(380.0).show(ui, |ui| self.list(ui));

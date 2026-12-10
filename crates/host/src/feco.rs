@@ -184,10 +184,44 @@ fn decode<T: serde::de::DeserializeOwned>(response: &HttpResponse, launch: bool)
 /// # Errors
 /// Configuration, exchange, or identity errors as described by [`FecoError`].
 pub async fn session_from_launcher(trust: &TrustAnchors) -> Result<Option<FecoSession>, FecoError> {
-    let config = FecoLaunchEnv::from_vars(|key| std::env::var_os(key))?;
-    match config {
+    session_from_vars(|key| std::env::var_os(key), trust).await
+}
+
+/// Like [`session_from_launcher`], with the launcher variables read through `read`.
+///
+/// # Errors
+/// Configuration, exchange, or identity errors as described by [`FecoError`].
+pub async fn session_from_vars(
+    read: impl Fn(&str) -> Option<OsString>,
+    trust: &TrustAnchors,
+) -> Result<Option<FecoSession>, FecoError> {
+    match FecoLaunchEnv::from_vars(read)? {
         Some(config) => exchange_launch_code(config, trust).await.map(Some),
         None => Ok(None),
+    }
+}
+
+/// Where the launcher sign-in stands, as an owned snapshot a UI can keep.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FecoSessionStatus {
+    /// The host opened without the sign-in and `Host::connect_feco` has not finished yet.
+    Pending,
+    /// No launch code: VietMail runs standalone.
+    Standalone,
+    SignedIn(FecoIdentity),
+    /// Launched by V-Launcher but the sign-in failed: VietMail runs standalone.
+    Failed(FecoError),
+}
+
+impl FecoSessionStatus {
+    /// The snapshot of a settled sign-in.
+    #[must_use]
+    pub fn of(result: &Result<Option<FecoSession>, FecoError>) -> Self {
+        match result {
+            Ok(Some(session)) => Self::SignedIn(session.identity.clone()),
+            Ok(None) => Self::Standalone,
+            Err(e) => Self::Failed(e.clone()),
+        }
     }
 }
 

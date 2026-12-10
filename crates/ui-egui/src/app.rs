@@ -49,7 +49,11 @@ pub enum Tag {
     Accounts,
     Mailboxes(AccountId),
     Threads(AccountId, MailboxId),
+    /// The account's conversations carrying the label of this display name.
+    LabelThreads(AccountId, String),
     Records(AccountId, MailboxId),
+    /// One message's record (a label view spans folders whose records were not listed).
+    Record(AccountId),
     Read(MessageId),
     Search(u64),
     Outbox(AccountId),
@@ -94,6 +98,8 @@ pub enum Tag {
         note: String,
     },
     AccountRemoved,
+    /// The settled V-Launcher sign-in.
+    Veco,
     LabelNames(AccountId),
     /// The account's own templates (`Templates` folder).
     UserTemplates(AccountId),
@@ -216,7 +222,7 @@ pub struct DesktopApp {
     account_form: Option<AccountForm>,
     /// The browser sign-in of the add-account form, while it waits ("Hủy" aborts it).
     oauth_job: Option<tokio::task::AbortHandle>,
-    /// The V-Launcher (V-Eco) session, settled by the host before the window got it.
+    /// The V-Launcher (V-Eco) session: the launch state until `Host::connect_feco` settles it.
     veco: VecoState,
     settings: Option<Settings>,
     folder_dialog: Option<FolderDialog>,
@@ -236,8 +242,9 @@ pub struct DesktopApp {
     data_dir: PathBuf,
     /// The preferences last written to (or read from) `ui-prefs.json`.
     saved_prefs: Prefs,
-    /// Only conversations with this label keyword are listed.
-    label_filter: Option<String>,
+    /// The open label as (keyword, display name): the list then shows its conversations across
+    /// the account ([`Query::ThreadsByLabel`]) instead of the open folder's.
+    label: Option<(String, String)>,
     /// The quick reply under the open conversation.
     quick_reply: String,
 }
@@ -246,7 +253,8 @@ impl DesktopApp {
     /// Builds the app over a running host and asks for the first data. The window's own
     /// preferences (theme, undo-send delay, reading pane, density) are read from `data_dir`;
     /// the fonts and styles are already installed ([`crate::startup::Startup`]). `veco` is the
-    /// host's V-Launcher answer.
+    /// launch state; the V-Launcher sign-in (`Host::connect_feco`) starts here, off the UI thread,
+    /// and updates the header pill when it settles.
     #[must_use]
     pub fn new(
         ctx: &egui::Context,
@@ -311,7 +319,7 @@ impl DesktopApp {
             undo_seconds: prefs.undo_send_seconds,
             data_dir,
             saved_prefs: prefs,
-            label_filter: None,
+            label: None,
             quick_reply: String::new(),
         };
         for note in notes {
@@ -319,6 +327,7 @@ impl DesktopApp {
         }
         app.query(Tag::Templates, Query::StudentTemplates);
         app.query(Tag::Accounts, Query::Accounts);
+        app.bridge.run(Tag::Veco, |host| async move { Ok(Done::Veco(host.connect_feco().await)) });
         app
     }
 
@@ -349,30 +358,42 @@ impl DesktopApp {
             self.query(Tag::Snoozed(account), Query::Snoozed { account });
             self.query(Tag::QuickSteps(account), Query::QuickSteps { account });
             self.query(Tag::Forwarding(account), Query::ForwardingAlerts { account });
-            if let Some(mailbox) = self.mailbox {
-                self.load_mailbox(account, mailbox);
-            }
+            self.load_list();
         }
     }
 
-    fn load_mailbox(&self, account: AccountId, mailbox: MailboxId) {
-        self.query(
-            Tag::Threads(account, mailbox),
-            Query::Threads {
-                account,
-                mailbox,
-                sort: self.sort,
-                pinned_first: self.pinned_first,
-                page: PAGE,
-                focus: self.focus,
-            },
-        );
-        self.query(Tag::Records(account, mailbox), Query::Messages { account, mailbox, page: PAGE });
+    /// Asks for the conversation list on screen (the open label's, else the open folder's) and
+    /// the records it needs.
+    fn load_list(&self) {
+        let Some(account) = self.account else { return };
+        let label = self.label.as_ref().map(|(_, name)| name.as_str());
+        let Some((tag, query)) =
+            thread_list_query(account, self.mailbox, label, self.sort, self.pinned_first, self.focus)
+        else {
+            return;
+        };
+        self.query(tag, query);
+        match (label, self.mailbox) {
+            (None, Some(mailbox)) => {
+                self.query(Tag::Records(account, mailbox), Query::Messages { account, mailbox, page: PAGE });
+            }
+            // A label spans folders: re-read the open conversation's records one by one.
+            _ => {
+                for message in &self.open {
+                    self.query(Tag::Record(account), Query::Message { account, message: *message });
+                }
+            }
+        }
     }
 
     fn read(&mut self, account: AccountId, ids: Vec<MessageId>) {
         for id in &ids {
             self.command(Tag::Read(*id), Command::ReadMessage { account, message: *id });
+            if !self.records.contains_key(id) {
+                // Marked read when the record arrives (`Tag::Record`).
+                self.query(Tag::Record(account), Query::Message { account, message: *id });
+                continue;
+            }
             let unseen = self.records.get(id).is_some_and(|r| !r.keywords.iter().any(|k| k.as_str() == Keyword::SEEN));
             if unseen && let Ok(seen) = Keyword::new(Keyword::SEEN) {
                 self.command(
@@ -395,7 +416,7 @@ impl DesktopApp {
             self.records.clear();
             self.open.clear();
             self.label_names.clear();
-            self.label_filter = None;
+            self.label = None;
             self.clear_search_results();
             self.snoozed.clear();
             self.alerts.clear();
@@ -405,13 +426,35 @@ impl DesktopApp {
 
     fn select_mailbox(&mut self, mailbox: MailboxId) {
         self.mailbox = Some(mailbox);
+        self.label = None;
         self.open.clear();
         self.selected_thread = None;
         self.clear_search_results();
         self.search.clear();
-        if let Some(account) = self.account {
-            self.load_mailbox(account, mailbox);
+        self.load_list();
+    }
+
+    /// Opens a label (its conversations across the account) or, with `None`, goes back to the
+    /// open folder.
+    fn select_label(&mut self, label: Option<(String, String)>) {
+        self.label = label;
+        self.threads.clear();
+        self.open.clear();
+        self.selected_thread = None;
+        self.clear_search_results();
+        self.search.clear();
+        self.load_list();
+    }
+
+    /// Settles the V-Launcher sign-in in the header pill and Cài đặt › Chung.
+    fn set_veco(&mut self, next: VecoState) {
+        if let Some(note) = self.veco.transition_note(&next) {
+            self.toast(note, true);
         }
+        if let Some(st) = &mut self.settings {
+            st.veco = Some(next.status());
+        }
+        self.veco = next;
     }
 
     fn toast(&mut self, text: impl Into<String>, error: bool) {
@@ -495,10 +538,28 @@ impl DesktopApp {
                 }
             }
             (Tag::Threads(account, mailbox), Done::Query(QueryResult::Threads { threads, .. }))
-                if Some(account) == self.account && Some(mailbox) == self.mailbox =>
+                if Some(account) == self.account && Some(mailbox) == self.mailbox && self.label.is_none() =>
             {
                 self.threads = threads;
             }
+            (Tag::LabelThreads(account, name), Done::Query(QueryResult::Threads { threads, .. }))
+                if Some(account) == self.account && self.label.as_ref().is_some_and(|(_, n)| *n == name) =>
+            {
+                self.threads = threads;
+            }
+            (Tag::Record(account), Done::Query(QueryResult::Message { message: Some(record) }))
+                if Some(account) == self.account =>
+            {
+                let unseen = !record.keywords.iter().any(|k| k.as_str() == Keyword::SEEN);
+                if unseen && self.open.contains(&record.id) && let Ok(seen) = Keyword::new(Keyword::SEEN) {
+                    self.command(
+                        Tag::Changed { toast: String::new(), reread: None },
+                        Command::SetKeyword { account, message: record.id, keyword: seen, set: true },
+                    );
+                }
+                self.records.insert(record.id, record);
+            }
+            (Tag::Veco, Done::Veco(status)) => self.set_veco(VecoState::from_status(&status)),
             (Tag::Records(account, mailbox), Done::Query(QueryResult::Messages { messages }))
                 if Some(account) == self.account && Some(mailbox) == self.mailbox =>
             {
@@ -704,7 +765,14 @@ impl DesktopApp {
             (Tag::LabelNames(account), Done::Query(QueryResult::LabelNames { labels }))
                 if Some(account) == self.account =>
             {
+                // A renamed label keeps its keyword: follow the new name; a deleted one closes.
+                let open = self.label.as_ref().map(|(keyword, _)| labels.iter().find(|(k, _)| k == keyword).cloned());
                 self.label_names = labels;
+                match open {
+                    Some(None) => self.select_label(None),
+                    Some(Some(now)) if self.label.as_ref() != Some(&now) => self.select_label(Some(now)),
+                    _ => {}
+                }
             }
             (Tag::UserTemplates(account), Done::Query(QueryResult::Messages { messages }))
                 if Some(account) == self.account =>
@@ -1262,6 +1330,7 @@ impl DesktopApp {
         settings.undo_send_seconds = self.undo_seconds;
         settings.trust = Some(crate::settings::TrustSetup::detect(&self.data_dir));
         settings.veco = Some(self.veco.status());
+        settings.integrations = Some(crate::integrations::detect(&self.data_dir));
         self.settings = Some(settings);
         self.query(Tag::Settings, Query::Rules { account });
         self.query(Tag::Settings, Query::Signatures { account });
@@ -1469,6 +1538,9 @@ impl DesktopApp {
         if self.hits.is_some() {
             return "Kết quả tìm".into();
         }
+        if let Some((_, name)) = &self.label {
+            return format!("Nhãn: {name}");
+        }
         self.mailboxes
             .iter()
             .find(|m| Some(m.record.id) == self.mailbox)
@@ -1575,10 +1647,8 @@ impl DesktopApp {
                 ui.checkbox(&mut self.pinned_first, "Thư ghim lên đầu");
             },
         );
-        if before != (self.sort, self.pinned_first)
-            && let (Some(a), Some(m)) = (self.account, self.mailbox)
-        {
-            self.load_mailbox(a, m);
+        if before != (self.sort, self.pinned_first) {
+            self.load_list();
         }
     }
 
@@ -1671,7 +1741,7 @@ impl DesktopApp {
                 ui.add_space(4.0);
                 for m in &self.mailboxes {
                     let name = folder_name(&m.record);
-                    let open = self.mailbox == Some(m.record.id) && self.hits.is_none();
+                    let open = self.mailbox == Some(m.record.id) && self.hits.is_none() && self.label.is_none();
                     let mut row = widgets::nav_row(ui, folder_icon(m.record.role), &name, m.unread, open);
                     if name.chars().count() > 22 {
                         row = row.on_hover_text(&name);
@@ -1710,10 +1780,11 @@ impl DesktopApp {
                 if !self.label_names.is_empty() {
                     widgets::section_label(ui, "Nhãn");
                     for (keyword, name) in &self.label_names {
-                        let on = self.label_filter.as_deref() == Some(keyword.as_str());
-                        let tip = if on { "Bỏ lọc theo nhãn" } else { "Chỉ hiện thư có nhãn này" };
+                        let on = self.label.as_ref().is_some_and(|(k, _)| k == keyword);
+                        let tip =
+                            if on { "Quay lại thư mục đang mở" } else { "Thư có nhãn này trong mọi thư mục" };
                         if widgets::label_row(ui, name, on).on_hover_text(tip).clicked() {
-                            pick_label = Some((!on).then(|| keyword.clone()));
+                            pick_label = Some((!on).then(|| (keyword.clone(), name.clone())));
                         }
                     }
                 }
@@ -1721,11 +1792,10 @@ impl DesktopApp {
             }
         });
         if let Some(a) = pick_account {
-            self.label_filter = None;
             self.select_account(a);
         }
         if let Some(label) = pick_label {
-            self.label_filter = label;
+            self.select_label(label);
         }
         if let (Some(action), Some(account)) = (folder_action, self.account) {
             match action {
@@ -1748,14 +1818,8 @@ impl DesktopApp {
         }
     }
 
-    /// Whether a conversation carries the label the list is filtered by (no filter: all do).
-    fn has_label(&self, t: &ThreadView) -> bool {
-        let Some(keyword) = &self.label_filter else { return true };
-        t.messages.iter().any(|m| self.records.get(m).is_some_and(|r| r.keywords.iter().any(|k| k.as_str() == keyword)))
-    }
-
-    /// The middle column: search, the Hộp thư đến tabs, the label filter, then the rows.
-    #[allow(clippy::too_many_lines)] // search, tabs, label filter, hits, server hits, threads
+    /// The middle column: search, the Hộp thư đến tabs or the open label, then the rows.
+    #[allow(clippy::too_many_lines)] // search, tabs, open label, hits, server hits, threads
     fn list(&mut self, ui: &mut egui::Ui) {
         let p = Palette::get(ui);
         let now = self.clock.now_utc();
@@ -1783,7 +1847,7 @@ impl DesktopApp {
             .mailboxes
             .iter()
             .any(|m| Some(m.record.id) == self.mailbox && m.record.role == Some(MailboxRole::Inbox));
-        if inbox_open && self.hits.is_none() {
+        if inbox_open && self.hits.is_none() && self.label.is_none() {
             use vietmail_model::Focus;
             let mut changed = false;
             egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 10 }).show(ui, |ui| {
@@ -1793,21 +1857,22 @@ impl DesktopApp {
                     &[(Some(Focus::Focused), "Ưu tiên"), (Some(Focus::Other), "Khác"), (None, "Tất cả")],
                 );
             });
-            if changed && let (Some(account), Some(mailbox)) = (self.account, self.mailbox) {
-                self.load_mailbox(account, mailbox);
+            if changed {
+                self.load_list();
             }
         }
-        if let Some(keyword) = self.label_filter.clone() {
-            let name = self.label_names.iter().find(|(k, _)| *k == keyword).map_or(keyword.clone(), |(_, n)| n.clone());
+        if let Some((_, name)) = self.label.clone() {
+            let mut close = false;
             egui::Frame::new().inner_margin(egui::Margin { left: 16, right: 12, top: 0, bottom: 8 }).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Lọc theo nhãn").size(13.0).color(p.muted_fg));
+                    ui.label(RichText::new("Mọi thư mục có nhãn").size(13.0).color(p.muted_fg));
                     widgets::pill(ui, Some(Icon::Tag), &name, Tone::Brand);
-                    if widgets::icon_button(ui, Icon::Close, "Bỏ lọc theo nhãn", 24.0).clicked() {
-                        self.label_filter = None;
-                    }
+                    close = widgets::icon_button(ui, Icon::Close, "Quay lại thư mục đang mở", 24.0).clicked();
                 });
             });
+            if close {
+                self.select_label(None);
+            }
         }
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -1881,12 +1946,11 @@ impl DesktopApp {
                 });
                 return;
             }
-            let shown: Vec<&ThreadView> = self.threads.iter().filter(|t| self.has_label(t)).collect();
-            if shown.is_empty() {
+            if self.threads.is_empty() {
                 ui.add_space(40.0);
                 ui.vertical_centered(|ui| {
                     icons::show(ui, Icon::Inbox, 32.0, p.muted_fg);
-                    let text = if self.label_filter.is_some() {
+                    let text = if self.label.is_some() {
                         "Không có thư mang nhãn này."
                     } else {
                         "Không có thư."
@@ -1894,7 +1958,7 @@ impl DesktopApp {
                     ui.label(RichText::new(text).color(p.muted_fg));
                 });
             }
-            for t in shown {
+            for t in &self.threads {
                 let name = |a: &vietmail_core_types::EmailAddress| {
                     a.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| a.addr.clone())
                 };
@@ -2485,6 +2549,26 @@ fn open_url(href: &str) -> Result<(), ErrorCode> {
         let _ = href;
         Err(ErrorCode::CapabilityMissing { capability: vietmail_core_types::RequiredCapability::Browser })
     }
+}
+
+/// What the conversation list asks the engine for: with a label open (its display name), the
+/// label's conversations across the account, outside Junk and Trash; otherwise the open folder's,
+/// on the chosen Hộp thư đến tab. `None` when there is nothing to list yet.
+#[must_use]
+pub fn thread_list_query(
+    account: AccountId,
+    mailbox: Option<MailboxId>,
+    label: Option<&str>,
+    sort: ThreadSort,
+    pinned_first: bool,
+    focus: Option<vietmail_model::Focus>,
+) -> Option<(Tag, Query)> {
+    if let Some(label) = label {
+        let query = Query::ThreadsByLabel { account, label: label.to_owned(), sort, pinned_first, page: PAGE };
+        return Some((Tag::LabelThreads(account, label.to_owned()), query));
+    }
+    let mailbox = mailbox?;
+    Some((Tag::Threads(account, mailbox), Query::Threads { account, mailbox, sort, pinned_first, page: PAGE, focus }))
 }
 
 /// Now, for callers that need it outside the app (kept on the engine's clock type).

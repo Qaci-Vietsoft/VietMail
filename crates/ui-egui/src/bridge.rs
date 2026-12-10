@@ -12,6 +12,7 @@ use tokio::task::AbortHandle;
 use vietmail_core_types::{AccountRecord, ErrorCode};
 use vietmail_engine::{CommandResult, DomainEvent, QueryResult};
 use vietmail_host::Host;
+use vietmail_host::feco::FecoSessionStatus;
 
 /// What a job produced. Moved once through a channel per answer: boxing would buy nothing.
 #[derive(Debug)]
@@ -20,6 +21,8 @@ pub enum Done {
     Command(CommandResult),
     Query(QueryResult),
     Account(AccountRecord),
+    /// The settled V-Launcher sign-in (`Host::connect_feco`).
+    Veco(FecoSessionStatus),
 }
 
 /// Delivered to the UI.

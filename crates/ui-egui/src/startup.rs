@@ -1,7 +1,8 @@
 //! The window's first moments: it opens at once with "Đang mở hộp thư…" while the host opens
-//! the store, starts the engine, connects the accounts and (when launched by V-Launcher)
-//! exchanges the launch code, all on another thread. The mailbox replaces this screen as soon
-//! as the host is ready; a host that cannot open is explained here instead of on a console the
+//! the store, starts the engine and connects the accounts on another thread, with no network
+//! wait (`Host::open_without_feco`). The mailbox replaces this screen as soon as the host is
+//! ready; the V-Launcher sign-in then runs in the background ([`DesktopApp`] asks
+//! `Host::connect_feco`). A host that cannot open is explained here instead of on a console the
 //! user never sees.
 
 use std::path::PathBuf;
@@ -35,8 +36,8 @@ pub struct Startup {
 }
 
 impl Startup {
-    /// Installs the theme and starts `open` (the blocking `Host::open`) on its own thread.
-    /// `veco` is the launch state ([`VecoState::at_launch`]) shown while waiting.
+    /// Installs the theme and starts `open` (the blocking `Host::open_without_feco`) on its own
+    /// thread. `veco` is the launch state ([`VecoState::at_launch`]) the mailbox starts with.
     #[must_use]
     pub fn new(
         cc: &eframe::CreationContext<'_>,
@@ -66,14 +67,11 @@ impl Startup {
         let Stage::Opening(rx) = &self.stage else { return };
         let next = match rx.try_recv() {
             Ok(Ok(host)) => {
-                let veco = VecoState::resolve(host.feco_session().map(|s| s.map(|s| &s.identity)));
                 let mut notes = std::mem::take(&mut self.notes);
                 for (account, e) in host.attach_errors() {
                     notes.push(format!("Tài khoản {account} chưa kết nối được: {}", texts::error(e)));
                 }
-                if let VecoState::Failed(_) = &veco {
-                    notes.push("Không kết nối được V-Eco — đang chạy độc lập.".to_owned());
-                }
+                let veco = self.veco.clone();
                 let app =
                     DesktopApp::new(ctx, Arc::clone(&self.runtime), Arc::new(host), self.data_dir.clone(), notes, veco);
                 Stage::Ready(Box::new(app))
@@ -118,14 +116,6 @@ impl Startup {
                                 ui.spinner();
                                 ui.label(RichText::new("Đang mở hộp thư…").color(p.fg));
                             });
-                            if self.veco == VecoState::Connecting {
-                                ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new("Đang đăng nhập V-Eco bằng phiên V-Launcher…")
-                                        .size(theme::SIZE_SMALL)
-                                        .color(p.muted_fg),
-                                );
-                            }
                         }
                     }
                 });

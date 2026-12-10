@@ -117,11 +117,20 @@ pub struct CalendarHandoff {
     pub action: CalendarAction,
 }
 
-/// The bridge to `VietCalendar` (contract pending: spike 0.5).
+/// The bridge to `VietCalendar`.
 pub trait CalendarBridge: Send + Sync {
     /// # Errors
     /// `platform_failure` or `io` when `VietCalendar` cannot be reached or refuses the event.
     fn deliver(&self, handoff: &CalendarHandoff) -> Result<(), ErrorCode>;
+
+    /// Delivers the handoff with the engine's invitation trust decision. Bridges that support
+    /// an approval queue must retain this flag for the consumer.
+    ///
+    /// # Errors
+    /// The same as [Self::deliver].
+    fn deliver_with_approval(&self, handoff: &CalendarHandoff, _pending_approval: bool) -> Result<(), ErrorCode> {
+        self.deliver(handoff)
+    }
 }
 
 /// Starts a VietSoft Suite application on a file.

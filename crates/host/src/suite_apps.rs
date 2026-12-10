@@ -44,7 +44,7 @@ impl ProcessSuiteLauncher {
 }
 
 /// Windows: an `.exe` only (a `.bat` / `.cmd` would run through `cmd.exe`).
-fn is_program(path: &Path) -> bool {
+pub(crate) fn is_program(path: &Path) -> bool {
     !cfg!(windows) || path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))
 }
 

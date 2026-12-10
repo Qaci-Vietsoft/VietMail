@@ -1,10 +1,13 @@
-//! Conversation lists (email-threading › Conversation Querying, Sorting): the mailbox's
-//! messages grouped by [`ThreadIndex`], sorted, optionally with pinned conversations first.
+//! Conversation lists for a mailbox or an account-wide label, grouped by [`ThreadIndex`]
+//! and optionally sorted with pinned conversations first.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use vietmail_core_types::{AccountId, EmailAddress, ErrorCode, Keyword, MailboxId, MessageId, UtcTimestamp};
+use vietmail_core_types::{
+    AccountId, EmailAddress, ErrorCode, Keyword, LabelModel, MailboxId, MailboxRole, MessageId, UtcTimestamp,
+};
+use vietmail_model::labels::normalize_label_name;
 use vietmail_model::thread::{Thread, ThreadIndex, ThreadInput, normalize_subject};
 use vietmail_ports::{MessageRecord, Page};
 
@@ -37,17 +40,73 @@ impl Core {
             // Snoozed mail is away until its wake time.
             messages.retain(|m| !crate::snooze::is_snoozed(m));
         }
-        let inputs: Vec<ThreadInput> = messages.iter().map(|m| thread_input(account, m)).collect();
-        let index = ThreadIndex::build(&inputs);
-        let by_id: HashMap<MessageId, &MessageRecord> = messages.iter().map(|m| (m.id, m)).collect();
-        let mut rows: Vec<(ThreadView, &MessageRecord)> =
-            index.threads().iter().filter_map(|t| thread_view(t, &by_id)).collect();
+        let mut rows = thread_rows(account, &messages, |_| true);
         // A message back from snooze sorts as if it had just arrived.
         for (view, _) in &mut rows {
             if let Some(at) = view.messages.iter().filter_map(|m| woken.get(m)).max() {
                 view.latest_at = view.latest_at.max(*at);
             }
         }
+        Ok(self.thread_page(account, rows, sort, pinned_first, page))
+    }
+
+    pub(crate) fn query_threads_by_label(
+        &self,
+        account: AccountId,
+        label: &str,
+        sort: ThreadSort,
+        pinned_first: bool,
+        page: Page,
+    ) -> Result<QueryResult, ErrorCode> {
+        let model = self.record(account)?.capabilities.label_model;
+        let mailboxes = self.mailboxes(account)?;
+        let excluded: HashSet<_> = mailboxes
+            .iter()
+            .filter(|m| matches!(m.role, Some(MailboxRole::Junk | MailboxRole::Trash)))
+            .map(|m| m.id)
+            .collect();
+        let keyword = if model == LabelModel::ImapKeywords { vietmail_model::label_keyword(label).ok() } else { None };
+        let label_mailboxes: HashSet<_> = if model == LabelModel::ImapKeywords {
+            HashSet::new()
+        } else {
+            let name = normalize_label_name(label);
+            mailboxes
+                .iter()
+                .filter(|m| m.role.is_none() && normalize_label_name(&m.name) == name)
+                .map(|m| m.id)
+                .collect()
+        };
+        if keyword.is_none() && label_mailboxes.is_empty() {
+            return Ok(QueryResult::Threads { threads: Vec::new(), total: 0 });
+        }
+
+        let mut messages = self.all_messages(account)?;
+        messages.retain(|m| {
+            !m.mailboxes.iter().any(|id| excluded.contains(id)) && !m.keywords.iter().any(|k| k.as_str() == Keyword::JUNK)
+        });
+        let labelled: HashSet<_> = messages
+            .iter()
+            .filter(|m| {
+                keyword.as_ref().is_some_and(|k| m.keywords.contains(k))
+                    || m.mailboxes.iter().any(|id| label_mailboxes.contains(id))
+            })
+            .map(|m| m.id)
+            .collect();
+        if labelled.is_empty() {
+            return Ok(QueryResult::Threads { threads: Vec::new(), total: 0 });
+        }
+        let rows = thread_rows(account, &messages, |thread| thread.messages.iter().any(|id| labelled.contains(id)));
+        Ok(self.thread_page(account, rows, sort, pinned_first, page))
+    }
+
+    fn thread_page(
+        &self,
+        account: AccountId,
+        mut rows: Vec<(ThreadView, &MessageRecord)>,
+        sort: ThreadSort,
+        pinned_first: bool,
+        page: Page,
+    ) -> QueryResult {
         rows.sort_by(|(a, la), (b, lb)| {
             let pinned = if pinned_first { b.pinned.cmp(&a.pinned) } else { Ordering::Equal };
             pinned.then_with(|| sort_order(sort, a, la, b, lb)).then_with(|| a.id.cmp(&b.id))
@@ -62,13 +121,24 @@ impl Core {
                 view
             })
             .collect();
-        Ok(QueryResult::Threads { threads, total })
+        QueryResult::Threads { threads, total }
     }
 
     fn snippet(&self, account: AccountId, m: &MessageRecord) -> String {
         let Some(text) = self.clear_body(account, m).as_ref().and_then(body_text) else { return String::new() };
         text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(SNIPPET_CHARS).collect()
     }
+}
+
+fn thread_rows(
+    account: AccountId,
+    messages: &[MessageRecord],
+    include: impl Fn(&Thread) -> bool,
+) -> Vec<(ThreadView, &MessageRecord)> {
+    let inputs: Vec<_> = messages.iter().map(|m| thread_input(account, m)).collect();
+    let index = ThreadIndex::build(&inputs);
+    let by_id: HashMap<_, _> = messages.iter().map(|m| (m.id, m)).collect();
+    index.threads().iter().filter(|t| include(t)).filter_map(|t| thread_view(t, &by_id)).collect()
 }
 
 pub(crate) fn thread_input(account: AccountId, m: &MessageRecord) -> ThreadInput {

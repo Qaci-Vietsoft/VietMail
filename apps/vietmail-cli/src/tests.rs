@@ -43,7 +43,8 @@ fn world() -> World {
         ("binh@company.edu.vn", "Lịch họp", "Họp lúc 9 giờ."),
     ] {
         let raw = mail(from, subject, body);
-        let m = SeedMessage { from, subject, received_at: UtcTimestamp::from_millis(1_796_688_000_000), raw: &raw, keywords: &[] };
+        let keywords: &[&str] = if subject == "Lịch họp" { &["vm-label-lich-hop"] } else { &[] };
+        let m = SeedMessage { from, subject, received_at: UtcTimestamp::from_millis(1_796_688_000_000), raw: &raw, keywords };
         seed.message(account, inbox, &m).unwrap();
     }
     drop(seed);
@@ -76,6 +77,23 @@ async fn ok(w: &World, args: &[&str]) -> Value {
     let (code, lines) = cli(w.dir.path(), &w.secrets, args, "").await;
     assert_eq!(code, EXIT_OK, "{args:?} -> {lines:?}");
     lines[0]["ok"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn threads_by_label_cli_matches_the_engine_json_query() {
+    let w = world();
+    let account = w.account.to_string();
+    let result = ok(&w, &["threads-by-label", &account, "LỊCH HỌP", "--sort", "subject", "--pinned-first", "--limit", "1"]).await;
+    assert_eq!(result["threads"][0]["subject"], "Lịch họp");
+    assert_eq!(result["total"], 1);
+
+    let query = json!({
+        "kind": "threads_by_label", "account": account, "label": "lịch họp",
+        "sort": "subject", "pinned_first": true, "page": {"offset": 0, "limit": 1},
+    });
+    assert_eq!(result, ok(&w, &["query", &query.to_string()]).await);
+    let (code, _) = cli(w.dir.path(), &w.secrets, &["threads-by-label", &account, "Lịch họp", "--offset", "-1"], "").await;
+    assert_eq!(code, EXIT_USAGE);
 }
 
 #[tokio::test(flavor = "multi_thread")]

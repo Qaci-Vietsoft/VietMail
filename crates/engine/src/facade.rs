@@ -325,6 +325,9 @@ impl Core {
             Query::Threads { account, mailbox, sort, pinned_first, page, focus } => {
                 self.query_threads(account, mailbox, sort, pinned_first, page, focus)
             }
+            Query::ThreadsByLabel { account, label, sort, pinned_first, page } => {
+                self.query_threads_by_label(account, &label, sort, pinned_first, page)
+            }
             Query::QuickSteps { account } => self.query_quick_steps(account),
             Query::SecurityPolicy { account } => Ok(QueryResult::SecurityPolicy { policy: self.security_policy(account)? }),
             Query::StudentTemplates => Ok(Core::query_student_templates()),

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
 use vietmail_core_types::{AccountId, DraftId, EmailAddress, ErrorCode, Keyword, MailboxId, MessageId};
-use vietmail_engine::{Command, CommandResult, Draft, DraftContent, DraftKind, Query, QueryResult};
+use vietmail_engine::{Command, CommandResult, Draft, DraftContent, DraftKind, Query, QueryResult, ThreadSort};
 use vietmail_ports::{MessageRecord, Page};
 
 use crate::Gateway;
@@ -13,6 +13,7 @@ use crate::Gateway;
 pub const TOOLS: &[&str] = &[
     "list_mailboxes",
     "search_emails",
+    "threads_by_label",
     "read_thread",
     "get_message_summary",
     "create_draft",
@@ -50,11 +51,15 @@ pub(crate) fn list() -> Vec<Value> {
     let message = json!({"type": "string", "description": "Message id."});
     let addresses = json!({"type": "array", "items": {"type": "string", "format": "email"}});
     let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
-        json!({
+        let mut entry = json!({
             "name": name,
             "description": description,
             "inputSchema": {"type": "object", "properties": properties, "required": required, "additionalProperties": false},
-        })
+        });
+        if name == "threads_by_label" && let Some(entry) = entry.as_object_mut() {
+            entry.insert("annotations".into(), json!({"readOnlyHint": true}));
+        }
+        entry
     };
     vec![
         tool(
@@ -73,6 +78,18 @@ pub(crate) fn list() -> Vec<Value> {
                 "limit": {"type": "integer", "minimum": 1, "maximum": SEARCH_MAX},
             }),
             &["account", "query"],
+        ),
+        tool(
+            "threads_by_label",
+            "Lists conversations with the given label across the account, excluding Junk and Trash.",
+            json!({
+                "account": account, "label": {"type": "string", "maxLength": LABEL_MAX},
+                "sort": {"type": "string", "enum": ["date_desc", "date_asc", "sender", "subject"]},
+                "pinned_first": {"type": "boolean"},
+                "offset": {"type": "integer", "minimum": 0},
+                "limit": {"type": "integer", "minimum": 1, "maximum": SEARCH_MAX},
+            }),
+            &["account", "label"],
         ),
         tool(
             "read_thread",
@@ -130,6 +147,7 @@ pub(crate) async fn run(gw: &Gateway<'_>, name: &str, args: &Value) -> Outcome {
     match name {
         "list_mailboxes" => list_mailboxes(gw, &args).await,
         "search_emails" => search_emails(gw, &args).await,
+        "threads_by_label" => threads_by_label(gw, &args).await,
         "read_thread" => read_thread(gw, &args).await,
         "get_message_summary" => message_summary(gw, &args).await,
         "create_draft" => create_draft(gw, &args).await,
@@ -173,6 +191,14 @@ impl<'a> Args<'a> {
             None | Some(Value::Null) => Ok(false),
             Some(Value::Bool(b)) => Ok(*b),
             Some(_) => Err(bad(&format!("`{key}` must be a boolean"))),
+        }
+    }
+
+    fn integer(&self, key: &str, default: usize) -> Result<usize, ToolError> {
+        match self.0.get(key) {
+            None | Some(Value::Null) => Ok(default),
+            Some(value) => value.as_u64().and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| bad(&format!("`{key}` must be a non-negative integer"))),
         }
     }
 
@@ -237,6 +263,33 @@ async fn search_emails(gw: &Gateway<'_>, args: &Args<'_>) -> Outcome {
     let total = found.len();
     let messages: Vec<Value> = found.iter().take(limit).map(|m| Value::Object(summary(m))).collect();
     Ok(Ok(json!({"notice": UNTRUSTED, "total": total, "messages": messages})))
+}
+
+async fn threads_by_label(gw: &Gateway<'_>, args: &Args<'_>) -> Outcome {
+    let account = args.id("account")?;
+    let label = args.required("label")?.trim().to_owned();
+    if label.is_empty() || label.chars().count() > LABEL_MAX {
+        return Err(bad(&format!("`label` must be 1–{LABEL_MAX} characters")));
+    }
+    let sort = args.str("sort")?.map(|value| {
+        serde_json::from_value::<ThreadSort>(json!(value)).map_err(|_| bad("unsupported `sort`"))
+    }).transpose()?.unwrap_or_default();
+    let pinned_first = args.bool("pinned_first")?;
+    let offset = args.integer("offset", 0)?;
+    let limit = args.integer("limit", SEARCH_DEFAULT)?;
+    if !(1..=SEARCH_MAX).contains(&limit) {
+        return Err(bad(&format!("`limit` must be 1–{SEARCH_MAX}")));
+    }
+    let (threads, total) = expect!(
+        gw.query(Query::ThreadsByLabel { account, label, sort, pinned_first, page: Page { offset, limit } }).await,
+        QueryResult::Threads { threads, total } => (threads, total)
+    );
+    let threads: Vec<_> = threads.into_iter().map(|t| json!({
+        "id": t.id, "latest_message": t.messages.last(), "subject": t.subject, "snippet": t.snippet,
+        "latest_at": t.latest_at.to_rfc3339(), "pinned": t.pinned, "flagged": t.flagged,
+        "total": t.total, "unread": t.unread,
+    })).collect();
+    Ok(Ok(json!({"notice": UNTRUSTED, "total": total, "threads": threads})))
 }
 
 async fn read_thread(gw: &Gateway<'_>, args: &Args<'_>) -> Outcome {

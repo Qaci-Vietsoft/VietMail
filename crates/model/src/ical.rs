@@ -133,16 +133,67 @@ pub fn parse_calendar(bytes: &[u8]) -> Result<Calendar, ErrorCode> {
 /// removed, so nothing from the invitation can add a line or a property.
 #[must_use]
 pub fn rsvp_reply(event: &CalendarEvent, attendee: &EmailAddress, response: RsvpResponse, now: UtcTimestamp) -> String {
+    let mut lines = event_lines(event, Some("REPLY"), now);
+    lines.push(address_line("ATTENDEE", attendee, Some(response.partstat())));
+    finish_event(lines, &event.summary)
+}
+
+/// Serializes a parsed event for local calendar import or cancellation.
+///
+/// # Errors
+/// The regenerated event does not round-trip as one valid calendar object, or exceeds the
+/// calendar parser's limits.
+pub fn calendar_handoff(event: &CalendarEvent, cancelled: bool, now: UtcTimestamp) -> Result<String, ErrorCode> {
+    if cancelled && event.organizer.is_none() {
+        return Err(invalid());
+    }
+    // An RSVP handoff is an import with attendee status. iTIP PUBLISH forbids ATTENDEE.
+    let mut lines = event_lines(event, cancelled.then_some("CANCEL"), now);
+    if cancelled {
+        lines.push("STATUS:CANCELLED".to_owned());
+    }
+    if let Some(location) = &event.location {
+        lines.push(format!("LOCATION:{}", escape_text(location)));
+    }
+    if let Some(description) = &event.description {
+        lines.push(format!("DESCRIPTION:{}", escape_text(description)));
+    }
+    if let Some(rule) = &event.rrule {
+        if rule.is_empty() || !rule.bytes().all(|b| b.is_ascii_alphanumeric() || b";=,+-".contains(&b)) {
+            return Err(invalid());
+        }
+        lines.push(format!("RRULE:{rule}"));
+    }
+    for attendee in &event.attendees {
+        let name = if attendee.rsvp { "ATTENDEE;RSVP=TRUE" } else { "ATTENDEE" };
+        lines.push(address_line(name, &attendee.address, Some(attendee.partstat)));
+    }
+    let text = finish_event(lines, &event.summary);
+    let calendar = parse_calendar(text.as_bytes())?;
+    let [parsed] = calendar.events.as_slice() else { return Err(invalid()) };
+    if parsed.uid != event.uid || parsed.recurrence_id.is_some() != event.recurrence_id.is_some()
+        || parsed.end.is_some() != event.end.is_some()
+    {
+        return Err(invalid());
+    }
+    Ok(text)
+}
+
+fn event_lines(event: &CalendarEvent, method: Option<&str>, now: UtcTimestamp) -> Vec<String> {
     let mut lines = vec![
         "BEGIN:VCALENDAR".to_owned(),
         "VERSION:2.0".to_owned(),
         format!("PRODID:{PRODID}"),
-        "METHOD:REPLY".to_owned(),
+    ];
+    if let Some(method) = method {
+        lines.push(format!("METHOD:{method}"));
+    }
+    lines.extend([
         "BEGIN:VEVENT".to_owned(),
         format!("UID:{}", escape_text(&event.uid)),
         format!("SEQUENCE:{}", event.sequence),
         format!("DTSTAMP:{}", utc_stamp(now)),
-    ];
+    ]);
     if let Some(r) = &event.recurrence_id {
         lines.push(time_line("RECURRENCE-ID", r));
     }
@@ -153,8 +204,11 @@ pub fn rsvp_reply(event: &CalendarEvent, attendee: &EmailAddress, response: Rsvp
     if let Some(o) = &event.organizer {
         lines.push(address_line("ORGANIZER", o, None));
     }
-    lines.push(address_line("ATTENDEE", attendee, Some(response.partstat())));
-    lines.push(format!("SUMMARY:{}", escape_text(&event.summary)));
+    lines
+}
+
+fn finish_event(mut lines: Vec<String>, summary: &str) -> String {
+    lines.push(format!("SUMMARY:{}", escape_text(summary)));
     lines.push("END:VEVENT".to_owned());
     lines.push("END:VCALENDAR".to_owned());
     let mut out = String::new();

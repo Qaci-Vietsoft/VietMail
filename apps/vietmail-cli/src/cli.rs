@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use serde::Serialize;
 use serde_json::{Value, json};
 use vietmail_core_types::{AccountId, EmailAddress, ErrorCode, ProviderKind};
-use vietmail_engine::{Command, Query, QueryResult};
+use vietmail_engine::{Command, Query, QueryResult, ThreadSort};
 use vietmail_host::seed::Seed;
 use vietmail_host::{EndpointConfig, Host, HostOptions, NewAccount, NewOAuthAccount, OAuthConfig, ServerConfig, TlsMode};
 use zeroize::Zeroizing;
@@ -34,6 +34,8 @@ vietmail-cli [--data-dir DIR] <command>
   demo seed                  create an offline invoice and read-receipt mailbox in an empty store
   exec  COMMAND_JSON | -     one engine Command, e.g. '{\"command\":\"sync_now\",\"account\":\"…\"}'
   query QUERY_JSON | -       one engine Query, e.g. '{\"kind\":\"accounts\"}'
+  threads-by-label ACCOUNT_ID LABEL [--sort date_desc|date_asc|sender|subject]
+                   [--pinned-first] [--offset N] [--limit N]
   run                        JSON lines on stdin, each a Command or a Query; background sync on
 ";
 
@@ -96,6 +98,10 @@ pub async fn run(
             },
             Err(e) => Err(e),
         },
+        Some("threads-by-label") => match label_query(args.split_off(1)) {
+            Ok(q) => Ok(host.engine().query(q).await.map(|r| to_value(&r))),
+            Err(e) => Err(e),
+        },
         Some("run") => return session(&host, input, out).await,
         Some(other) => Err(Invalid::new(format!("unknown command `{other}`"))),
         None => Err(Invalid::new("no command")),
@@ -105,6 +111,33 @@ pub async fn run(
         Ok(Err(e)) => refused(out, &e),
         Err(e) => invalid(out, &e),
     }
+}
+
+fn label_query(mut args: Vec<String>) -> Result<Query, Invalid> {
+    let sort = take_flag(&mut args, "--sort")?
+        .map(|value| serde_json::from_value::<ThreadSort>(Value::String(value)).map_err(|e| Invalid::new(e.to_string())))
+        .transpose()?
+        .unwrap_or_default();
+    let mut number = |flag, default| {
+        take_flag(&mut args, flag)?.map_or(Ok(default), |value| {
+            value.parse::<usize>().map_err(|_| Invalid::new(format!("{flag} must be a non-negative integer")))
+        })
+    };
+    let offset = number("--offset", 0)?;
+    let limit = number("--limit", 50)?;
+    let pinned_first = if let Some(i) = args.iter().position(|arg| arg == "--pinned-first") {
+        args.remove(i);
+        true
+    } else {
+        false
+    };
+    let [account, label] = args.as_slice() else {
+        return Err(Invalid::new("expected threads-by-label ACCOUNT_ID LABEL"));
+    };
+    let account = account.parse().map_err(|_| Invalid::new("invalid account id"))?;
+    Ok(Query::ThreadsByLabel {
+        account, label: label.clone(), sort, pinned_first, page: vietmail_ports::Page { offset, limit },
+    })
 }
 
 fn demo(data_dir: &std::path::Path, args: &[String], out: &mut impl Write) -> i32 {

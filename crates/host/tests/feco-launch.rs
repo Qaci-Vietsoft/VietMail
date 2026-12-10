@@ -177,3 +177,73 @@ async fn a_deferred_sign_in_reports_standalone_and_failure_without_blocking_the_
     // The mailbox stays usable.
     assert!(host.engine().query(vietmail_engine::Query::Accounts).await.is_ok());
 }
+
+#[tokio::test]
+async fn expired_launch_code_fetches_one_fresh_code_from_local_launcher_broker() {
+    let (api_listener, api_port) = listen().await;
+    let base = format!("http://127.0.0.1:{api_port}/");
+    let token = format!("{base}token");
+    serve_http(api_listener, move |request| match (request.method.as_str(), request.path.as_str()) {
+        ("GET", "/.well-known/openid-configuration") => (200, json!({"token_endpoint": token}).to_string()),
+        ("POST", "/v1/launch-codes/exchange") => {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            match body["code"].as_str() {
+                Some("expired-code") => (400, r#"{"error":"invalid_grant"}"#.into()),
+                Some("fresh-broker-code") => (200, r#"{"authorization_code":"from-fresh-code"}"#.into()),
+                other => panic!("unexpected code: {other:?}"),
+            }
+        }
+        ("POST", "/token") => (200, r#"{"access_token":"broker-access","expires_in":3600}"#.into()),
+        ("GET", "/v1/me") => {
+            assert_eq!(request.header("authorization"), Some("Bearer broker-access"));
+            (200, r#"{"sub":"feco-user-99","name":"Trần Bình"}"#.into())
+        }
+        _ => panic!("unexpected server request: {} {}", request.method, request.path),
+    });
+
+    let (broker_listener, broker_port) = listen().await;
+    let broker_url = format!("http://127.0.0.1:{broker_port}");
+    serve_http(broker_listener, move |request| match (request.method.as_str(), request.path.as_str()) {
+        ("POST", "/v1/launch-code") => {
+            assert_eq!(request.header("authorization"), Some("Bearer broker-secret-123"));
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            assert_eq!(body["client_id"], "registered-app");
+            (200, r#"{"code":"fresh-broker-code","expires_in":60}"#.into())
+        }
+        _ => panic!("unexpected broker request: {} {}", request.method, request.path),
+    });
+
+    let env = FecoLaunchEnv::from_vars(|key| match key {
+        "FECO_LAUNCH_CODE" => Some("expired-code".into()),
+        "FECO_CLIENT_ID" => Some("registered-app".into()),
+        "FECO_ISSUER_URL" | "FECO_SERVER_URL" => Some(base.clone().into()),
+        "FECO_LAUNCHER_URL" => Some(broker_url.clone().into()),
+        "FECO_LAUNCHER_SECRET" => Some("broker-secret-123".into()),
+        _ => None,
+    })
+    .unwrap()
+    .unwrap();
+
+    let session = exchange_launch_code(env, &TrustAnchors::Platform).await.unwrap();
+    assert_eq!(session.identity.sub, "feco-user-99");
+    assert_eq!(session.identity.name.as_deref(), Some("Trần Bình"));
+
+    let missing_secret = FecoLaunchEnv::from_vars(|key| match key {
+        "FECO_LAUNCH_CODE" => Some("expired-code".into()),
+        "FECO_CLIENT_ID" => Some("registered-app".into()),
+        "FECO_ISSUER_URL" | "FECO_SERVER_URL" => Some(base.clone().into()),
+        "FECO_LAUNCHER_URL" => Some(broker_url.clone().into()),
+        _ => None,
+    });
+    assert_eq!(missing_secret.err(), Some(FecoError::Config { var: "FECO_LAUNCHER_SECRET" }));
+
+    let bad_broker_url = FecoLaunchEnv::from_vars(|key| match key {
+        "FECO_LAUNCH_CODE" => Some("expired-code".into()),
+        "FECO_CLIENT_ID" => Some("registered-app".into()),
+        "FECO_ISSUER_URL" | "FECO_SERVER_URL" => Some(base.clone().into()),
+        "FECO_LAUNCHER_URL" => Some("http://example.com/".into()),
+        "FECO_LAUNCHER_SECRET" => Some("broker-secret-123".into()),
+        _ => None,
+    });
+    assert_eq!(bad_broker_url.err(), Some(FecoError::Config { var: "FECO_LAUNCHER_URL" }));
+}

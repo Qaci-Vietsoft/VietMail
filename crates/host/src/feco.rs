@@ -29,6 +29,7 @@ pub struct FecoLaunchEnv {
     api: Url,
     redirect_uri: String,
     scopes: String,
+    broker: Option<(Url, SecretString)>,
     pub app_data_dir: Option<PathBuf>,
 }
 
@@ -99,6 +100,15 @@ impl FecoLaunchEnv {
             };
             base_url(&value).ok_or(FecoError::Config { var })
         };
+        let broker = match (get("FECO_LAUNCHER_URL")?, get("FECO_LAUNCHER_SECRET")?) {
+            (None, None) => None,
+            (Some(raw_url), Some(secret)) => {
+                let url = base_url(&raw_url).ok_or(FecoError::Config { var: "FECO_LAUNCHER_URL" })?;
+                Some((url, Zeroizing::new(secret)))
+            }
+            (Some(_), None) => return Err(FecoError::Config { var: "FECO_LAUNCHER_SECRET" }),
+            (None, Some(_)) => return Err(FecoError::Config { var: "FECO_LAUNCHER_URL" }),
+        };
         Ok(Some(Self {
             code: Zeroizing::new(code),
             client_id: need("FECO_CLIENT_ID")?,
@@ -106,6 +116,7 @@ impl FecoLaunchEnv {
             api: server("FECO_SERVER_URL", "FECO_API_URL")?,
             redirect_uri: get("FSDK_REDIRECT_URI")?.unwrap_or_else(|| REDIRECT_URI.to_owned()),
             scopes: get("FSDK_SCOPES")?.unwrap_or_else(|| SCOPES.to_owned()),
+            broker,
             app_data_dir: read("FECO_APP_DATA_DIR").filter(|value| !value.is_empty()).map(PathBuf::from),
         }))
     }
@@ -160,6 +171,11 @@ struct Discovery {
 #[derive(Deserialize)]
 struct LaunchReply {
     authorization_code: String,
+}
+
+#[derive(Deserialize)]
+struct BrokerCodeReply {
+    code: String,
 }
 
 #[derive(Deserialize)]
@@ -225,8 +241,66 @@ impl FecoSessionStatus {
     }
 }
 
+async fn exchange_once(
+    http: &HttpClient,
+    launch_url: &Url,
+    code: &str,
+    client_id: &str,
+    redirect_uri: &str,
+    challenge: &str,
+    scopes: &str,
+) -> Result<SecretString, FecoError> {
+    let request = serde_json::to_vec(&json!({
+        "code": code,
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "code_challenge": challenge,
+        "scope": scopes,
+    }))
+    .map_err(|_| FecoError::InvalidResponse)?;
+    let reply: LaunchReply = decode(
+        &http.post(launch_url.as_str(), &Auth::None, "application/json", request).await.map_err(FecoError::Network)?,
+        true,
+    )?;
+    let authorization_code = Zeroizing::new(reply.authorization_code);
+    if authorization_code.is_empty() {
+        return Err(FecoError::InvalidResponse);
+    }
+    Ok(authorization_code)
+}
+
+async fn request_broker_code(
+    trust: &TrustAnchors,
+    broker_url: &Url,
+    broker_secret: &SecretString,
+    client_id: &str,
+) -> Result<SecretString, FecoError> {
+    let broker_http = if is_loopback_http(broker_url) {
+        HttpClient::with_loopback_http(trust, TIMEOUT)
+    } else {
+        HttpClient::new(trust, TIMEOUT)
+    }
+    .map_err(FecoError::Network)?;
+    let url = broker_url.join("v1/launch-code").map_err(|_| FecoError::InvalidResponse)?;
+    let body = serde_json::to_vec(&json!({ "client_id": client_id })).map_err(|_| FecoError::InvalidResponse)?;
+    let reply: BrokerCodeReply = decode(
+        &broker_http
+            .post(url.as_str(), &Auth::Bearer(broker_secret.as_str()), "application/json", body)
+            .await
+            .map_err(FecoError::Network)?,
+        true,
+    )?;
+    let fresh = Zeroizing::new(reply.code);
+    if fresh.is_empty() {
+        return Err(FecoError::InvalidResponse);
+    }
+    Ok(fresh)
+}
+
 /// Finds the OAuth token endpoint, trades the launch code for an authorization code,
 /// exchanges it with the PKCE verifier, and fetches the bearer-authenticated identity.
+/// If the initial one-time code expired and `FECO_LAUNCHER_URL` / `FECO_LAUNCHER_SECRET`
+/// are present, requests one fresh launch code from the local launcher broker and retries once.
 ///
 /// # Errors
 /// Configuration, exchange, or identity errors as described by [`FecoError`].
@@ -243,22 +317,36 @@ pub async fn exchange_launch_code(config: FecoLaunchEnv, trust: &TrustAnchors) -
         .ok_or(FecoError::InvalidResponse)?;
     let pkce = PkceSession::new().map_err(FecoError::Network)?;
     let launch_url = join(&config.api, "v1/launch-codes/exchange")?;
-    let request = serde_json::to_vec(&json!({
-        "code": config.code.as_str(),
-        "client_id": config.client_id,
-        "redirect_uri": config.redirect_uri,
-        "code_challenge": pkce.challenge,
-        "scope": config.scopes,
-    }))
-    .map_err(|_| FecoError::InvalidResponse)?;
-    let reply: LaunchReply = decode(
-        &http.post(launch_url.as_str(), &Auth::None, "application/json", request).await.map_err(FecoError::Network)?,
-        true,
-    )?;
-    let authorization_code = Zeroizing::new(reply.authorization_code);
-    if authorization_code.is_empty() {
-        return Err(FecoError::InvalidResponse);
-    }
+    let authorization_code = match exchange_once(
+        &http,
+        &launch_url,
+        config.code.as_str(),
+        &config.client_id,
+        &config.redirect_uri,
+        &pkce.challenge,
+        &config.scopes,
+    )
+    .await
+    {
+        Ok(code) => code,
+        Err(FecoError::InvalidCode) if config.broker.is_some() => {
+            let Some((broker_url, broker_secret)) = config.broker.as_ref() else {
+                return Err(FecoError::InvalidCode);
+            };
+            let fresh = request_broker_code(trust, broker_url, broker_secret, &config.client_id).await?;
+            exchange_once(
+                &http,
+                &launch_url,
+                fresh.as_str(),
+                &config.client_id,
+                &config.redirect_uri,
+                &pkce.challenge,
+                &config.scopes,
+            )
+            .await?
+        }
+        Err(error) => return Err(error),
+    };
     let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
     let provider = OAuthProvider {
         authorize_url: String::new(),

@@ -1,0 +1,42 @@
+id = "vietmail"
+name = "VietMail"
+version = "0.1.0"
+license = "Proprietary"
+privacy_policy = "https://vietsoft.vn/privacy/vietmail"
+summary = "Ứng dụng email bảo mật, ngoại tuyến và tích hợp hệ sinh thái VietSoft"
+description = "VietMail là ứng dụng email thuần Rust ưu tiên Windows, chạy ngoại tuyến, bảo vệ chống lừa đảo và tệp độc hại, hỗ trợ ký/mã hóa S/MIME (CA Việt Nam) và OpenPGP, nhận diện hóa đơn điện tử XML, tìm kiếm tiếng Việt không dấu, trợ lý AI an toàn và kết nối trực tiếp với VietCalendar cùng bộ ứng dụng VietSoft."
+category = "productivity"
+terminal = false
+website = "https://vietsoft.vn"
+features = [
+  "Đọc và soạn email ngoại tuyến với tìm kiếm tiếng Việt không dấu (kể cả trong PDF, DOCX, XLSX)",
+  "Bảo vệ chống phishing, giả mạo tên miền, chặn macro VBA, tệp nén mật khẩu và ảnh theo dõi",
+  "Đăng nhập Google/Gmail 1 chạm (OAuth 2.0 PKCE), IMAP/SMTP và Stalwart JMAP đa tài khoản",
+  "Ký và mã hóa đầu-cuối S/MIME (hỗ trợ Root CA Việt Nam) cùng OpenPGP chống EFAIL",
+  "Tích hợp hai chiều VietCalendar (.ics/RSVP, deep link) và mở tệp Office an toàn kèm Mark-of-the-Web",
+  "Nhận diện hóa đơn điện tử XML Việt Nam (Thông tư 78 / Nghị định 123) và xuất bảng kê CSV/JSON",
+  "Trợ lý AI (BYOK hoặc Ollama cục bộ) tóm tắt, dịch, viết lại và Smart Reply không tự gửi thư",
+  "Trợ năng giọng nói tiếng Việt (Dictate, Read Aloud) và giao diện chuẩn VietSoft Design System",
+]
+release_notes = "Phiên bản 0.1.0: hoàn thiện ứng dụng VietMail Desktop trên VietSoft Design System (Sáng/Tối), đăng nhập Google 1 chạm OAuth PKCE, kết nối hai chiều VietCalendar, hóa đơn điện tử XML kèm xác thực chuỗi chứng thư, S/MIME & OpenPGP, AI Plug-in, OS Speech, CLI và cổng MCP."
+
+[[platforms]]
+os = "windows"
+arch = "x64"
+entry = "vietmail-desktop.exe"
+
+[scopes.profile]
+required = true
+purpose = "Hiển thị tên tài khoản VietSoft của bạn trong VietMail"
+purpose_en = "Display your VietSoft account name in VietMail"
+
+[scopes.email]
+required = false
+purpose = "Gợi ý địa chỉ email VietSoft khi thiết lập hộp thư"
+purpose_en = "Suggest your VietSoft email address when setting up a mailbox"
+
+[permissions]
+network = true
+camera = false
+microphone = true
+user_folders = ["documents", "downloads"]

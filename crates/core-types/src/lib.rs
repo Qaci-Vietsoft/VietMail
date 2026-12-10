@@ -20,6 +20,7 @@ mod outbox;
 mod print;
 mod server_ids;
 mod signature;
+mod speech;
 mod time;
 mod warning;
 
@@ -43,5 +44,9 @@ pub use outbox::{OutboxRemoval, OutboxState};
 pub use print::PrintDocument;
 pub use server_ids::{GmailMsgId, JmapEmailId, ServerMailboxRef, ServerMessageRef};
 pub use signature::{SignatureCoverage, SignatureReport, SignatureStatus, UnverifiableReason};
+pub use speech::{
+    DictationChunk, DictationEvent, DictationTarget, ImmersiveReaderConfig, ImmersiveReaderDocument, ReadAloudStatus,
+    SpeechLocale, SpeechRate,
+};
 pub use time::{CivilDateTime, UtcTimestamp, days_in_month};
 pub use warning::{AuthWarning, ForwardingAlert, ForwardingSource, PhishingWarning};

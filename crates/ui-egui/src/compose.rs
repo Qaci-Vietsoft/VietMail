@@ -5,8 +5,8 @@
 //! ([`Command::UpdateDraft`]), so every rule (signature, missing-attachment reminder, outbox)
 //! stays the engine's. Rich mode writes light markup ([`crate::rich`]) and sends its HTML.
 
-use vietmail_core_types::{AccountId, DraftId, EmailAddress, UtcTimestamp};
-use vietmail_engine::{Draft, DraftAttachment, DraftContent, SecureProtocol, SecurityOptions};
+use vietmail_core_types::{AccountId, DictationChunk, DictationTarget, DraftId, EmailAddress, ErrorCode, UtcTimestamp};
+use vietmail_engine::{Draft, DraftAttachment, DraftContent, SecureProtocol, SecurityOptions, insert_dictation};
 
 use crate::{rich, texts};
 
@@ -28,6 +28,48 @@ pub enum ComposeIntent {
     ConvertToLinks,
     /// Send from another account.
     ChangeFrom { to: AccountId },
+    StartDictation,
+    PauseDictation,
+    StopDictation,
+}
+
+pub(crate) struct DictationSession {
+    pub(crate) draft: DraftId,
+    pub(crate) paused: bool,
+    pub(crate) pending: bool,
+    pub(crate) polling: bool,
+    pub(crate) preview: Option<String>,
+    target: DictationTarget,
+    cursor: usize,
+}
+
+impl DictationSession {
+    pub(crate) fn new(compose: &Compose) -> Self {
+        let (target, cursor) = compose.caret.unwrap_or((DictationTarget::Body, compose.text.chars().count()));
+        Self { draft: compose.draft, paused: false, pending: true, polling: false, preview: None, target, cursor }
+    }
+
+    pub(crate) fn apply(&mut self, compose: &mut Compose, chunk: &DictationChunk) -> Result<(), ErrorCode> {
+        let original = match self.target {
+            DictationTarget::Subject => &mut compose.subject,
+            DictationTarget::Body => &mut compose.text,
+        };
+        let text = if self.target == DictationTarget::Subject {
+            chunk.text.replace(['\r', '\n'], " ")
+        } else {
+            chunk.text.clone()
+        };
+        let (value, cursor) = insert_dictation(original, self.cursor, &text, chunk.is_final)?;
+        if chunk.is_final {
+            *original = value;
+            self.cursor = cursor;
+            compose.caret = Some((self.target, cursor));
+            self.preview = None;
+        } else {
+            self.preview = Some(value);
+        }
+        Ok(())
+    }
 }
 
 /// An open draft.
@@ -52,6 +94,7 @@ pub struct Compose {
     pub rich: bool,
     /// The last selection in the body (character range), for the toolbar.
     selection: Option<(usize, usize)>,
+    caret: Option<(DictationTarget, usize)>,
     link_url: String,
     pub security: SecurityOptions,
     /// `dd/mm/yyyy hh:mm`, Vietnam time.
@@ -84,6 +127,7 @@ impl Compose {
             by_agent: draft.created_by_agent,
             rich: c.html.is_some(),
             selection: None,
+            caret: None,
             link_url: "https://".into(),
             security: c.security,
             send_at: String::new(),
@@ -181,10 +225,49 @@ impl Compose {
 
     /// Draws the window; returns what the user asked for. `accounts` are the accounts the draft
     /// may move to (id, address).
-    pub fn show(&mut self, ctx: &eframe::egui::Context, open: &mut bool, accounts: &[(AccountId, String)]) -> Option<ComposeIntent> {
+    pub fn show(
+        &mut self,
+        ctx: &eframe::egui::Context,
+        open: &mut bool,
+        accounts: &[(AccountId, String)],
+    ) -> Option<ComposeIntent> {
+        self.show_with_dictation(ctx, open, accounts, None)
+    }
+
+    pub(crate) fn show_with_dictation(
+        &mut self,
+        ctx: &eframe::egui::Context,
+        open: &mut bool,
+        accounts: &[(AccountId, String)],
+        dictation: Option<&DictationSession>,
+    ) -> Option<ComposeIntent> {
         use eframe::egui::{self, RichText, TextEdit};
         let mut intent = None;
         egui::Window::new("Soạn thư").open(open).default_size([680.0, 560.0]).resizable(true).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if let Some(session) = dictation {
+                    ui.add_enabled_ui(!session.pending && !session.polling, |ui| {
+                        if session.paused {
+                            if ui.button("Tiếp tục đọc chính tả").clicked() {
+                                intent = Some(ComposeIntent::StartDictation);
+                            }
+                        } else if ui.button("Tạm dừng đọc chính tả").clicked() {
+                            intent = Some(ComposeIntent::PauseDictation);
+                        }
+                        if ui.button("Dừng đọc chính tả").clicked() {
+                            intent = Some(ComposeIntent::StopDictation);
+                        }
+                    });
+                    if session.pending {
+                        ui.spinner();
+                    }
+                } else if ui.add_enabled(!self.busy, egui::Button::new("Đọc chính tả")).clicked() {
+                    intent = Some(ComposeIntent::StartDictation);
+                }
+            });
+            if dictation.is_some() {
+                ui.disable();
+            }
             egui::Grid::new("compose-fields").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
                 ui.label("Từ");
                 egui::ComboBox::from_id_salt("compose-from").selected_text(&self.from).show_ui(ui, |ui| {
@@ -201,7 +284,11 @@ impl Compose {
                     ui.end_row();
                 }
                 ui.label("Tiêu đề");
-                ui.add(TextEdit::singleline(&mut self.subject).desired_width(f32::INFINITY));
+                let mut preview = dictation.filter(|s| s.target == DictationTarget::Subject).and_then(|s| s.preview.clone());
+                let output = TextEdit::singleline(preview.as_mut().unwrap_or(&mut self.subject)).desired_width(f32::INFINITY).show(ui);
+                if dictation.is_none() && output.response.has_focus() && let Some(range) = output.cursor_range {
+                    self.caret = Some((DictationTarget::Subject, range.primary.index.0));
+                }
                 ui.end_row();
             });
             if self.by_agent {
@@ -242,10 +329,12 @@ impl Compose {
             ui.add_space(4.0);
             let body_height = (ui.available_height() - 90.0).max(120.0);
             egui::ScrollArea::vertical().max_height(body_height).show(ui, |ui| {
-                let output = TextEdit::multiline(&mut self.text).desired_width(f32::INFINITY).desired_rows(14).show(ui);
-                if let Some(range) = output.cursor_range {
+                let mut preview = dictation.filter(|s| s.target == DictationTarget::Body).and_then(|s| s.preview.clone());
+                let output = TextEdit::multiline(preview.as_mut().unwrap_or(&mut self.text)).desired_width(f32::INFINITY).desired_rows(14).show(ui);
+                if dictation.is_none() && output.response.has_focus() && let Some(range) = output.cursor_range {
                     let r = range.as_sorted_char_range();
                     self.selection = Some((r.start.0, r.end.0));
+                    self.caret = Some((DictationTarget::Body, range.primary.index.0));
                 }
             });
             if let Some(reminder) = self.reminder.clone() {

@@ -123,6 +123,11 @@ impl Host {
             Some(Arc::new(vietmail_platform_win::motw::MotwFileWriter));
         #[cfg(not(windows))]
         let attachment_writer: Option<Arc<dyn vietmail_ports::AttachmentFileWriter>> = None;
+        #[cfg(windows)]
+        let speech: Option<Arc<dyn vietmail_ports::SpeechEngine>> =
+            Some(Arc::new(vietmail_platform_win::speech::WindowsSpeech::default()));
+        #[cfg(not(windows))]
+        let speech = None;
         let engine = EngineFacade::new(
             EngineDeps {
                 store: Arc::clone(&store) as Arc<dyn MailStore>,
@@ -140,6 +145,7 @@ impl Host {
                 suite_launcher: Some(suite_launcher),
                 attachment_writer,
                 attachment_text: Some(Arc::new(vietmail_attachment_text::Extractor)),
+                speech,
             },
             EngineConfig { background, attachment_open_dir: Some(open_dir), ..EngineConfig::default() },
         )?;

@@ -8,9 +8,10 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use vietmail_core_types::{
-    AccountId, AccountRecord, AttachmentBlockReason, AuthWarning, CalendarEvent, DisplayBlock, DraftId, EmailAddress,
+    AccountId, AccountRecord, AttachmentBlockReason, AuthWarning, CalendarEvent, DictationEvent, DictationTarget, DisplayBlock, DraftId, EmailAddress,
     EInvoiceSummary, ErrorCode, ForwardingAlert, ForwardingSource, ItipMethod, Keyword, MailboxId, MessageId, OutboxItemId, OutboxState, PartStat, PendingOpId,
-    PhishingWarning, PrintDocument, RsvpResponse, SafeFileName, SignatureReport, SuiteApp, ThreadId, UtcTimestamp,
+    ImmersiveReaderDocument, PhishingWarning, PrintDocument, ReadAloudStatus, RsvpResponse, SafeFileName, SignatureReport,
+    SpeechLocale, SpeechRate, SuiteApp, ThreadId, UtcTimestamp,
 };
 use vietmail_model::{AutoReply, Focus, QuickStep, Rule, SalutationPart, SweepMode};
 use vietmail_ports::{
@@ -143,6 +144,35 @@ pub enum Command {
     /// Decrypts and verifies a message and converts it for display. The plaintext exists only
     /// in the returned view (RAM): never in a blob, the store or the search index.
     ReadMessage { account: AccountId, message: MessageId },
+
+    StartReadAloud {
+        account: AccountId,
+        message: MessageId,
+        #[serde(default)]
+        locale: SpeechLocale,
+        #[serde(default)]
+        rate: SpeechRate,
+    },
+    PauseReadAloud,
+    ResumeReadAloud,
+    StopReadAloud,
+    StartDictation {
+        #[serde(default)]
+        locale: SpeechLocale,
+    },
+    PauseDictation,
+    StopDictation,
+    PollDictation,
+    /// Inserts a chunk into the saved draft's field and returns an editor buffer. Feed each
+    /// hypothesis the same anchor and save finalized edits through `UpdateDraft`.
+    ApplyDictation {
+        account: AccountId,
+        draft: DraftId,
+        target: DictationTarget,
+        cursor_char: usize,
+        text: String,
+        is_final: bool,
+    },
 
     // ---- print ---------------------------------------------------------------------------
     /// Builds the message's print document and its static page ([`CommandResult::Print`]),
@@ -279,6 +309,8 @@ pub enum CommandResult {
     /// A message ready to print: the document and its static page (Vietnamese labels; a
     /// frontend in another language calls `vietmail_html_blocks::print_html` on the document).
     Print { document: Box<PrintDocument>, html: String },
+    DictationEvents { events: Vec<DictationEvent> },
+    DictationApplied { text: String, cursor_char: usize },
     /// The RSVP reply is in the outbox; what became of the `VietCalendar` hand-off.
     InvitationAnswered { item: Box<OutboxItem>, calendar: CalendarSync },
     /// An attachment written to disk (with Mark-of-the-Web).
@@ -451,6 +483,9 @@ pub enum Query {
     /// anywhere (the clear parts around it included) or its body is not downloaded. For agents
     /// and AI, which must never see confidential mail.
     MessageText { account: AccountId, message: MessageId },
+    /// The safe display text of a locally available message, for the human reader.
+    ImmersiveReader { account: AccountId, message: MessageId },
+    ReadAloudStatus,
     /// The files attached to a stored message, with what opening each would do. Empty when its
     /// body is not downloaded or the message is encrypted.
     Attachments { account: AccountId, message: MessageId },
@@ -570,6 +605,8 @@ pub enum QueryResult {
     SpellCheck { subject: Vec<SpellDiagnostic>, body: Vec<SpellDiagnostic> },
     Salutation { missing: Vec<SalutationPart> },
     MessageText { text: Option<String> },
+    ImmersiveReader { document: ImmersiveReaderDocument },
+    ReadAloudStatus { status: ReadAloudStatus },
     Attachments { attachments: Vec<AttachmentView> },
     EInvoices { invoices: Vec<EInvoiceView> },
     AttachmentMatches { names: Vec<SafeFileName> },

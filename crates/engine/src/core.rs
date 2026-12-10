@@ -13,7 +13,7 @@ use vietmail_core_types::{
 use vietmail_ports::{
     AttachmentFileWriter, AttachmentTextExtractor, BlobRef, CalendarBridge, Clock, CloudAttachmentUploader, MailBackend, MailStore,
     MailboxRecord, MailboxRights, MessageRecord, Notification, NotificationKind, Notifier, Page, PrintService,
-    SecretStore, SpellChecker, StoreMutation, SuiteAppLauncher, UnsubscribeClient,
+    SecretStore, SpeechEngine, SpellChecker, StoreMutation, SuiteAppLauncher, UnsubscribeClient,
 };
 use vietmail_search_index::SearchIndex;
 
@@ -48,6 +48,8 @@ pub struct EngineDeps {
     /// Reads TXT / PDF / DOCX / XLSX attachments for search; without it only their names are
     /// searchable.
     pub attachment_text: Option<Arc<dyn AttachmentTextExtractor>>,
+    /// OS-native recognition and synthesis. Reading clean text works without this port.
+    pub speech: Option<Arc<dyn SpeechEngine>>,
 }
 
 /// Tunables.
@@ -118,6 +120,7 @@ pub(crate) struct Core {
     pub suite_launcher: Option<Arc<dyn SuiteAppLauncher>>,
     pub attachment_writer: Option<Arc<dyn AttachmentFileWriter>>,
     pub attachment_text: Option<Arc<dyn AttachmentTextExtractor>>,
+    pub speech: Option<Arc<dyn SpeechEngine>>,
     /// Attachment text already read (memory only).
     pub text_cache: Mutex<crate::search::TextCache>,
     pub config: EngineConfig,

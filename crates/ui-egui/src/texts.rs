@@ -116,6 +116,13 @@ pub fn event_span(start: &CalendarTime, end: Option<&CalendarTime>) -> String {
 pub fn error(e: &ErrorCode) -> String {
     match e {
         ErrorCode::StoreLocked => "Dữ liệu đang được một tiến trình VietMail khác sử dụng.".into(),
+        ErrorCode::MicrophonePermissionDenied => "Windows chưa cấp quyền dùng micrô. Kiểm tra quyền micrô trong Cài đặt.".into(),
+        ErrorCode::CapabilityMissing { capability: vietmail_core_types::RequiredCapability::SpeechRecognition } => {
+            "Windows chưa có bộ nhận dạng giọng nói cho ngôn ngữ này hoặc không tìm thấy micrô.".into()
+        }
+        ErrorCode::CapabilityMissing { capability: vietmail_core_types::RequiredCapability::TextToSpeech } => {
+            "Windows chưa có giọng đọc cho ngôn ngữ này.".into()
+        }
         ErrorCode::AuthRequired { .. } => "Máy chủ từ chối đăng nhập: kiểm tra tên đăng nhập / mật khẩu ứng dụng.".into(),
         ErrorCode::NetworkUnavailable => "Không kết nối được mạng hoặc máy chủ.".into(),
         ErrorCode::TlsHandshakeFailed { .. } => "Kết nối bảo mật TLS thất bại.".into(),

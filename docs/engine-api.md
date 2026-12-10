@@ -52,6 +52,8 @@ Thao tác trên thư được ghi cục bộ trước và đưa vào hàng đợ
 | Tải | `load_body`, `open_server_hit` | `body` / `message` |
 | Đọc | `read_message` (giải mã, xác minh chữ ký, hiển thị an toàn EFAIL) | `reading {view: MessageView}` |
 | In | `export_print` (không cần dịch vụ in), `print_message` (qua `PrintService`) | `print {document, html}` |
+| Đọc to | `start_read_aloud {account, message, locale?, rate?}`, `pause_read_aloud`, `resume_read_aloud`, `stop_read_aloud` | `done` |
+| Đọc chính tả | `start_dictation {locale?}`, `pause_dictation`, `stop_dictation`, `poll_dictation`, `apply_dictation {account, draft, target, cursor_char, text, is_final}` | `done`, `dictation_events {events}`, `dictation_applied {text, cursor_char}` |
 | Thư mục | `create_folder`, `rename_folder`, `move_folder`, `delete_folder` | `mailbox` / `done` |
 | Bộ lọc | `save_rules` (Sieve nếu server hỗ trợ, ngược lại chạy ở client) | `rules_saved {on_server}` |
 | Tạm ẩn | `snooze {message, wake_at}`, `unsnooze {message}` | `done` |
@@ -102,6 +104,8 @@ Quy tắc Frontend phải tôn trọng:
 | `spell_check {account, draft}` | `spell_check {subject, body}` | `capability_missing {spell_checker}` khi chưa có `vs-proof-vi` |
 | `salutation_check {account, draft}` | `salutation {missing}` | |
 | `message_text {account, message}` | `message_text {text}` | Văn bản sạch, **không giải mã**; `null` nếu thư có bất kỳ phần mã hóa nào. Dành cho agent / AI |
+| `immersive_reader {account, message}` | `immersive_reader {document: {text, config}}` | Chế độ đọc tập trung dùng nội dung thư đã tải. `config` có `font_scale_percent` và `line_spacing_percent` |
+| `read_aloud_status` | `read_aloud_status {status}` | `idle`, `speaking` hoặc `paused` |
 | `rules {account}` | `rules` (`Rule`) | Bộ lọc đã lưu bằng `save_rules` (để màn hình cài đặt đọc lại) |
 | `snoozed {account}` | `snoozed {items: [{message, wake_at}]}` | Sớm nhất trước |
 | `auto_reply {account}` | `auto_reply {reply, available}` | `reply` là bản đã lưu lần cuối; `available` theo `vacation_sieve` |
@@ -194,3 +198,11 @@ Tìm kiếm trong tệp đính kèm dùng port `vietmail_ports::AttachmentTextEx
 Engine chỉ trích xuất tệp an toàn từ thư không mã hóa đã tải thân. Mỗi tệp tối đa 10 MiB, với ngân sách trích xuất 500 ms, giới hạn giải nén 16 MiB và tối đa 256 Ki ký tự đầu ra. Lỗi `limit_exceeded {text_extraction}` hoặc `invalid_input {attachment_text}` khiến engine bỏ qua nội dung tệp. Chỉ mục lấy tối đa 2 MiB văn bản đính kèm mỗi thư. Văn bản trích xuất và chỉ mục được giữ trong bộ nhớ.
 
 Bộ VietSoft Suite: `suite-apps.json` cạnh kho dữ liệu ánh xạ ứng dụng → đường dẫn tuyệt đối tới `.exe` (`{"viet_word": "C:\\…\\VietWord.exe", "viet_cell": …, "viet_slide": …, "viet_pdf": …}`), do bộ cài VietSoft ghi; thiếu mục hoặc tệp không tồn tại = chưa cài. Tệp mở bằng ứng dụng Suite được chép (kèm `Zone.Identifier`, `ZoneId=3`) vào `open-attachments/` trong thư mục dữ liệu. Chưa có cầu nối `VietCalendar` (hợp đồng thuộc spike 0.5): phản hồi lời mời vẫn gửi, `calendar` trả `missing`.
+
+## 11. Đọc tập trung, đọc to và đọc chính tả
+
+Mở thư qua `read_message` hoặc tải nội dung bằng `load_body` trước. `immersive_reader` và `start_read_aloud` lấy cùng văn bản từ các `DisplayBlock` đã làm sạch. Nội dung script, CSS và URL đích không được gửi cho bộ đọc. Mặc định là `vi-VN` và tốc độ `1.0`. Tốc độ là số trong khoảng `0.5` đến `2.0`, tính cả hai đầu. `SpeechRate::new` trả `invalid_input {field: speech_rate}` khi sai khoảng.
+
+Trong khi đọc chính tả, `poll_dictation` trả các sự kiện `chunk {chunk: {text, is_final}}`, `clear_interim`, `stopped` hoặc `error {error}`. Chọn `subject` hay `body` và truyền vị trí theo số ký tự Unicode, bắt đầu từ 0. Với mỗi lần cập nhật tạm thời, áp dụng lại trên văn bản đã chốt ở cùng vị trí. Khi nhận đoạn chính thức, dùng vị trí trả về cho lần chèn tiếp theo. `apply_dictation` trả giá trị ô soạn thảo mới. Lưu đoạn chính thức cùng nội dung soạn thảo bằng `update_draft`. Vị trí ngoài văn bản trả `invalid_input {field: dictation_cursor}`.
+
+`vietmail_ports::SpeechEngine` được nối tùy chọn qua `EngineDeps.speech`. Windows dùng giọng đọc WinRT và bộ nhận dạng SAPI đã đăng ký trên máy cho ngôn ngữ yêu cầu. Thiếu hỗ trợ trả `capability_missing` với `speech_recognition` hoặc `text_to_speech`. Windows từ chối truy cập micrô trả `microphone_permission_denied`. Lỗi vận hành dịch vụ dùng `platform_failure` với dịch vụ tương ứng. Chế độ đọc tập trung vẫn hoạt động nếu không có adapter giọng nói.

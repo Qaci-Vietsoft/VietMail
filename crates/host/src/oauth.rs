@@ -159,12 +159,15 @@ impl GoogleOAuthConfig {
     }
 
     /// The client set up for `data_dir`: `VIETMAIL_GOOGLE_CLIENT_ID` (with
-    /// `VIETMAIL_GOOGLE_CLIENT_SECRET`) when set, else [`GOOGLE_OAUTH_FILE`]; `None` when neither.
+    /// `VIETMAIL_GOOGLE_CLIENT_SECRET`) when set, else `<data_dir>/google-oauth.json`, else
+    /// `<exe_dir>/google-oauth.json` beside the executable, else compile-time bundled credentials;
+    /// `None` when none are set.
     ///
     /// # Errors
     /// An unreadable or invalid [`GOOGLE_OAUTH_FILE`] when no environment client is set.
     pub fn load(data_dir: &Path) -> Result<Option<Self>, ErrorCode> {
-        Self::load_with(data_dir, |key| std::env::var_os(key))
+        let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
+        Self::load_from(data_dir, exe_dir.as_deref(), true, |key| std::env::var_os(key))
     }
 
     /// [`Self::load`] with the environment read through `read` (embedders, tests). The
@@ -173,20 +176,57 @@ impl GoogleOAuthConfig {
     /// # Errors
     /// As [`Self::load`].
     pub fn load_with(data_dir: &Path, read: impl Fn(&str) -> Option<OsString>) -> Result<Option<Self>, ErrorCode> {
-        let file = match std::fs::read(data_dir.join(GOOGLE_OAUTH_FILE)) {
+        Self::load_from(data_dir, None, false, read)
+    }
+
+    /// Loads Google OAuth config with explicit `exe_dir` fallback (for portable demo bundles) and
+    /// optional compile-time bundled credentials (`option_env!`).
+    ///
+    /// # Errors
+    /// As [`Self::load`].
+    pub fn load_from(
+        data_dir: &Path,
+        exe_dir: Option<&Path>,
+        allow_bundled: bool,
+        read: impl Fn(&str) -> Option<OsString>,
+    ) -> Result<Option<Self>, ErrorCode> {
+        let read_file = |dir: &Path| match std::fs::read(dir.join(GOOGLE_OAUTH_FILE)) {
             Ok(bytes) => Self::parse(&Zeroizing::new(bytes)).map(Some),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         };
+        let file = read_file(data_dir);
         let var = |key: &str| read(key).and_then(|v| v.into_string().ok()).and_then(|v| non_empty(Some(v)));
-        let Some(client_id) = var(GOOGLE_CLIENT_ID_VAR) else { return file };
-        let secret = var(GOOGLE_CLIENT_SECRET_VAR).map(Zeroizing::new);
-        let mut config = Self::new(&client_id, secret);
-        if let Ok(Some(file)) = file {
-            (config.auth_uri, config.token_uri, config.userinfo_uri) = (file.auth_uri, file.token_uri, file.userinfo_uri);
+        if let Some(client_id) = var(GOOGLE_CLIENT_ID_VAR) {
+            let secret = var(GOOGLE_CLIENT_SECRET_VAR).map(Zeroizing::new);
+            let mut config = Self::new(&client_id, secret);
+            if let Ok(Some(file)) = file {
+                (config.auth_uri, config.token_uri, config.userinfo_uri) =
+                    (file.auth_uri, file.token_uri, file.userinfo_uri);
+            }
+            config.validate()?;
+            return Ok(Some(config));
         }
-        config.validate()?;
-        Ok(Some(config))
+        match file {
+            Ok(Some(config)) => return Ok(Some(config)),
+            Err(e) => return Err(e),
+            Ok(None) => {}
+        }
+        if let Some(dir) = exe_dir.filter(|dir| *dir != data_dir)
+            && let Some(config) = read_file(dir)?
+        {
+            return Ok(Some(config));
+        }
+        if allow_bundled
+            && let Some(client_id) = non_empty(option_env!("VIETMAIL_GOOGLE_CLIENT_ID").map(str::to_owned))
+        {
+            let secret = non_empty(option_env!("VIETMAIL_GOOGLE_CLIENT_SECRET").map(str::to_owned))
+                .map(Zeroizing::new);
+            let config = Self::new(&client_id, secret);
+            config.validate()?;
+            return Ok(Some(config));
+        }
+        Ok(None)
     }
 
     /// Writes the client to `data_dir` as [`GOOGLE_OAUTH_FILE`] (Google Cloud Console shape):

@@ -1613,7 +1613,7 @@ impl DesktopApp {
                     ui.add_space(6.0);
                 }
                 if widgets::header_button(ui, Icon::Plus, word("Tài khoản"), None, "Thêm tài khoản").clicked() {
-                    let google = account_form::google_configured(&self.data_dir, |key| std::env::var_os(key));
+                    let google = account_form::google_configured_default(&self.data_dir);
                     self.account_form = Some(AccountForm::new(google));
                 }
                 let settings = ui

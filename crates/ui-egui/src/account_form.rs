@@ -112,6 +112,13 @@ pub fn google_configured(data_dir: &Path, read: impl Fn(&str) -> Option<OsString
     GoogleOAuthConfig::load_with(data_dir, read).is_ok_and(|config| config.is_some())
 }
 
+/// Whether a Google desktop OAuth client is available via env, `data_dir`, beside the executable,
+/// or bundled at build time.
+#[must_use]
+pub fn google_configured_default(data_dir: &Path) -> bool {
+    GoogleOAuthConfig::load(data_dir).is_ok_and(|config| config.is_some())
+}
+
 /// A validated account to add.
 pub enum NewRequest {
     Password(NewAccount),
@@ -146,6 +153,8 @@ pub struct AccountForm {
     waiting_since: Option<Instant>,
     /// A Google desktop OAuth client is set up: "Đăng nhập bằng Google" is one click.
     google_ready: bool,
+    /// Expand manual/other-provider fields (collapsed by default when 1-click Google is ready).
+    show_manual: bool,
 }
 
 impl Default for AccountForm {
@@ -182,6 +191,7 @@ impl AccountForm {
             busy: false,
             waiting_since: None,
             google_ready,
+            show_manual: !google_ready,
         };
         form.apply_preset();
         form
@@ -205,6 +215,7 @@ impl AccountForm {
         match import_google_oauth_file(data_dir, source) {
             Ok(_) => {
                 self.google_ready = true;
+                self.show_manual = false;
                 self.error = None;
                 self.notice = Some(google::IMPORTED.to_owned());
             }
@@ -412,9 +423,10 @@ impl AccountForm {
         let mut action = None;
         if self.google_ready {
             widgets::banner(ui, Tone::Info, Some(Icon::Globe), |ui| {
+                ui.label(RichText::new("Đăng nhập nhanh bằng tài khoản Google").strong());
                 ui.label(RichText::new(google::READY).small());
-                ui.add_space(4.0);
-                if widgets::button(ui, Kind::Primary, Some(Icon::ExternalLink), google::SIGN_IN, 34.0).clicked() {
+                ui.add_space(6.0);
+                if widgets::button(ui, Kind::Primary, Some(Icon::ExternalLink), google::SIGN_IN, 36.0).clicked() {
                     action = Some(FormAction::GoogleSignIn);
                 }
             });
@@ -427,13 +439,37 @@ impl AccountForm {
                 }
             });
         }
-        ui.add_space(4.0);
-        ui.label(RichText::new(google::MANUAL).small().weak());
         action
     }
 
     fn fields(&mut self, ui: &mut eframe::egui::Ui) -> Option<FormAction> {
-        use eframe::egui::{self, TextEdit};
+        use eframe::egui::{self, RichText, TextEdit};
+        let action = self.google_block(ui);
+        ui.add_space(8.0);
+        let toggle_label = if self.show_manual {
+            "Ẩn tùy chọn đăng nhập khác"
+        } else {
+            "Tùy chọn đăng nhập khác (Outlook, IMAP/SMTP, Stalwart, Mật khẩu)"
+        };
+        if widgets::button(
+            ui,
+            Kind::Secondary,
+            Some(if self.show_manual { Icon::ChevronDown } else { Icon::Settings }),
+            toggle_label,
+            28.0,
+        )
+        .clicked()
+        {
+            self.show_manual = !self.show_manual;
+        }
+        if !self.show_manual {
+            return action;
+        }
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.label(RichText::new(google::MANUAL).small().weak());
+        ui.add_space(4.0);
         let mut method = self.method;
         widgets::segmented(
             ui,
@@ -451,12 +487,6 @@ impl AccountForm {
         if before != self.preset {
             self.apply_preset();
         }
-        let action = if self.shows_google() {
-            ui.add_space(6.0);
-            self.google_block(ui)
-        } else {
-            None
-        };
         let field = (ui.available_width() - 130.0).clamp(180.0, 360.0);
         egui::Grid::new("account-fields").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
             ui.label("Email");
@@ -567,13 +597,16 @@ impl AccountForm {
             });
         }
         ui.horizontal_wrapped(|ui| {
-            let (icon, text) = match self.method {
-                AuthMethod::Password => (Icon::Plus, "Thêm tài khoản"),
-                AuthMethod::OAuth => (Icon::ExternalLink, "Đăng nhập qua trình duyệt"),
-            };
-            let submit = ui.add_enabled_ui(!self.busy, |ui| widgets::button(ui, Kind::Primary, Some(icon), text, 34.0));
-            if submit.inner.clicked() {
-                action = Some(FormAction::Submit);
+            if self.show_manual {
+                let (icon, text) = match self.method {
+                    AuthMethod::Password => (Icon::Plus, "Thêm tài khoản"),
+                    AuthMethod::OAuth => (Icon::ExternalLink, "Đăng nhập qua trình duyệt"),
+                };
+                let submit =
+                    ui.add_enabled_ui(!self.busy, |ui| widgets::button(ui, Kind::Primary, Some(icon), text, 34.0));
+                if submit.inner.clicked() {
+                    action = Some(FormAction::Submit);
+                }
             }
             if self.busy {
                 ui.spinner();

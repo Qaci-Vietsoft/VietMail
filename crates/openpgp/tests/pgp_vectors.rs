@@ -259,6 +259,24 @@ fn a_packet_without_mdc_is_refused_before_any_key_is_used() {
 // ---- email-encryption › Ký và mã hóa PGP/MIME qua gpg-agent trên Windows
 
 #[test]
+fn truncated_ciphertext_never_releases_plaintext_even_with_the_recipient_key() {
+    use proptest::prelude::*;
+
+    let ciphertext = dearmor(&fx("entity.alice-to-bob.asc"));
+    let agent = SoftAgent::with(&["bob"]);
+    let (signing, decryption) = agent.handles(0);
+    let cert = fx("bob.pub.asc");
+    let own = OwnKey { provider: &agent, certificate: &cert, signing: &signing, decryption: &decryption };
+    let from = addr("alice@example.com");
+    let keyring = PublicKeyring::default();
+    let context = ctx(&from, &keyring);
+    assert!(decrypt(&ciphertext, &own, &context).is_ok());
+    proptest!(|(cut in 0..ciphertext.len())| {
+        prop_assert!(decrypt(&ciphertext[..cut], &own, &context).is_err());
+    });
+}
+
+#[test]
 fn gnupg_signed_and_encrypted_mail_decrypts_through_the_agent_for_every_recipient() {
     let keyring = ring(&[("alice", KeyOrigin::Imported, true)]);
     let from = addr("alice@example.com");

@@ -5619,6 +5619,7 @@ name = "vietmail-attachment-text"
 version = "0.1.0"
 dependencies = [
  "miniz_oxide 0.8.9",
+ "proptest",
  "roxmltree",
  "vietmail-core-types",
  "vietmail-ports",
@@ -5628,10 +5629,13 @@ dependencies = [
 name = "vietmail-cli"
 version = "0.1.0"
 dependencies = [
+ "rcgen",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "vietmail-core-types",
  "vietmail-engine",
  "vietmail-host",
@@ -5796,7 +5800,9 @@ dependencies = [
 name = "vietmail-openpgp"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "pgp",
+ "proptest",
  "rand_core 0.6.4",
  "rsa",
  "serde",
@@ -5884,6 +5890,7 @@ dependencies = [
  "der",
  "p256",
  "p384",
+ "proptest",
  "rand_core 0.6.4",
  "rsa",
  "sha2",

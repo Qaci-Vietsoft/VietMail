@@ -414,3 +414,38 @@ async fn office_attachments_open_in_their_suite_app_after_the_safety_checks() {
         Err(ErrorCode::CapabilityMissing { capability: RequiredCapability::AttachmentWriter })
     );
 }
+
+#[tokio::test]
+async fn a_password_protected_archive_is_listed_but_never_written_or_launched() {
+    let writer = Arc::new(RecordingWriter::default());
+    let launcher = Arc::new(FakeLauncher { installed: vec![], opened: Mutex::default() });
+    let h = Harness::with_adapters(Adapters {
+        suite_launcher: Some(launcher.clone()),
+        attachment_writer: Some(writer.clone()),
+        ..Adapters::default()
+    });
+    let (server, account) = account(&h).await;
+    let entry = "document.txt";
+    let mut zip = zip_with(entry);
+    const LOCAL_HEADER_LEN: usize = 30;
+    zip[6] = 1;
+    zip[LOCAL_HEADER_LEN + entry.len() + 8] = 1;
+    server.deliver(
+        mail_with_files(COLLEAGUE, "Locked archive", &[("tai_lieu.zip", "application/zip", zip)]),
+        &["Inbox"],
+        at(T0 - HOUR_MS),
+    );
+    h.sync(account).await;
+    let message = inbox_message(&h, account, "Locked archive");
+    read(&h, account, message).await;
+    let QueryResult::Attachments { attachments } = h.query(Query::Attachments { account, message }).await else { panic!() };
+    let reason = AttachmentBlockReason::PasswordProtectedArchive;
+    assert_eq!(attachments.len(), 1);
+    assert_eq!(attachments[0].blocked.as_ref(), Some(&reason));
+    assert_eq!(
+        h.try_exec(Command::OpenAttachment { account, message, index: 0 }).await,
+        Err(ErrorCode::DangerousAttachmentBlocked { reason }),
+    );
+    assert!(writer.0.lock().unwrap().is_empty());
+    assert!(launcher.opened.lock().unwrap().is_empty());
+}

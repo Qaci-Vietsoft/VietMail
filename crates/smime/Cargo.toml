@@ -27,6 +27,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 vietmail-mime-codec.workspace = true
+proptest.workspace = true
 p256 = { workspace = true, features = ["pkcs8"] }
 
 [lints]

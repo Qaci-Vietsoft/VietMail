@@ -117,3 +117,24 @@ async fn without_an_extractor_only_names_are_searched() {
     assert!(search(&h, a, "hoc bong").await.is_empty());
     assert_eq!(search(&h, a, "quyet_dinh").await.len(), 1);
 }
+
+#[tokio::test]
+async fn oversized_attachments_are_searchable_by_name_only() {
+    use vietmail_attachment_text::{Extractor, MAX_INPUT_BYTES};
+
+    let h = Harness::with_adapters(Adapters { attachment_text: Some(Arc::new(Extractor)), ..Adapters::default() });
+    let server = FakeServer::new(Flavor::Jmap, ME);
+    let mut text = b"phrase from oversized document\n".to_vec();
+    text.resize(MAX_INPUT_BYTES + 1, b' ');
+    server.deliver(
+        mail("Big attachment", &[("quyet_dinh.txt", "text/plain", &text)]),
+        &["Inbox"],
+        UtcTimestamp::from_millis(T0 - HOUR_MS),
+    );
+    let account = h.add(ME, Flavor::Jmap.provider(), &server).await;
+    h.sync(account).await;
+    let inbox = h.role(account, MailboxRole::Inbox);
+    let message = h.by_subject(account, inbox, "Big attachment").id;
+    assert_eq!(search(&h, account, "quyet dinh").await, [message]);
+    assert!(search(&h, account, "phrase from oversized document").await.is_empty());
+}

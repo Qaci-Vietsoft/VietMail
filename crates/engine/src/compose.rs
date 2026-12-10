@@ -572,9 +572,12 @@ impl Core {
     }
 
     /// Saves a template into the `Templates` folder (created on the server when missing); it
-    /// syncs to other devices like a draft.
-    pub(crate) async fn cmd_save_template(&self, account: AccountId, content: DraftContent) -> Result<CommandResult, ErrorCode> {
+    /// syncs to other devices like a draft. An account without a connected server keeps the
+    /// folder and the template on this device. The signature is not part of a template: a
+    /// draft made from it receives the sending account's signature like any new message.
+    pub(crate) async fn cmd_save_template(&self, account: AccountId, mut content: DraftContent) -> Result<CommandResult, ErrorCode> {
         let rec = self.record(account)?;
+        content.signature = None;
         let templates = match self.mailbox_by_role(account, MailboxRole::Templates) {
             Ok(m) => m,
             Err(_) => {
@@ -614,10 +617,11 @@ impl Core {
         let mut record = local_record(std::iter::once(templates.id).collect(), self.now());
         attach_body(self, account, &mut record, &raw)?;
         let message = record.id;
-        let txn = vec![
-            StoreMutation::UpsertMessage { message: record },
-            enqueue(self, PendingOpKind::UpsertDraft { draft: draft.id, message }),
-        ];
+        let mut txn = vec![StoreMutation::UpsertMessage { message: record }];
+        // A folder that exists only on this device has nothing to upload to.
+        if templates.server.is_some() {
+            txn.push(enqueue(self, PendingOpKind::UpsertDraft { draft: draft.id, message }));
+        }
         self.commit(account, txn)?;
         self.kick(account);
         Ok(CommandResult::Message { message })

@@ -4,11 +4,15 @@
 //! The window edits a copy of the draft's content; the engine sees it on save or send
 //! ([`Command::UpdateDraft`]), so every rule (signature, missing-attachment reminder, outbox)
 //! stays the engine's. Rich mode writes light markup ([`crate::rich`]) and sends its HTML.
+//!
+//! The account's signature is shown in its own field under the body: the engine appends it
+//! after the `-- ` separator when the message is built. Leaving it untouched lets the engine
+//! swap it for the new account's one when the sending account changes.
 
 use vietmail_core_types::{
     AccountId, AiAudience, AiTone, DictationChunk, DictationTarget, DraftId, EmailAddress, ErrorCode, UtcTimestamp,
 };
-use vietmail_engine::{Draft, DraftAttachment, DraftContent, SecureProtocol, SecurityOptions, insert_dictation};
+use vietmail_engine::{Draft, DraftAttachment, DraftContent, SecureProtocol, SecurityOptions, SignatureBlock, insert_dictation};
 
 use crate::{rich, texts};
 
@@ -86,6 +90,8 @@ pub struct Compose {
     pub bcc: String,
     pub subject: String,
     pub text: String,
+    /// The signature's plain text, editable; empty sends no signature.
+    pub signature: String,
     /// Kept as the engine made it (an untouched rich body keeps its HTML).
     base: DraftContent,
     pub attachments: Vec<DraftAttachment>,
@@ -124,6 +130,7 @@ impl Compose {
             bcc: join(&c.bcc),
             subject: c.subject.clone(),
             text: c.text.clone(),
+            signature: c.signature.as_ref().map(|s| s.text.clone()).unwrap_or_default(),
             reply_to: join(&c.reply_to),
             read_receipt: c.request_read_receipt,
             base: c.clone(),
@@ -162,12 +169,24 @@ impl Compose {
         c.security = self.security;
         c.reply_to = split(&self.reply_to);
         c.request_read_receipt = self.read_receipt;
+        c.signature = self.signature_block();
         c
+    }
+
+    /// The signature as the engine gave it while untouched (keeping its HTML); the user's own
+    /// text once edited, none when cleared.
+    fn signature_block(&self) -> Option<SignatureBlock> {
+        let original = self.base.signature.as_ref().map(|s| s.text.as_str()).unwrap_or_default();
+        if self.signature == original {
+            return self.base.signature.clone();
+        }
+        let text = self.signature.trim_end();
+        (!text.trim().is_empty()).then(|| SignatureBlock { text: text.to_owned(), html: String::new() })
     }
 
     /// "Viết lại bằng AI": tone and recipient, then a rewrite of the new text into this draft.
     fn ai_menu(&mut self, ui: &mut eframe::egui::Ui, intent: &mut Option<ComposeIntent>) {
-        ui.menu_button("✨ Viết lại bằng AI", |ui| {
+        sticky_menu(ui, "✨ Viết lại bằng AI", |ui| {
             ui.label("Giọng điệu");
             for (tone, label) in
                 [(AiTone::Formal, "Trang trọng"), (AiTone::Polite, "Lịch sự"), (AiTone::Friendly, "Thân thiện"), (AiTone::Concise, "Ngắn gọn")]
@@ -212,9 +231,9 @@ impl Compose {
                 self.text.push_str("\n- ");
                 self.rich = true;
             }
-            ui.menu_button("🔗 Liên kết", |ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.link_url).desired_width(240.0));
-                if ui.button("Chèn liên kết cho chữ đã chọn").clicked() {
+            sticky_menu(ui, "🔗 Liên kết", |ui| {
+                let (_, enter) = popup_field(ui, egui::TextEdit::singleline(&mut self.link_url).desired_width(240.0));
+                if ui.button("Chèn liên kết cho chữ đã chọn").clicked() || enter {
                     let url = format!("]({})", self.link_url.trim());
                     self.wrap("[", &url);
                     ui.close();
@@ -242,7 +261,7 @@ impl Compose {
                 *intent = Some(ComposeIntent::SpellCheck);
             }
             ui.separator();
-            ui.menu_button("🔒 Bảo mật", |ui| {
+            sticky_menu(ui, "🔒 Bảo mật", |ui| {
                 ui.radio_value(&mut self.security.protocol, None, "Không");
                 ui.radio_value(&mut self.security.protocol, Some(SecureProtocol::Smime), "S/MIME");
                 ui.radio_value(&mut self.security.protocol, Some(SecureProtocol::OpenPgp), "OpenPGP");
@@ -251,11 +270,15 @@ impl Compose {
                     ui.checkbox(&mut self.security.encrypt, "Mã hóa");
                 });
             });
-            ui.menu_button("✉ Tùy chọn", |ui| {
+            sticky_menu(ui, "✉ Tùy chọn", |ui| {
                 ui.checkbox(&mut self.read_receipt, "Yêu cầu xác nhận đã đọc")
                     .on_hover_text("Người nhận được hỏi có gửi xác nhận hay không; nhiều người sẽ không gửi.");
                 ui.label("Trả lời trực tiếp tới");
-                ui.add(eframe::egui::TextEdit::singleline(&mut self.reply_to).hint_text("trống: trả lời về địa chỉ gửi"));
+                let field = egui::TextEdit::singleline(&mut self.reply_to).hint_text("trống: trả lời về địa chỉ gửi").desired_width(260.0);
+                let (_, enter) = popup_field(ui, field);
+                if ui.button("Xong").clicked() || enter {
+                    ui.close();
+                }
             });
         });
     }
@@ -365,7 +388,8 @@ impl Compose {
                 ui.label(RichText::new(format!("☁ {} — {}", link.filename, link.url)).weak());
             }
             ui.add_space(4.0);
-            let body_height = (ui.available_height() - 90.0).max(120.0);
+            // Room below the body for the signature field, the reminder and the buttons.
+            let body_height = (ui.available_height() - 170.0).max(120.0);
             egui::ScrollArea::vertical().max_height(body_height).show(ui, |ui| {
                 let mut preview = dictation.filter(|s| s.target == DictationTarget::Body).and_then(|s| s.preview.clone());
                 let output = TextEdit::multiline(preview.as_mut().unwrap_or(&mut self.text)).desired_width(f32::INFINITY).desired_rows(14).show(ui);
@@ -375,6 +399,16 @@ impl Compose {
                     self.caret = Some((DictationTarget::Body, range.primary.index.0));
                 }
             });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Chữ ký").strong());
+                ui.label(RichText::new("(tự thêm sau dấu \"-- \" khi gửi; sửa ở đây chỉ áp dụng cho thư này)").weak().small());
+            });
+            ui.add(
+                TextEdit::multiline(&mut self.signature)
+                    .hint_text("Chưa có chữ ký: đặt trong Cài đặt › Chữ ký")
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(2),
+            );
             if let Some(reminder) = self.reminder.clone() {
                 ui.colored_label(egui::Color32::from_rgb(170, 90, 0), RichText::new(reminder).strong());
                 ui.horizontal(|ui| {
@@ -395,10 +429,11 @@ impl Compose {
                     if ui.button(RichText::new("Gửi").strong()).clicked() {
                         intent = Some(ComposeIntent::Send { acknowledge: false });
                     }
-                    ui.menu_button("⏰ Hẹn giờ", |ui| {
+                    sticky_menu(ui, "⏰ Hẹn giờ", |ui| {
                         ui.label("Gửi lúc (giờ Việt Nam):");
-                        ui.add(TextEdit::singleline(&mut self.send_at).hint_text("dd/mm/yyyy hh:mm").desired_width(140.0));
-                        if ui.button("Hẹn gửi").clicked() {
+                        let field = TextEdit::singleline(&mut self.send_at).hint_text("dd/mm/yyyy hh:mm").desired_width(140.0);
+                        let (_, enter) = popup_field(ui, field);
+                        if ui.button("Hẹn gửi").clicked() || enter {
                             match texts::parse_local_time(&self.send_at) {
                                 Some(at) => intent = Some(ComposeIntent::SendAt { at }),
                                 None => self.hint = Some("Thời điểm chưa đúng dạng dd/mm/yyyy hh:mm.".into()),
@@ -426,6 +461,25 @@ impl Compose {
         });
         intent
     }
+}
+
+/// A menu that stays open while the user clicks inside it (text fields, radio buttons,
+/// checkboxes): only a click outside it or Esc closes it. egui's plain menus close on any
+/// click, which dropped the focus of the fields inside them.
+fn sticky_menu<R>(ui: &mut eframe::egui::Ui, label: &str, add: impl FnOnce(&mut eframe::egui::Ui) -> R) {
+    use eframe::egui::{PopupCloseBehavior, containers::menu::{MenuButton, MenuConfig}};
+    MenuButton::new(label).config(MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside)).ui(ui, add);
+}
+
+/// A field of a popup: focused when the popup opens (nothing else has focus); returns the
+/// response and whether Enter was pressed in it.
+fn popup_field(ui: &mut eframe::egui::Ui, field: eframe::egui::TextEdit<'_>) -> (eframe::egui::Response, bool) {
+    let response = ui.add(field);
+    if !response.has_focus() && ui.memory(|m| m.focused().is_none()) {
+        response.request_focus();
+    }
+    let enter = response.lost_focus() && ui.input(|i| i.key_pressed(eframe::egui::Key::Enter));
+    (response, enter)
 }
 
 fn join(list: &[EmailAddress]) -> String {
@@ -482,6 +536,49 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
     use super::*;
+
+    fn draft_with(signature: Option<SignatureBlock>) -> Draft {
+        Draft {
+            id: DraftId::new(),
+            account: AccountId::new(),
+            from: EmailAddress::new("an.nguyen@vietsoft.vn"),
+            identity_id: None,
+            content: DraftContent { signature, ..DraftContent::default() },
+            signature_edited: false,
+            is_reply: false,
+            forwarded_message: None,
+            in_reply_to: None,
+            references: Vec::new(),
+            origin: None,
+            message_id: "m@vietsoft.vn".into(),
+            message: None,
+            outbox: None,
+            conflict_copy: false,
+            updated_at: UtcTimestamp::from_millis(0),
+            created_by_agent: false,
+            calendar_reply: None,
+            read_receipt: None,
+        }
+    }
+
+    #[test]
+    fn a_blank_draft_shows_the_saved_signature_and_keeps_it_untouched() {
+        let sig = SignatureBlock { text: "An Nguyễn\nPhòng Kinh doanh".into(), html: "<p>An Nguyễn</p>".into() };
+        let mut c = Compose::from_draft(&draft_with(Some(sig.clone())));
+        assert_eq!(c.signature, "An Nguyễn\nPhòng Kinh doanh", "visible in the window");
+        c.text = "Chào chị,".into();
+        assert_eq!(c.content().signature, Some(sig), "untouched: the engine's block, HTML included");
+
+        c.signature = "An — gửi từ máy tính".into();
+        assert_eq!(c.content().signature, Some(SignatureBlock { text: "An — gửi từ máy tính".into(), html: String::new() }));
+        c.signature = "  \n".into();
+        assert_eq!(c.content().signature, None, "cleared: no signature");
+
+        let mut none = Compose::from_draft(&draft_with(None));
+        assert_eq!(none.content().signature, None);
+        none.signature = "Thân,".into();
+        assert_eq!(none.content().signature.map(|s| s.text), Some("Thân,".into()));
+    }
 
     #[test]
     fn recipient_fields_keep_names_and_skip_blanks() {

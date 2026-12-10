@@ -1,5 +1,10 @@
 //! Folder management (online, mirrored locally) and filter rules
 //! (folders-labels-rules › Folder Hierarchy; Sieve & Client-Side Rules).
+//!
+//! An account without a connected server (the offline sample mailbox, an account whose server
+//! is not attached) keeps its folders on this device only: they are created, renamed, moved
+//! and deleted in the local store. A folder that exists only locally (no server reference) is
+//! handled the same way on any account; synchronisation never removes such a folder.
 
 use std::collections::HashMap;
 
@@ -8,7 +13,7 @@ use vietmail_model::{Rule, SieveMailbox, compile_sieve};
 use vietmail_ports::{MailboxRecord, StoreMutation};
 
 use crate::api::{CommandResult, DomainEvent};
-use crate::core::{Core, put_setting};
+use crate::core::{Core, lock, put_setting};
 use crate::sync::RULES;
 
 impl Core {
@@ -31,7 +36,19 @@ impl Core {
         mailbox.server.clone().ok_or(ErrorCode::InvalidInput { field: InputField::Mailbox })
     }
 
-    /// Creates a folder on the server, then locally; returns its id.
+    /// No server is attached to the account: folder changes stay on this device.
+    pub(crate) fn is_local_only(&self, account: AccountId) -> bool {
+        lock(&self.accounts).is_ok_and(|map| !map.contains_key(&account))
+    }
+
+    /// Two sibling folders never share a name (a server would refuse it too).
+    fn refuse_duplicate(all: &[MailboxRecord], name: &str, parent: Option<MailboxId>, except: Option<MailboxId>) -> Result<(), ErrorCode> {
+        let taken = all.iter().any(|m| m.parent == parent && Some(m.id) != except && m.name.trim().eq_ignore_ascii_case(name.trim()));
+        if taken { Err(ErrorCode::InvalidInput { field: InputField::Mailbox }) } else { Ok(()) }
+    }
+
+    /// Creates a folder on the server, then locally; returns its id. Without a server the
+    /// folder is created locally only.
     pub(crate) async fn create_folder(&self, account: AccountId, name: &str, parent: Option<MailboxId>) -> Result<MailboxId, ErrorCode> {
         if name.trim().is_empty() {
             return Err(ErrorCode::InvalidInput { field: InputField::Mailbox });
@@ -40,6 +57,19 @@ impl Core {
             Some(p) => Some(self.mailbox(account, p)?),
             None => None,
         };
+        if self.is_local_only(account) {
+            let anchor = match &parent_rec {
+                Some(p) => p.id,
+                None => self.mailbox_by_role(account, vietmail_core_types::MailboxRole::Inbox).map(|m| m.id).unwrap_or_default(),
+            };
+            self.refuse_read_only(account, anchor)?;
+            Self::refuse_duplicate(&self.mailboxes(account)?, name, parent, None)?;
+            let id = MailboxId::new();
+            let record = MailboxRecord { id, name: name.trim().to_owned(), parent, role: None, server: None, rights: None };
+            self.commit(account, vec![StoreMutation::UpsertMailbox { mailbox: record }])?;
+            self.emit(DomainEvent::MailboxesChanged { account });
+            return Ok(id);
+        }
         // A top-level folder of a read-only share is refused on the share's root (its Inbox).
         let anchor = match &parent_rec {
             Some(p) => p.id,
@@ -91,6 +121,17 @@ impl Core {
             Some(None) => Some(None),
             None => None,
         };
+        if self.is_local_only(account) || target.server.is_none() {
+            // Nothing on a server to rename: the local record (and its place in the tree) changes.
+            let new_parent = parent.unwrap_or(target.parent);
+            Self::refuse_duplicate(&all, &new_name, new_parent, Some(mailbox))?;
+            let mut updated = target;
+            updated.name = new_name.trim().to_owned();
+            updated.parent = new_parent;
+            self.commit(account, vec![StoreMutation::UpsertMailbox { mailbox: updated }])?;
+            self.emit(DomainEvent::MailboxesChanged { account });
+            return Ok(CommandResult::Mailbox { mailbox });
+        }
         let parent_ref: Option<Option<ServerMailboxRef>> =
             parent_rec.as_ref().map(|p| p.as_ref().map(Self::server_ref).transpose()).transpose()?;
         let old_ref = Self::server_ref(&target)?;
@@ -126,7 +167,8 @@ impl Core {
         Ok(CommandResult::Mailbox { mailbox })
     }
 
-    /// Deletes an empty folder; system folders are refused before anything is sent.
+    /// Deletes a folder without subfolders; system folders are refused before anything is
+    /// sent. Without a server (or for a folder that exists only locally) the deletion is local.
     pub(crate) async fn delete_folder(&self, account: AccountId, mailbox: MailboxId) -> Result<CommandResult, ErrorCode> {
         let all = self.mailboxes(account)?;
         let target = all.iter().find(|m| m.id == mailbox).cloned().ok_or(ErrorCode::NotFound {
@@ -137,7 +179,7 @@ impl Core {
         if all.iter().any(|m| m.parent == Some(mailbox)) {
             return Err(ErrorCode::InvalidInput { field: InputField::Mailbox });
         }
-        if let Some(server) = &target.server {
+        if let Some(server) = target.server.as_ref().filter(|_| !self.is_local_only(account)) {
             let backend = self.backend(account)?;
             backend.delete_mailbox(server).await.inspect_err(|e| self.on_server_error(account, e))?;
         }

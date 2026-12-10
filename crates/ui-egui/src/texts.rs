@@ -2,12 +2,56 @@
 //! speaks codes; only the frontend chooses words.
 
 use vietmail_core_types::{
-    AttachmentBlockReason, AuthWarning, CalendarTime, ErrorCode, PhishingWarning, SignatureCoverage, SignatureReport, SignatureStatus,
-    UnverifiableReason, UtcTimestamp,
+    AttachmentBlockReason, AuthWarning, CalendarTime, ErrorCode, PhishingWarning, RequiredCapability, SignatureCoverage, SignatureReport,
+    SignatureStatus, UnverifiableReason, UtcTimestamp,
 };
+use vietmail_engine::CalendarSync;
 
 /// Vietnam has one time zone without daylight saving (UTC+7). The demo shows every date in it.
 pub const ICT_OFFSET_MINUTES: i64 = 7 * 60;
+
+/// Why the blocked-images banner of a message in Thư rác offers no way to show them.
+pub const JUNK_IMAGES_BLOCKED: &str = "Thư trong Thư rác luôn bị chặn ảnh để đảm bảo an toàn; chuyển thư ra khỏi Thư rác nếu bạn tin người gửi.";
+
+/// The toast after answering a meeting invitation. The iMIP reply waits in Hộp thư đi until
+/// the outbox sends it, so it is "queued", never "sent", at this point.
+#[must_use]
+pub fn rsvp_queued(calendar: &CalendarSync) -> (String, bool) {
+    const QUEUED: &str = "Đã xếp hàng phản hồi trong Hộp thư đi (sẽ gửi khi có kết nối)";
+    match calendar {
+        CalendarSync::Synced => (format!("{QUEUED}; đã cập nhật VietCalendar."), false),
+        CalendarSync::Missing => (format!("{QUEUED}. Máy chưa có VietCalendar nên lịch chưa được cập nhật."), false),
+        CalendarSync::Failed { error } => (format!("{QUEUED}, nhưng VietCalendar báo lỗi: {}", self::error(error)), true),
+    }
+}
+
+/// A service or server feature by the name users know it by.
+#[must_use]
+pub fn capability(c: &RequiredCapability) -> String {
+    match c {
+        RequiredCapability::Sieve => "bộ lọc thư trên máy chủ (Sieve)".into(),
+        RequiredCapability::AutoReply => "trả lời tự động trên máy chủ".into(),
+        RequiredCapability::DelayedSend => "hẹn giờ gửi trên máy chủ".into(),
+        RequiredCapability::CancelSubmission => "hủy thư đã hẹn gửi trên máy chủ".into(),
+        RequiredCapability::Sharing => "chia sẻ hộp thư".into(),
+        RequiredCapability::Identities => "danh tính gửi thư trên máy chủ".into(),
+        RequiredCapability::ConditionalStore => "đồng bộ có điều kiện (CONDSTORE)".into(),
+        RequiredCapability::Push => "nhận thư tức thời (push)".into(),
+        RequiredCapability::Starttls => "kết nối bảo mật STARTTLS".into(),
+        RequiredCapability::AuthMechanism => "cách đăng nhập mà máy chủ yêu cầu".into(),
+        RequiredCapability::OneClickUnsubscribe => "dịch vụ hủy đăng ký một chạm".into(),
+        RequiredCapability::SpellChecker => "dịch vụ kiểm tra chính tả".into(),
+        RequiredCapability::CloudUpload => "dịch vụ tải tệp lên lưu trữ đám mây".into(),
+        RequiredCapability::PrintService => "dịch vụ in hệ thống".into(),
+        RequiredCapability::CalendarBridge => "VietCalendar".into(),
+        RequiredCapability::SuiteAppLauncher => "trình mở ứng dụng VietSoft Suite".into(),
+        RequiredCapability::SuiteApp { app } => app.name().into(),
+        RequiredCapability::AttachmentWriter => "dịch vụ lưu tệp đính kèm".into(),
+        RequiredCapability::AiAssistant => "Trợ lý AI".into(),
+        RequiredCapability::SpeechRecognition => "nhận dạng giọng nói của Windows".into(),
+        RequiredCapability::TextToSpeech => "giọng đọc của Windows".into(),
+    }
+}
 
 /// `dd/mm/yyyy hh:mm` in Vietnam time.
 #[must_use]
@@ -137,7 +181,7 @@ pub fn error(e: &ErrorCode) -> String {
         ErrorCode::CapabilityMissing { capability: vietmail_core_types::RequiredCapability::AiAssistant } => {
             "Chưa bật Trợ lý AI: chọn nhà cung cấp trong Cài đặt › Trợ lý AI.".into()
         }
-        ErrorCode::CapabilityMissing { capability } => format!("Chưa có dịch vụ cần thiết: {}.", code(capability)),
+        ErrorCode::CapabilityMissing { capability } => format!("Máy này chưa có {}.", self::capability(capability)),
         ErrorCode::EncryptedContentBlockedForCloudAi => {
             "Thư (hoặc hội thoại) đã mã hóa S/MIME / OpenPGP: VietMail không gửi nội dung này tới AI đám mây. Dùng mô hình chạy trên máy (Ollama, LM Studio) nếu cần.".into()
         }
@@ -240,6 +284,30 @@ mod tests {
             tzid: tzid.map(str::to_owned),
             utc: utc.map(UtcTimestamp::from_millis),
         }
+    }
+
+    #[test]
+    fn missing_services_are_named_in_plain_vietnamese() {
+        for (capability, name) in [
+            (RequiredCapability::SpellChecker, "dịch vụ kiểm tra chính tả"),
+            (RequiredCapability::PrintService, "dịch vụ in hệ thống"),
+            (RequiredCapability::CloudUpload, "lưu trữ đám mây"),
+        ] {
+            let text = error(&ErrorCode::CapabilityMissing { capability });
+            assert!(text.contains(name), "{text}");
+            assert!(!text.contains('_') && !text.contains('{'), "no wire code shown: {text}");
+        }
+    }
+
+    #[test]
+    fn an_answered_invitation_is_queued_not_sent() {
+        for calendar in [CalendarSync::Synced, CalendarSync::Missing, CalendarSync::Failed { error: ErrorCode::NetworkUnavailable }] {
+            let (text, _) = rsvp_queued(&calendar);
+            assert!(text.starts_with("Đã xếp hàng phản hồi"), "{text}");
+            assert!(!text.contains("Đã gửi"), "{text}");
+        }
+        assert!(rsvp_queued(&CalendarSync::Missing).0.contains("chưa có VietCalendar"));
+        assert!(rsvp_queued(&CalendarSync::Failed { error: ErrorCode::NetworkUnavailable }).1, "a calendar failure is an error toast");
     }
 
     #[test]

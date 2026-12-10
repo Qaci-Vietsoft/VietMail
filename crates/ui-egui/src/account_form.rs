@@ -6,14 +6,25 @@
 //!   on a loopback address; VietMail never sees the password. Gmail and Outlook / Microsoft 365
 //!   fill in their endpoints and scopes; Stalwart and other servers take them by hand. The
 //!   Client ID is the user's (or the organisation's) own desktop app registration.
+//!
+//! With Gmail chosen, a **Đăng nhập bằng Google** block sits above both: one click when a Google
+//! desktop OAuth client is set up (`google-oauth.json` in the data directory, or the
+//! environment), the address and servers being found by the host; otherwise a button imports the
+//! `client_secret_….json` downloaded from Google Cloud Console.
 
+use std::ffi::OsString;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use vietmail_core_types::{EmailAddress, ProviderKind};
-use vietmail_host::{EndpointConfig, NewAccount, NewOAuthAccount, OAuthConfig, ServerConfig, TlsMode};
+use vietmail_host::{
+    EndpointConfig, GoogleOAuthConfig, NewAccount, NewOAuthAccount, OAuthConfig, ServerConfig, TlsMode,
+    import_google_oauth_file,
+};
 use zeroize::Zeroizing;
 
 use crate::icons::Icon;
+use crate::texts::google;
 use crate::theme::Tone;
 use crate::widgets::{self, Kind};
 
@@ -88,6 +99,17 @@ pub enum FormAction {
     Submit,
     /// Stop waiting for the browser sign-in.
     CancelSignIn,
+    /// "Đăng nhập bằng Google" (the configured Google client).
+    GoogleSignIn,
+    /// "Nhập tệp Google OAuth JSON…": pick a `client_secret_….json`.
+    ImportGoogleJson,
+}
+
+/// Whether a Google desktop OAuth client is set up for `data_dir` (a readable, valid
+/// `google-oauth.json`, or the environment read through `read`).
+#[must_use]
+pub fn google_configured(data_dir: &Path, read: impl Fn(&str) -> Option<OsString>) -> bool {
+    GoogleOAuthConfig::load_with(data_dir, read).is_ok_and(|config| config.is_some())
 }
 
 /// A validated account to add.
@@ -117,13 +139,26 @@ pub struct AccountForm {
     /// Space-separated, as providers document them.
     scopes: String,
     pub error: Option<String>,
+    /// A success note (the Google client file was imported).
+    pub notice: Option<String>,
     pub busy: bool,
     /// When the browser sign-in started (`None`: not waiting for it).
     waiting_since: Option<Instant>,
+    /// A Google desktop OAuth client is set up: "Đăng nhập bằng Google" is one click.
+    google_ready: bool,
 }
 
 impl Default for AccountForm {
     fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+impl AccountForm {
+    /// An empty form on Gmail; `google_ready` when a Google client is set up
+    /// ([`google_configured`]).
+    #[must_use]
+    pub fn new(google_ready: bool) -> Self {
         let mut form = Self {
             preset: Preset::Gmail,
             method: AuthMethod::Password,
@@ -143,11 +178,41 @@ impl Default for AccountForm {
             token_endpoint: String::new(),
             scopes: String::new(),
             error: None,
+            notice: None,
             busy: false,
             waiting_since: None,
+            google_ready,
         };
         form.apply_preset();
         form
+    }
+
+    /// The "Đăng nhập bằng Google" block is shown (Gmail is chosen).
+    #[must_use]
+    pub fn shows_google(&self) -> bool {
+        self.preset == Preset::Gmail
+    }
+
+    /// "Đăng nhập bằng Google" needs no further set-up.
+    #[must_use]
+    pub const fn google_ready(&self) -> bool {
+        self.google_ready
+    }
+
+    /// Imports a downloaded `client_secret_….json` into `data_dir`; on success the 1-click
+    /// sign-in is enabled, otherwise the form says why.
+    pub fn import_google_json(&mut self, data_dir: &Path, source: &Path) {
+        match import_google_oauth_file(data_dir, source) {
+            Ok(_) => {
+                self.google_ready = true;
+                self.error = None;
+                self.notice = Some(google::IMPORTED.to_owned());
+            }
+            Err(e) => {
+                self.notice = None;
+                self.error = Some(google::import_error(&e));
+            }
+        }
     }
 }
 
@@ -199,6 +264,7 @@ impl AccountForm {
     pub fn start_waiting(&mut self, now: Instant) {
         self.busy = true;
         self.error = None;
+        self.notice = None;
         self.waiting_since = Some(now);
     }
 
@@ -330,8 +396,8 @@ impl AccountForm {
             .max_height(height)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
-                    ui.add_enabled_ui(!self.busy, |ui| self.fields(ui));
-                    action = self.footer(ui);
+                    action = ui.add_enabled_ui(!self.busy, |ui| self.fields(ui)).inner;
+                    action = self.footer(ui).or(action);
                 });
             });
         if self.waiting() {
@@ -340,7 +406,33 @@ impl AccountForm {
         action
     }
 
-    fn fields(&mut self, ui: &mut eframe::egui::Ui) {
+    /// The 1-click Google block: the sign-in button, or how to set up the Google client.
+    fn google_block(&self, ui: &mut eframe::egui::Ui) -> Option<FormAction> {
+        use eframe::egui::RichText;
+        let mut action = None;
+        if self.google_ready {
+            widgets::banner(ui, Tone::Info, Some(Icon::Globe), |ui| {
+                ui.label(RichText::new(google::READY).small());
+                ui.add_space(4.0);
+                if widgets::button(ui, Kind::Primary, Some(Icon::ExternalLink), google::SIGN_IN, 34.0).clicked() {
+                    action = Some(FormAction::GoogleSignIn);
+                }
+            });
+        } else {
+            widgets::banner(ui, Tone::Wait, Some(Icon::Info), |ui| {
+                ui.label(RichText::new(google::MISSING).small());
+                ui.add_space(4.0);
+                if widgets::button(ui, Kind::Secondary, Some(Icon::File), google::IMPORT, 30.0).clicked() {
+                    action = Some(FormAction::ImportGoogleJson);
+                }
+            });
+        }
+        ui.add_space(4.0);
+        ui.label(RichText::new(google::MANUAL).small().weak());
+        action
+    }
+
+    fn fields(&mut self, ui: &mut eframe::egui::Ui) -> Option<FormAction> {
         use eframe::egui::{self, TextEdit};
         let mut method = self.method;
         widgets::segmented(
@@ -359,6 +451,12 @@ impl AccountForm {
         if before != self.preset {
             self.apply_preset();
         }
+        let action = if self.shows_google() {
+            ui.add_space(6.0);
+            self.google_block(ui)
+        } else {
+            None
+        };
         let field = (ui.available_width() - 130.0).clamp(180.0, 360.0);
         egui::Grid::new("account-fields").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
             ui.label("Email");
@@ -444,12 +542,16 @@ impl AccountForm {
         if let Some(note) = note {
             ui.add(egui::Label::new(egui::RichText::new(note).small()).wrap());
         }
+        action
     }
 
     fn footer(&mut self, ui: &mut eframe::egui::Ui) -> Option<FormAction> {
         let mut action = None;
         if let Some(e) = &self.error {
             widgets::banner(ui, Tone::Bad, Some(Icon::Alert), |ui| ui.label(e));
+        }
+        if let Some(note) = &self.notice {
+            widgets::banner(ui, Tone::Ok, Some(Icon::Check), |ui| ui.label(note));
         }
         if let Some(left) = self.seconds_left(Instant::now()) {
             widgets::banner(ui, Tone::Info, Some(Icon::Globe), |ui| {
@@ -569,6 +671,63 @@ mod tests {
         form.set_preset(Preset::Outlook);
         assert_eq!(form.client_id.trim(), "client-123");
         assert_eq!(form.preset.oauth().unwrap().token_endpoint, form.token_endpoint);
+    }
+
+    const CONSOLE_JSON: &str = r#"{"installed":{"client_id":"123-abc.apps.googleusercontent.com","client_secret":"GOCSPX-x","auth_uri":"https://accounts.google.com/o/oauth2/auth","token_uri":"https://oauth2.googleapis.com/token","redirect_uris":["http://localhost"]}}"#;
+
+    /// multi-account › 1-click Google: the block shows for Gmail, ready or asking for the file.
+    #[test]
+    fn the_google_block_follows_the_preset_and_the_client_set_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let no_env = |_: &str| None;
+        assert!(!google_configured(dir.path(), no_env));
+        let form = AccountForm::new(google_configured(dir.path(), no_env));
+        assert!(form.shows_google() && !form.google_ready(), "Gmail is the default preset");
+        let mut form = AccountForm::new(true);
+        assert!(form.shows_google() && form.google_ready());
+        for other in [Preset::Outlook, Preset::Imap, Preset::Stalwart] {
+            form.set_preset(other);
+            assert!(!form.shows_google(), "{other:?}");
+        }
+        form.set_preset(Preset::Gmail);
+        form.set_method(AuthMethod::OAuth);
+        assert!(form.shows_google(), "the manual OAuth path keeps the 1-click block above it");
+
+        let env = |key: &str| (key == vietmail_host::GOOGLE_CLIENT_ID_VAR).then(|| "env-id".into());
+        assert!(google_configured(dir.path(), env));
+        std::fs::write(dir.path().join(vietmail_host::GOOGLE_OAUTH_FILE), "{ broken").unwrap();
+        assert!(!google_configured(dir.path(), no_env), "an unusable file asks for a new one");
+        std::fs::write(dir.path().join(vietmail_host::GOOGLE_OAUTH_FILE), CONSOLE_JSON).unwrap();
+        assert!(google_configured(dir.path(), no_env));
+    }
+
+    /// multi-account › 1-click Google: importing the Console file enables the 1-click button; a
+    /// bad file says why and changes nothing.
+    #[test]
+    fn importing_the_google_client_file_enables_one_click_sign_in() {
+        let downloads = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let no_env = |_: &str| None;
+        let mut form = AccountForm::new(false);
+
+        let bad = downloads.path().join("web-client.json");
+        std::fs::write(&bad, r#"{"web":{"client_id":"w","client_secret":"s"}}"#).unwrap();
+        form.import_google_json(data.path(), &bad);
+        assert!(!form.google_ready() && form.notice.is_none());
+        assert!(form.error.as_deref().unwrap().contains("Desktop app"));
+        assert!(!google_configured(data.path(), no_env));
+
+        form.import_google_json(data.path(), &downloads.path().join("missing.json"));
+        assert!(form.error.as_deref().unwrap().starts_with("Không nhập được tệp Google OAuth"));
+
+        let good = downloads.path().join("client_secret_123-abc.apps.googleusercontent.com.json");
+        std::fs::write(&good, CONSOLE_JSON).unwrap();
+        form.import_google_json(data.path(), &good);
+        assert!(form.google_ready() && form.error.is_none());
+        assert_eq!(form.notice.as_deref(), Some(google::IMPORTED));
+        assert!(google_configured(data.path(), no_env));
+        form.start_waiting(Instant::now());
+        assert!(form.notice.is_none(), "the sign-in replaces the note");
     }
 
     #[test]

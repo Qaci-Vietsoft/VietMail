@@ -12,18 +12,30 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
-use vietmail_core_types::{AccountId, ErrorCode, OAuthFailure, PlatformService, Protocol, UtcTimestamp};
+use vietmail_core_types::{AccountId, EmailAddress, ErrorCode, OAuthFailure, PlatformService, Protocol, UtcTimestamp};
 use vietmail_ports::Clock;
 use zeroize::Zeroizing;
 
 use crate::auth::TokenSource;
-use crate::http::HttpClient;
+use crate::http::{Auth, HttpClient};
 
 const INVALID: ErrorCode = ErrorCode::OAuthFailed { reason: OAuthFailure::InvalidResponse };
 /// Largest redirect request read from the browser.
 const MAX_REQUEST: usize = 16 * 1024;
 /// Refresh this long before the access token expires.
 const EXPIRY_MARGIN_MS: i64 = 60_000;
+/// Largest user-info reply read (a few hundred bytes in practice).
+const MAX_USERINFO: usize = 64 * 1024;
+
+/// Google's sign-in page.
+pub const GOOGLE_AUTHORIZE_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
+/// Google's token endpoint.
+pub const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+/// Google's OpenID Connect user-info endpoint (the signed-in address, when the token reply has
+/// no `id_token`).
+pub const GOOGLE_USERINFO_URL: &str = "https://openidconnect.googleapis.com/v1/userinfo";
+/// Gmail over IMAP/SMTP, plus the OpenID identity that names the signed-in address.
+pub const GOOGLE_SCOPES: [&str; 4] = ["https://mail.google.com/", "openid", "email", "profile"];
 
 /// An authorization server.
 #[derive(Clone, PartialEq, Eq)]
@@ -48,15 +60,16 @@ impl std::fmt::Debug for OAuthProvider {
 }
 
 impl OAuthProvider {
-    /// Gmail over IMAP/SMTP (`https://mail.google.com/`).
+    /// Gmail over IMAP/SMTP (`https://mail.google.com/`) with the OpenID identity
+    /// ([`GOOGLE_SCOPES`]).
     #[must_use]
     pub fn google(client_id: &str, client_secret: Option<&str>) -> Self {
         Self {
-            authorize_url: "https://accounts.google.com/o/oauth2/v2/auth".into(),
-            token_url: "https://oauth2.googleapis.com/token".into(),
+            authorize_url: GOOGLE_AUTHORIZE_URL.into(),
+            token_url: GOOGLE_TOKEN_URL.into(),
             client_id: client_id.into(),
             client_secret: client_secret.map(Into::into),
-            scopes: vec!["https://mail.google.com/".into()],
+            scopes: GOOGLE_SCOPES.map(Into::into).into(),
         }
     }
 
@@ -123,6 +136,21 @@ pub fn authorization_url(
     redirect_uri: &str,
     login_hint: Option<&str>,
 ) -> Result<String, ErrorCode> {
+    authorization_url_with(provider, session, redirect_uri, login_hint, &[])
+}
+
+/// [`authorization_url`] with provider-specific parameters appended (Google:
+/// `prompt=select_account consent`, so an account added again still gets a refresh token).
+///
+/// # Errors
+/// `oauth_failed { invalid_response }` for an unusable provider URL.
+pub fn authorization_url_with(
+    provider: &OAuthProvider,
+    session: &PkceSession,
+    redirect_uri: &str,
+    login_hint: Option<&str>,
+    extra: &[(&str, &str)],
+) -> Result<String, ErrorCode> {
     let scope = provider.scopes.join(" ");
     let mut params = vec![
         ("response_type", "code"),
@@ -138,6 +166,7 @@ pub fn authorization_url(
     if let Some(hint) = login_hint {
         params.push(("login_hint", hint));
     }
+    params.extend_from_slice(extra);
     let url = url::Url::parse_with_params(&provider.authorize_url, &params).map_err(|_| INVALID)?;
     if url.scheme() != "https" {
         return Err(INVALID);
@@ -266,11 +295,13 @@ async fn read_request_target(sock: &mut tokio::net::TcpStream) -> Option<String>
     }
 }
 
-/// Tokens from the token endpoint. Both are wiped when dropped.
+/// Tokens from the token endpoint. All are wiped when dropped.
 pub struct TokenSet {
     pub access_token: Zeroizing<String>,
     pub refresh_token: Option<Zeroizing<String>>,
     pub expires_in_secs: Option<u64>,
+    /// The OpenID Connect identity, when `openid` was among the scopes.
+    pub id_token: Option<Zeroizing<String>>,
 }
 
 impl std::fmt::Debug for TokenSet {
@@ -304,6 +335,7 @@ pub fn parse_token_response(status: u16, body: &[u8], account: AccountId) -> Res
             access_token: Zeroizing::new(a.to_owned()),
             refresh_token: json.get("refresh_token").and_then(|t| t.as_str()).map(|t| Zeroizing::new(t.to_owned())),
             expires_in_secs: json.get("expires_in").and_then(serde_json::Value::as_u64),
+            id_token: json.get("id_token").and_then(|t| t.as_str()).filter(|t| !t.is_empty()).map(|t| Zeroizing::new(t.to_owned())),
         }),
         _ => Err(INVALID),
     }
@@ -333,6 +365,98 @@ pub async fn exchange_code(
     }
     let resp = http.post_form(&provider.token_url, &form).await?;
     parse_token_response(resp.status, &resp.body, account)
+}
+
+/// A single mailbox address (`local@domain.tld`) as an identity provider reports it, or `None`.
+fn mailbox_address(raw: &str) -> Option<EmailAddress> {
+    let addr = raw.trim();
+    let (local, domain) = addr.split_once('@')?;
+    let forbidden = |c: char| c.is_whitespace() || c.is_control() || "<>()[],;:\\\"@".contains(c);
+    let label_ok = |label: &str| !label.is_empty() && !label.starts_with('-') && !label.ends_with('-');
+    let ok = addr.len() <= 254
+        && !local.is_empty()
+        && local.len() <= 64
+        && !local.chars().any(forbidden)
+        && domain.contains('.')
+        && !domain.chars().any(|c| forbidden(c) || c == '_')
+        && domain.split('.').all(label_ok);
+    ok.then(|| EmailAddress::new(addr))
+}
+
+/// The verified address in OpenID claims: `email`, unless `email_verified` says otherwise.
+fn verified_email(claims: &serde_json::Value) -> Result<EmailAddress, ErrorCode> {
+    let verified = match claims.get("email_verified") {
+        None => true,
+        Some(serde_json::Value::Bool(v)) => *v,
+        Some(serde_json::Value::String(v)) => v.eq_ignore_ascii_case("true"),
+        Some(_) => false,
+    };
+    let email = claims.get("email").and_then(serde_json::Value::as_str).filter(|_| verified);
+    email.and_then(mailbox_address).ok_or(INVALID)
+}
+
+/// The signed-in address in an OpenID Connect `id_token` received straight from the token
+/// endpoint over TLS: per OpenID Connect Core §3.1.3.7 that TLS server validation stands in for
+/// the signature check. The token must be meant for this client (`aud`).
+///
+/// # Errors
+/// `oauth_failed { invalid_response }` for a malformed token, another audience, or a missing,
+/// unverified or invalid address.
+pub fn email_from_id_token(id_token: &str, client_id: &str) -> Result<EmailAddress, ErrorCode> {
+    let mut parts = id_token.split('.');
+    let (Some(_), Some(payload), Some(_), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return Err(INVALID);
+    };
+    let bytes = Zeroizing::new(URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).map_err(|_| INVALID)?);
+    let claims: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
+    let audience = match claims.get("aud") {
+        Some(serde_json::Value::String(aud)) => aud == client_id,
+        Some(serde_json::Value::Array(all)) => all.iter().any(|aud| aud.as_str() == Some(client_id)),
+        _ => false,
+    };
+    if !audience {
+        return Err(INVALID);
+    }
+    verified_email(&claims)
+}
+
+/// Asks the OpenID Connect user-info endpoint for the address the access token belongs to.
+///
+/// # Errors
+/// Transport errors, `server_temporarily_unavailable { oauth }` for 5xx,
+/// `oauth_failed { invalid_response }` for any other refusal or a missing, unverified or invalid
+/// address.
+pub async fn fetch_userinfo_email(http: &HttpClient, userinfo_url: &str, access_token: &str) -> Result<EmailAddress, ErrorCode> {
+    let resp = http.get(userinfo_url, &Auth::Bearer(access_token), MAX_USERINFO).await?;
+    if resp.status >= 500 {
+        return Err(ErrorCode::ServerTemporarilyUnavailable { protocol: Protocol::OAuth });
+    }
+    if !(200..300).contains(&resp.status) {
+        return Err(INVALID);
+    }
+    let claims: serde_json::Value = serde_json::from_slice(&resp.body).map_err(|_| INVALID)?;
+    verified_email(&claims)
+}
+
+/// The signed-in account's address: from the token reply's `id_token` when it holds one for
+/// this client, otherwise from `userinfo_url` with the new access token.
+///
+/// # Errors
+/// `oauth_failed { invalid_response }` when neither names a verified address; the errors of
+/// [`fetch_userinfo_email`].
+pub async fn signed_in_email(
+    http: &HttpClient,
+    tokens: &TokenSet,
+    client_id: &str,
+    userinfo_url: Option<&str>,
+) -> Result<EmailAddress, ErrorCode> {
+    if let Some(Ok(address)) = tokens.id_token.as_ref().map(|token| email_from_id_token(token, client_id)) {
+        return Ok(address);
+    }
+    match userinfo_url {
+        Some(url) => fetch_userinfo_email(http, url, &tokens.access_token).await,
+        None => Err(INVALID),
+    }
 }
 
 /// Called with a rotated refresh token so it can be persisted (secret store).
@@ -468,6 +592,74 @@ impl TokenSource for RefreshingTokens {
 mod tests {
     use super::*;
 
+    /// What the loopback stand-in server received.
+    struct Received {
+        method: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    impl Received {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+        }
+    }
+
+    /// Reads one HTTP/1.1 request (headers and a `Content-Length` body).
+    async fn read_one(sock: &mut tokio::net::TcpStream) -> Option<Received> {
+        let mut buf = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        let head_end = loop {
+            if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i + 4;
+            }
+            let n = sock.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+        let mut lines = head.split("\r\n");
+        let method = lines.next()?.split(' ').next()?.to_owned();
+        let headers: Vec<(String, String)> = lines
+            .filter_map(|l| l.split_once(':').map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned())))
+            .collect();
+        let len = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-length")).map_or(0, |(_, v)| v.parse().unwrap());
+        let mut body = buf[head_end..].to_vec();
+        while body.len() < len {
+            let n = sock.read(&mut chunk).await.ok()?;
+            body.extend_from_slice(&chunk[..n]);
+        }
+        Some(Received { method, headers, body })
+    }
+
+    /// A plain-HTTP token / user-info server on the loopback address (one request per
+    /// connection), and what it received.
+    async fn loopback_server(
+        reply: impl Fn(&Received) -> (u16, String) + Send + Sync + 'static,
+    ) -> (String, Arc<std::sync::Mutex<Vec<Received>>>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let Some(request) = read_one(&mut sock).await else { continue };
+                let (status, body) = reply(&request);
+                log.lock().unwrap().push(request);
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(body.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), seen)
+    }
+
     /// RFC 7636 Appendix B test vector.
     #[test]
     fn s256_challenge_matches_the_rfc_vector() {
@@ -536,6 +728,167 @@ mod tests {
         let code = lb.wait_for_code("s1", Duration::from_secs(10)).await.unwrap();
         assert_eq!(code.as_str(), "the-code");
         browser.await.unwrap();
+    }
+
+    /// An unsigned JWT carrying `claims` (only the payload is read).
+    fn id_token(claims: &serde_json::Value) -> String {
+        let part = |v: &[u8]| URL_SAFE_NO_PAD.encode(v);
+        format!("{}.{}.{}", part(br#"{"alg":"RS256"}"#), part(claims.to_string().as_bytes()), part(b"sig"))
+    }
+
+    fn loopback_http() -> HttpClient {
+        HttpClient::with_loopback_http(&crate::tls::TrustAnchors::Platform, Duration::from_secs(10)).unwrap()
+    }
+
+    fn form_of(request: &Received) -> std::collections::HashMap<String, String> {
+        url::form_urlencoded::parse(&request.body).into_owned().collect()
+    }
+
+    /// multi-account › 1-click Google: the desktop client's secret goes to the token endpoint on
+    /// the code exchange and on every refresh, and nowhere else.
+    #[tokio::test]
+    async fn the_client_secret_is_sent_on_the_exchange_and_the_refresh() {
+        let (base, seen) = loopback_server(|request| {
+            let form = form_of(request);
+            let body = if form["grant_type"] == "authorization_code" {
+                r#"{"access_token":"at-1","refresh_token":"rt-1","expires_in":3600,"token_type":"Bearer"}"#
+            } else {
+                r#"{"access_token":"at-2","expires_in":3600}"#
+            };
+            (200, body.into())
+        })
+        .await;
+        let mut provider = OAuthProvider::google("cid.apps.googleusercontent.com", Some("GOCSPX-desktop"));
+        provider.token_url = format!("{base}/token");
+        let http = loopback_http();
+        let account = AccountId::new();
+        let tokens = exchange_code(&http, &provider, "the-code", "the-verifier", "http://127.0.0.1:5/", account).await.unwrap();
+        assert_eq!(tokens.access_token.as_str(), "at-1");
+        let source = RefreshingTokens::new(
+            http,
+            provider.clone(),
+            account,
+            Arc::new(vietmail_ports::SystemClock::new()),
+            Zeroizing::new("rt-1".into()),
+            None,
+        );
+        assert_eq!(source.access_token().await.unwrap().as_str(), "at-2");
+        let mut public = provider;
+        public.client_secret = None;
+        exchange_code(&loopback_http(), &public, "c", "v", "http://127.0.0.1:5/", account).await.unwrap();
+        let seen = seen.lock().unwrap();
+        let forms: Vec<_> = seen.iter().map(form_of).collect();
+        assert_eq!(forms.len(), 3);
+        assert!(!forms[2].contains_key("client_secret"), "a public client sends no secret");
+        let forms = &forms[..2];
+        assert_eq!((forms[0]["grant_type"].as_str(), forms[0]["code_verifier"].as_str()), ("authorization_code", "the-verifier"));
+        assert_eq!((forms[1]["grant_type"].as_str(), forms[1]["refresh_token"].as_str()), ("refresh_token", "rt-1"));
+        for form in forms {
+            assert_eq!(form["client_id"], "cid.apps.googleusercontent.com");
+            assert_eq!(form["client_secret"], "GOCSPX-desktop");
+        }
+        assert!(seen.iter().all(|r| r.header("authorization").is_none()), "the secret never travels as a header");
+    }
+
+    #[test]
+    fn debug_output_never_shows_secrets_or_tokens() {
+        let provider = OAuthProvider::google("cid", Some("GOCSPX-desktop"));
+        let shown = format!("{provider:?}");
+        assert!(shown.contains("cid") && !shown.contains("GOCSPX"));
+        let tokens = parse_token_response(
+            200,
+            br#"{"access_token":"ya29.a","refresh_token":"1//r","id_token":"h.p.s","expires_in":1}"#,
+            AccountId::new(),
+        )
+        .unwrap();
+        assert_eq!(tokens.id_token.as_deref().map(String::as_str), Some("h.p.s"));
+        let shown = format!("{tokens:?}");
+        for secret in ["ya29.a", "1//r", "h.p.s"] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
+        let session = PkceSession::new().unwrap();
+        assert!(!format!("{session:?}").contains(session.verifier.as_str()));
+    }
+
+    #[test]
+    fn google_asks_for_mail_and_the_openid_identity() {
+        let provider = OAuthProvider::google("cid", None);
+        assert_eq!(provider.scopes, GOOGLE_SCOPES);
+        let s = PkceSession::new().unwrap();
+        let url = authorization_url_with(&provider, &s, "http://127.0.0.1:1/", None, &[("prompt", "select_account consent")]).unwrap();
+        let q: std::collections::HashMap<_, _> = url::Url::parse(&url).unwrap().query_pairs().into_owned().collect();
+        assert_eq!(q["scope"], "https://mail.google.com/ openid email profile");
+        assert_eq!(q["prompt"], "select_account consent");
+        assert!(!q.contains_key("login_hint"));
+    }
+
+    /// multi-account › 1-click Google: the address comes from the `id_token` meant for this client.
+    #[test]
+    fn the_id_token_names_the_signed_in_address() {
+        let claims = |extra: serde_json::Value| {
+            let mut c = serde_json::json!({"iss":"https://accounts.google.com","aud":"cid","sub":"1","email":"an.nguyen@gmail.com","email_verified":true});
+            if let (Some(c), Some(extra)) = (c.as_object_mut(), extra.as_object()) {
+                c.extend(extra.clone());
+            }
+            id_token(&c)
+        };
+        assert_eq!(email_from_id_token(&claims(serde_json::json!({})), "cid").unwrap().addr, "an.nguyen@gmail.com");
+        assert_eq!(email_from_id_token(&claims(serde_json::json!({"aud":["x","cid"]})), "cid").unwrap().addr, "an.nguyen@gmail.com");
+        assert_eq!(email_from_id_token(&claims(serde_json::json!({"email_verified":"true"})), "cid").unwrap().addr, "an.nguyen@gmail.com");
+        for bad in [
+            claims(serde_json::json!({"aud":"other-client"})),
+            claims(serde_json::json!({"email_verified":false})),
+            claims(serde_json::json!({"email":"not-an-address"})),
+            claims(serde_json::json!({"email":"a b@gmail.com"})),
+            claims(serde_json::json!({"email":"a@b@gmail.com"})),
+            claims(serde_json::json!({"email":"a@localhost"})),
+            claims(serde_json::json!({"email":null})),
+            "only.two".into(),
+            "a.!!!.c".into(),
+            format!("a.{}.c", URL_SAFE_NO_PAD.encode(b"not json")),
+        ] {
+            assert_eq!(email_from_id_token(&bad, "cid"), Err(INVALID), "{bad}");
+        }
+    }
+
+    /// multi-account › 1-click Google: without an `id_token` the user-info endpoint names the
+    /// address, asked with the new access token.
+    #[tokio::test]
+    async fn the_userinfo_endpoint_names_the_address_when_there_is_no_id_token() {
+        let (base, seen) = loopback_server(|request| match request.header("authorization") {
+            Some("Bearer at-ok") => (200, r#"{"sub":"1","email":"binh@gmail.com","email_verified":true}"#.into()),
+            Some("Bearer at-unverified") => (200, r#"{"email":"binh@gmail.com","email_verified":false}"#.into()),
+            Some("Bearer at-down") => (503, "{}".into()),
+            _ => (401, r#"{"error":"invalid_token"}"#.into()),
+        })
+        .await;
+        let http = loopback_http();
+        let url = format!("{base}/v1/userinfo");
+        let tokens = |access: &str, id: Option<String>| TokenSet {
+            access_token: Zeroizing::new(access.into()),
+            refresh_token: None,
+            expires_in_secs: None,
+            id_token: id.map(Zeroizing::new),
+        };
+        let got = signed_in_email(&http, &tokens("at-ok", None), "cid", Some(&url)).await.unwrap();
+        assert_eq!(got.addr, "binh@gmail.com");
+        assert_eq!(seen.lock().unwrap()[0].method, "GET");
+        // An id_token for another client is not trusted: the user-info endpoint decides.
+        let foreign = id_token(&serde_json::json!({"aud":"other","email":"evil@gmail.com"}));
+        let got = signed_in_email(&http, &tokens("at-ok", Some(foreign)), "cid", Some(&url)).await.unwrap();
+        assert_eq!(got.addr, "binh@gmail.com");
+        // A usable id_token needs no request.
+        let before = seen.lock().unwrap().len();
+        let own = id_token(&serde_json::json!({"aud":"cid","email":"chi@gmail.com"}));
+        assert_eq!(signed_in_email(&http, &tokens("at-ok", Some(own)), "cid", Some(&url)).await.unwrap().addr, "chi@gmail.com");
+        assert_eq!(seen.lock().unwrap().len(), before);
+        assert_eq!(signed_in_email(&http, &tokens("at-unverified", None), "cid", Some(&url)).await, Err(INVALID));
+        assert_eq!(signed_in_email(&http, &tokens("at-revoked", None), "cid", Some(&url)).await, Err(INVALID));
+        assert_eq!(
+            signed_in_email(&http, &tokens("at-down", None), "cid", Some(&url)).await,
+            Err(ErrorCode::ServerTemporarilyUnavailable { protocol: Protocol::OAuth })
+        );
+        assert_eq!(signed_in_email(&http, &tokens("at-ok", None), "cid", None).await, Err(INVALID));
     }
 
     #[tokio::test]

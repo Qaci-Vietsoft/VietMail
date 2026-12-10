@@ -24,7 +24,7 @@ use vietmail_engine::{
 use vietmail_host::Host;
 use vietmail_ports::{BrowserLauncher, Clock, MessageRecord, OutboxItem, Page, RemoteMessage, SystemClock};
 
-use crate::account_form::{AccountForm, AuthMethod, FormAction, NewRequest};
+use crate::account_form::{self, AccountForm, AuthMethod, FormAction, NewRequest};
 use crate::bridge::{Bridge, Done, Update};
 use crate::compose::{Compose, ComposeIntent, content_type_for};
 use crate::icons::{self, Icon};
@@ -1501,6 +1501,30 @@ impl DesktopApp {
         }
     }
 
+    /// "Đăng nhập bằng Google": the host finds the address and sets up Gmail; abortable like
+    /// any browser sign-in.
+    fn sign_in_with_google(&mut self) {
+        let Some(form) = &mut self.account_form else { return };
+        form.start_waiting(Instant::now());
+        self.oauth_job = Some(self.bridge.run_abortable(Tag::AccountAdded, move |host| async move {
+            let browser = system_browser()?;
+            host.add_google_account(browser).await.map(Done::Account)
+        }));
+    }
+
+    /// "Nhập tệp Google OAuth JSON…": picks the downloaded client file and saves it beside the
+    /// store (the host reads it from there).
+    fn import_google_client(&mut self) {
+        let Some(form) = &mut self.account_form else { return };
+        let picked = rfd::FileDialog::new()
+            .set_title(texts::google::PICK_TITLE)
+            .add_filter("JSON", &["json"])
+            .pick_file();
+        if let Some(path) = picked {
+            form.import_google_json(&self.data_dir, &path);
+        }
+    }
+
     /// Stops a waiting browser sign-in (the form stays open for another try).
     fn cancel_sign_in(&mut self, note: Option<&str>) {
         if let Some(job) = self.oauth_job.take() {
@@ -1589,7 +1613,8 @@ impl DesktopApp {
                     ui.add_space(6.0);
                 }
                 if widgets::header_button(ui, Icon::Plus, word("Tài khoản"), None, "Thêm tài khoản").clicked() {
-                    self.account_form = Some(AccountForm::default());
+                    let google = account_form::google_configured(&self.data_dir, |key| std::env::var_os(key));
+                    self.account_form = Some(AccountForm::new(google));
                 }
                 let settings = ui
                     .add_enabled_ui(self.account.is_some(), |ui| {
@@ -2443,6 +2468,8 @@ impl eframe::App for DesktopApp {
                 match action {
                     Some(FormAction::Submit) => self.add_account(),
                     Some(FormAction::CancelSignIn) => self.cancel_sign_in(Some("Đã hủy đăng nhập qua trình duyệt.")),
+                    Some(FormAction::GoogleSignIn) => self.sign_in_with_google(),
+                    Some(FormAction::ImportGoogleJson) => self.import_google_client(),
                     None => {}
                 }
             }

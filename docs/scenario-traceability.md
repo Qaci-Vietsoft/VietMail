@@ -29,10 +29,8 @@ The OpenSpec storage and synchronization requirements span MVP and Beta without 
 
 | Status | Scenarios |
 | --- | ---: |
-| Covered | 56 |
+| Covered | 61 |
 | Added coverage | 3 |
-| Pending parallel branch (4.4/5.2) | 3 |
-| Pending parallel branch (4.5) | 2 |
 | Blocked (external hardware/server) | 20 |
 | **Total** | **84** |
 
@@ -40,12 +38,12 @@ The OpenSpec storage and synchronization requirements span MVP and Beta without 
 
 | # | Capability | Requirement | Scenario | Tier | Status | Automated Test (file::fn) |
 | ---: | --- | --- | --- | --- | --- | --- |
-| 1 | accessibility-speech | OS-Native Vietnamese Dictation in Compose | Bật Dictate nhập tiếng Việt và xử lý khi thiếu gói ngôn ngữ hệ điều hành | `[Beta]` | Pending parallel branch (4.5) | — |
-| 2 | accessibility-speech | OS-Native Read Aloud and Immersive Reader | Đọc to email tiếng Việt ở chế độ đọc tập trung | `[Beta]` | Pending parallel branch (4.5) | — |
+| 1 | accessibility-speech | OS-Native Vietnamese Dictation in Compose | Bật Dictate nhập tiếng Việt và xử lý khi thiếu gói ngôn ngữ hệ điều hành | `[Beta]` | Covered | `crates/engine/tests/accessibility_speech.rs::vietnamese_dictation_preserves_the_draft_and_reports_os_failures` |
+| 2 | accessibility-speech | OS-Native Read Aloud and Immersive Reader | Đọc to email tiếng Việt ở chế độ đọc tập trung | `[Beta]` | Covered | `crates/engine/tests/accessibility_speech.rs::read_aloud_receives_the_same_clean_vietnamese_text_as_the_immersive_reader` |
 | 3 | ai-and-mcp | Model Context Protocol (MCP) Gateway with Human-in-the-Loop Send Guard | Agent bên ngoài tạo bản nháp trả lời qua MCP nhưng không thể tự gửi | `[MVP]` | Covered | `apps/vietmail-mcp/src/tests.rs::an_agent_searches_and_drafts_a_reply_but_has_no_way_to_send_it`<br>`apps/vietmail-mcp/src/tests.rs::the_gate_lets_through_agent_drafts_draft_updates_and_labels_only` |
-| 4 | ai-and-mcp | Pluggable AI Provider Architecture (BYOK and Local Models Only) | Cấu hình mô hình cục bộ Ollama hoặc API key BYOK an toàn | `[Beta]` | Pending parallel branch (4.4/5.2) | — |
-| 5 | ai-and-mcp | AI Thread Summarization, Translation, and Tone-Aware Rewriting | Tóm tắt hội thoại thông thường và chặn rò rỉ email mã hóa ra AI cloud | `[Beta]` | Pending parallel branch (4.4/5.2) | — |
-| 6 | ai-and-mcp | AI Smart Reply Suggestions | Chọn một gợi ý trả lời nhanh mở ra bản nháp để người dùng kiểm tra | `[GA]` | Pending parallel branch (4.4/5.2) | — |
+| 4 | ai-and-mcp | Pluggable AI Provider Architecture (BYOK and Local Models Only) | Cấu hình mô hình cục bộ Ollama hoặc API key BYOK an toàn | `[Beta]` | Covered | `crates/engine/tests/ai_assistant.rs::byok_key_lives_in_the_secret_store_only_and_local_models_stay_on_loopback`<br>`crates/net/tests/ai_provider.rs::byok_claude_round_trip_sends_the_key_only_in_its_header_over_tls`<br>`crates/net/tests/ai_provider.rs::ollama_on_loopback_http_round_trip`<br>`crates/net/tests/ai_provider.rs::local_providers_never_leave_the_loopback_address` |
+| 5 | ai-and-mcp | AI Thread Summarization, Translation, and Tone-Aware Rewriting | Tóm tắt hội thoại thông thường và chặn rò rỉ email mã hóa ra AI cloud | `[Beta]` | Covered | `crates/engine/tests/ai_assistant.rs::summarizing_a_six_message_thread_sends_only_clean_text_inside_the_markers`<br>`crates/engine/tests/ai_assistant.rs::decrypted_smime_and_openpgp_mail_never_reaches_a_cloud_provider`<br>`crates/engine/tests/ai_assistant.rs::translating_reads_clean_text_and_rewriting_changes_only_the_draft` |
+| 6 | ai-and-mcp | AI Smart Reply Suggestions | Chọn một gợi ý trả lời nhanh mở ra bản nháp để người dùng kiểm tra | `[GA]` | Covered | `crates/engine/tests/ai_assistant.rs::at_most_three_smart_replies_and_the_chosen_one_only_opens_a_reply_draft`<br>`crates/net/tests/ai_provider.rs::byok_openai_smart_replies_are_capped_at_three` |
 | 7 | compose-automation | Email Signatures Synchronized via JMAP Identity | Tự động chèn chữ ký theo tài khoản và loại thao tác | `[MVP]` | Covered | `crates/engine/tests/compose_outbox.rs::the_signature_follows_the_action_and_the_sending_account_unless_edited` |
 | 8 | compose-automation | Email Signatures Synchronized via JMAP Identity | Đồng bộ chữ ký mặc định lên Stalwart | `[MVP]` | Blocked (external hardware/server) | `crates/engine/tests/compose_outbox.rs::the_default_signature_pair_is_pushed_through_identity_set`<br>`crates/proto-jmap/src/mail.rs::identity_signature_update` |
 | 9 | compose-automation | Reusable Email Templates and Built-In Vietnamese Student Pack | Tạo thư mới từ mẫu dựng sẵn cho sinh viên và mẫu tùy chỉnh | `[MVP]` | Covered | `crates/engine/tests/compose_assistance.rs::a_student_template_fills_a_new_draft_and_stays_unchanged`<br>`crates/engine/tests/compose_outbox.rs::a_draft_from_a_template_copies_it_and_leaves_the_template_untouched` |

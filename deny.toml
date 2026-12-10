@@ -13,7 +13,13 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
-ignore = []
+ignore = [
+    # Transitive crypto-stack advisories pinned by rPGP 0.22 / RustCrypto 0.13 generation
+    # (no patch release available without an upstream breaking upgrade):
+    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9 Marvin Attack: VietMail never runs production private-key RSA decryption in software; S/MIME private keys stay in Windows CNG and OpenPGP private keys stay in gpg-agent." },
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 via elliptic-curve 0.13 / cx448 0.1 (pgp 0.22): production private-key operations are delegated to Windows CNG and gpg-agent rather than in-process software keys." },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 via pgp 0.22: AVX-512 arithmetic bug affects nightly builds only; VietMail pins stable Rust (rust-toolchain.toml), which is unaffected." },
+]
 
 [licenses]
 version = 2

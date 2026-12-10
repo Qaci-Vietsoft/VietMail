@@ -1,9 +1,24 @@
-//! The "add account" dialog: IMAP/SMTP with a password or app password (Gmail, Outlook, any
-//! IMAP server) or Stalwart over JMAP. OAuth sign-in is not offered (no client ids yet).
+//! The "add account" dialog (`+ Tài khoản`). Two ways to sign in, chosen with a segmented
+//! toggle:
+//! - **Mật khẩu / Mật khẩu ứng dụng**: IMAP/SMTP (Gmail, Outlook, any IMAP server) or Stalwart
+//!   over JMAP with a password kept in the Windows Credential Manager;
+//! - **OAuth 2.0 (PKCE)**: the provider's sign-in page opens in the system browser and answers
+//!   on a loopback address; VietMail never sees the password. Gmail and Outlook / Microsoft 365
+//!   fill in their endpoints and scopes; Stalwart and other servers take them by hand. The
+//!   Client ID is the user's (or the organisation's) own desktop app registration.
+
+use std::time::{Duration, Instant};
 
 use vietmail_core_types::{EmailAddress, ProviderKind};
-use vietmail_host::{EndpointConfig, NewAccount, ServerConfig, TlsMode};
+use vietmail_host::{EndpointConfig, NewAccount, NewOAuthAccount, OAuthConfig, ServerConfig, TlsMode};
 use zeroize::Zeroizing;
+
+use crate::icons::Icon;
+use crate::theme::Tone;
+use crate::widgets::{self, Kind};
+
+/// How long the host waits for the browser sign-in (`LOGIN_TIMEOUT` in `vietmail-host`).
+pub const OAUTH_WAIT: Duration = Duration::from_secs(300);
 
 /// Server presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,22 +29,77 @@ pub enum Preset {
     Stalwart,
 }
 
+/// How the account signs in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthMethod {
+    Password,
+    OAuth,
+}
+
+/// A provider's public OAuth endpoints and the scopes mail access needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OAuthPreset {
+    pub auth_endpoint: &'static str,
+    pub token_endpoint: &'static str,
+    pub scopes: &'static [&'static str],
+}
+
 impl Preset {
     const ALL: [Self; 4] = [Self::Gmail, Self::Outlook, Self::Imap, Self::Stalwart];
 
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Gmail => "Gmail (mật khẩu ứng dụng)",
-            Self::Outlook => "Outlook / Microsoft 365",
-            Self::Imap => "IMAP/SMTP khác (trường học, doanh nghiệp)",
-            Self::Stalwart => "VietSoft Mail (Stalwart, JMAP)",
+    const fn label(self, method: AuthMethod) -> &'static str {
+        match (self, method) {
+            (Self::Gmail, AuthMethod::Password) => "Gmail (mật khẩu ứng dụng)",
+            (Self::Gmail, AuthMethod::OAuth) => "Gmail / Google Workspace",
+            (Self::Outlook, _) => "Outlook / Microsoft 365",
+            (Self::Imap, AuthMethod::Password) => "IMAP/SMTP khác (trường học, doanh nghiệp)",
+            (Self::Imap, AuthMethod::OAuth) => "IMAP/SMTP khác (tùy chỉnh)",
+            (Self::Stalwart, _) => "VietSoft Mail (Stalwart, JMAP)",
         }
     }
+
+    /// The well-known OAuth set-up; `None`: the server's own endpoints are typed in.
+    #[must_use]
+    pub const fn oauth(self) -> Option<OAuthPreset> {
+        match self {
+            Self::Gmail => Some(OAuthPreset {
+                auth_endpoint: "https://accounts.google.com/o/oauth2/v2/auth",
+                token_endpoint: "https://oauth2.googleapis.com/token",
+                scopes: &["https://mail.google.com/"],
+            }),
+            Self::Outlook => Some(OAuthPreset {
+                auth_endpoint: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+                token_endpoint: "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+                scopes: &[
+                    "https://outlook.office.com/IMAP.AccessAsUser.All",
+                    "https://outlook.office.com/SMTP.Send",
+                    "offline_access",
+                ],
+            }),
+            Self::Imap | Self::Stalwart => None,
+        }
+    }
+}
+
+/// What the dialog asks the window to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormAction {
+    /// "Thêm tài khoản" or "Đăng nhập qua trình duyệt".
+    Submit,
+    /// Stop waiting for the browser sign-in.
+    CancelSignIn,
+}
+
+/// A validated account to add.
+pub enum NewRequest {
+    Password(NewAccount),
+    OAuth(NewOAuthAccount),
 }
 
 /// The dialog's fields.
 pub struct AccountForm {
     preset: Preset,
+    method: AuthMethod,
     address: String,
     user: String,
     password: Zeroizing<String>,
@@ -40,14 +110,23 @@ pub struct AccountForm {
     smtp_port: String,
     smtp_tls: TlsMode,
     jmap_url: String,
+    client_id: String,
+    client_secret: Zeroizing<String>,
+    auth_endpoint: String,
+    token_endpoint: String,
+    /// Space-separated, as providers document them.
+    scopes: String,
     pub error: Option<String>,
     pub busy: bool,
+    /// When the browser sign-in started (`None`: not waiting for it).
+    waiting_since: Option<Instant>,
 }
 
 impl Default for AccountForm {
     fn default() -> Self {
         let mut form = Self {
             preset: Preset::Gmail,
+            method: AuthMethod::Password,
             address: String::new(),
             user: String::new(),
             password: Zeroizing::new(String::new()),
@@ -58,15 +137,44 @@ impl Default for AccountForm {
             smtp_port: String::new(),
             smtp_tls: TlsMode::Tls,
             jmap_url: String::new(),
+            client_id: String::new(),
+            client_secret: Zeroizing::new(String::new()),
+            auth_endpoint: String::new(),
+            token_endpoint: String::new(),
+            scopes: String::new(),
             error: None,
             busy: false,
+            waiting_since: None,
         };
         form.apply_preset();
         form
     }
 }
 
+/// An `https://host…` address without user info or fragment (the host checks it again).
+fn https_url(raw: &str) -> bool {
+    let Some(rest) = raw.strip_prefix("https://") else { return false };
+    let authority = rest.split(['/', '?']).next().unwrap_or_default();
+    !authority.is_empty() && !authority.contains('@') && !raw.contains('#') && !raw.chars().any(char::is_whitespace)
+}
+
 impl AccountForm {
+    /// Sets the server fields, and the OAuth endpoints and scopes, for the chosen preset. A
+    /// typed Client ID is kept.
+    pub fn set_preset(&mut self, preset: Preset) {
+        self.preset = preset;
+        self.apply_preset();
+    }
+
+    pub fn set_method(&mut self, method: AuthMethod) {
+        self.method = method;
+    }
+
+    #[must_use]
+    pub const fn method(&self) -> AuthMethod {
+        self.method
+    }
+
     fn apply_preset(&mut self) {
         let (imap, smtp): ((&str, u16, TlsMode), (&str, u16, TlsMode)) = match self.preset {
             Preset::Gmail => (("imap.gmail.com", 993, TlsMode::Tls), ("smtp.gmail.com", 465, TlsMode::Tls)),
@@ -81,19 +189,43 @@ impl AccountForm {
         self.smtp_host = smtp.0.into();
         self.smtp_port = smtp.1.to_string();
         self.smtp_tls = smtp.2;
+        let oauth = self.preset.oauth();
+        self.auth_endpoint = oauth.map(|o| o.auth_endpoint.to_owned()).unwrap_or_default();
+        self.token_endpoint = oauth.map(|o| o.token_endpoint.to_owned()).unwrap_or_default();
+        self.scopes = oauth.map(|o| o.scopes.join(" ")).unwrap_or_default();
     }
 
-    /// The account to add, or what is missing.
-    ///
-    /// # Errors
-    /// A sentence for the user.
-    pub fn account(&self) -> Result<NewAccount, String> {
+    /// The browser sign-in started (the form waits, with "Hủy").
+    pub fn start_waiting(&mut self, now: Instant) {
+        self.busy = true;
+        self.error = None;
+        self.waiting_since = Some(now);
+    }
+
+    /// The add finished, failed or was cancelled: the form can be used again.
+    pub fn stop_waiting(&mut self, error: Option<String>) {
+        self.busy = false;
+        self.waiting_since = None;
+        self.error = error;
+    }
+
+    #[must_use]
+    pub const fn waiting(&self) -> bool {
+        self.waiting_since.is_some()
+    }
+
+    /// Whole seconds left before the host gives up on the browser.
+    #[must_use]
+    pub fn seconds_left(&self, now: Instant) -> Option<u64> {
+        let since = self.waiting_since?;
+        Some(OAUTH_WAIT.saturating_sub(now.saturating_duration_since(since)).as_secs())
+    }
+
+    /// The address and the server both sign-in methods share.
+    fn server(&self) -> Result<(EmailAddress, ProviderKind, ServerConfig), String> {
         let address = self.address.trim();
         if !address.contains('@') {
             return Err("Nhập địa chỉ email.".into());
-        }
-        if self.password.is_empty() {
-            return Err("Nhập mật khẩu (Gmail: mật khẩu ứng dụng 16 ký tự).".into());
         }
         let user = if self.user.trim().is_empty() { address.to_owned() } else { self.user.trim().to_owned() };
         let port = |p: &str| p.trim().parse::<u16>().map_err(|_| "Cổng phải là số (vd. 993).".to_owned());
@@ -123,88 +255,334 @@ impl AccountForm {
         server
             .validate(provider)
             .map_err(|_| "Thông tin máy chủ chưa hợp lệ (JMAP cần địa chỉ https://).".to_owned())?;
-        Ok(NewAccount {
-            address: EmailAddress::new(address),
+        Ok((EmailAddress::new(address), provider, server))
+    }
+
+    /// The account to add with a password, or what is missing.
+    ///
+    /// # Errors
+    /// A sentence for the user.
+    pub fn account(&self) -> Result<NewAccount, String> {
+        if self.password.is_empty() {
+            return Err("Nhập mật khẩu (Gmail: mật khẩu ứng dụng 16 ký tự).".into());
+        }
+        let (address, provider, server) = self.server()?;
+        Ok(NewAccount { address, provider, server, password: Zeroizing::new(self.password.as_str().to_owned()) })
+    }
+
+    /// The account to sign in with OAuth 2.0 (PKCE), or what is missing.
+    ///
+    /// # Errors
+    /// A sentence for the user.
+    pub fn oauth_account(&self) -> Result<NewOAuthAccount, String> {
+        let client_id = self.client_id.trim();
+        if client_id.is_empty() {
+            return Err("Nhập Client ID của ứng dụng đã đăng ký với nhà cung cấp (loại ứng dụng máy tính).".into());
+        }
+        if !https_url(self.auth_endpoint.trim()) || !https_url(self.token_endpoint.trim()) {
+            return Err("Địa chỉ cấp quyền và địa chỉ lấy token phải là https://.".into());
+        }
+        let scopes: Vec<String> = self.scopes.split_whitespace().map(str::to_owned).collect();
+        if scopes.is_empty() {
+            return Err("Nhập ít nhất một phạm vi truy cập (scope).".into());
+        }
+        let (address, provider, server) = self.server()?;
+        let secret = self.client_secret.trim();
+        Ok(NewOAuthAccount {
+            address,
             provider,
             server,
-            password: Zeroizing::new(self.password.as_str().to_owned()),
+            oauth: OAuthConfig {
+                client_id: client_id.to_owned(),
+                auth_endpoint: self.auth_endpoint.trim().to_owned(),
+                token_endpoint: self.token_endpoint.trim().to_owned(),
+                scopes,
+                redirect_port: None,
+            },
+            client_secret: (!secret.is_empty()).then(|| Zeroizing::new(secret.to_owned())),
         })
     }
 
-    /// Draws the dialog; `true` when the user pressed "Thêm".
-    pub fn show(&mut self, ctx: &eframe::egui::Context, open: &mut bool) -> bool {
-        use eframe::egui::{self, TextEdit};
-        let mut submit = false;
-        egui::Window::new("Thêm tài khoản").open(open).resizable(false).collapsible(false).show(ctx, |ui| {
-            let before = self.preset;
-            egui::ComboBox::from_label("Loại").selected_text(self.preset.label()).show_ui(ui, |ui| {
-                for p in Preset::ALL {
-                    ui.selectable_value(&mut self.preset, p, p.label());
-                }
+    /// The account to add with the chosen sign-in method.
+    ///
+    /// # Errors
+    /// A sentence for the user.
+    pub fn request(&self) -> Result<NewRequest, String> {
+        match self.method {
+            AuthMethod::Password => self.account().map(NewRequest::Password),
+            AuthMethod::OAuth => self.oauth_account().map(NewRequest::OAuth),
+        }
+    }
+
+    /// Draws the dialog; what the user asked for, if anything.
+    pub fn show(&mut self, ctx: &eframe::egui::Context, open: &mut bool) -> Option<FormAction> {
+        use eframe::egui;
+        let mut action = None;
+        // Never wider than the window (960 px and up), never taller than it.
+        let width = (ctx.content_rect().width() - 48.0).clamp(320.0, 520.0);
+        let height = (ctx.content_rect().height() - 96.0).max(240.0);
+        egui::Window::new("Thêm tài khoản")
+            .open(open)
+            .resizable(false)
+            .collapsible(false)
+            .default_width(width)
+            .max_width(width)
+            .max_height(height)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+                    ui.add_enabled_ui(!self.busy, |ui| self.fields(ui));
+                    action = self.footer(ui);
+                });
             });
-            if before != self.preset {
-                self.apply_preset();
+        if self.waiting() {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+        action
+    }
+
+    fn fields(&mut self, ui: &mut eframe::egui::Ui) {
+        use eframe::egui::{self, TextEdit};
+        let mut method = self.method;
+        widgets::segmented(
+            ui,
+            &mut method,
+            &[(AuthMethod::Password, "Mật khẩu / Mật khẩu ứng dụng"), (AuthMethod::OAuth, "OAuth 2.0 (PKCE)")],
+        );
+        self.method = method;
+        ui.add_space(6.0);
+        let before = self.preset;
+        egui::ComboBox::from_label("Loại").selected_text(self.preset.label(self.method)).show_ui(ui, |ui| {
+            for p in Preset::ALL {
+                ui.selectable_value(&mut self.preset, p, p.label(self.method));
             }
-            egui::Grid::new("account-fields").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                ui.label("Email");
-                ui.add(TextEdit::singleline(&mut self.address).hint_text("ban@gmail.com"));
-                ui.end_row();
-                ui.label("Tên đăng nhập");
-                ui.add(TextEdit::singleline(&mut self.user).hint_text("mặc định là email"));
-                ui.end_row();
-                ui.label("Mật khẩu");
-                ui.add(TextEdit::singleline(&mut *self.password).password(true));
-                ui.end_row();
-                if self.preset == Preset::Stalwart {
-                    ui.label("JMAP URL");
+        });
+        if before != self.preset {
+            self.apply_preset();
+        }
+        let field = (ui.available_width() - 130.0).clamp(180.0, 360.0);
+        egui::Grid::new("account-fields").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+            ui.label("Email");
+            ui.add(TextEdit::singleline(&mut self.address).hint_text("ban@gmail.com").desired_width(field));
+            ui.end_row();
+            ui.label("Tên đăng nhập");
+            ui.add(TextEdit::singleline(&mut self.user).hint_text("mặc định là email").desired_width(field));
+            ui.end_row();
+            match self.method {
+                AuthMethod::Password => {
+                    ui.label("Mật khẩu");
+                    ui.add(TextEdit::singleline(&mut *self.password).password(true).desired_width(field));
+                    ui.end_row();
+                }
+                AuthMethod::OAuth => {
+                    ui.label("Client ID");
                     ui.add(
-                        TextEdit::singleline(&mut self.jmap_url).hint_text("https://mail.vietsoft.vn/.well-known/jmap"),
+                        TextEdit::singleline(&mut self.client_id)
+                            .hint_text("mã ứng dụng (Google Cloud / Microsoft Entra)")
+                            .desired_width(field),
                     );
                     ui.end_row();
-                } else {
-                    for (label, host, port, tls) in [
-                        ("IMAP", &mut self.imap_host, &mut self.imap_port, &mut self.imap_tls),
-                        ("SMTP", &mut self.smtp_host, &mut self.smtp_port, &mut self.smtp_tls),
+                    ui.label("Client secret");
+                    ui.add(
+                        TextEdit::singleline(&mut *self.client_secret)
+                            .password(true)
+                            .hint_text("chỉ khi nhà cung cấp yêu cầu")
+                            .desired_width(field),
+                    );
+                    ui.end_row();
+                    for (label, value, hint) in [
+                        ("Địa chỉ cấp quyền", &mut self.auth_endpoint, "https://…/authorize"),
+                        ("Địa chỉ lấy token", &mut self.token_endpoint, "https://…/token"),
+                        ("Phạm vi (scope)", &mut self.scopes, "cách nhau bằng dấu cách"),
                     ] {
                         ui.label(label);
-                        ui.horizontal(|ui| {
-                            ui.add(TextEdit::singleline(host).desired_width(190.0));
-                            ui.add(TextEdit::singleline(port).desired_width(48.0));
-                            ui.radio_value(tls, TlsMode::Tls, "TLS");
-                            ui.radio_value(tls, TlsMode::Starttls, "STARTTLS");
-                        });
+                        ui.add(TextEdit::singleline(value).hint_text(hint).desired_width(field));
                         ui.end_row();
                     }
                 }
-            });
-            if self.preset == Preset::Gmail {
-                ui.small("Gmail: bật xác minh 2 bước rồi tạo mật khẩu ứng dụng tại myaccount.google.com/apppasswords.");
             }
-            if self.preset == Preset::Outlook {
-                ui.small("Outlook.com / Microsoft 365 có thể đã tắt đăng nhập bằng mật khẩu (cần OAuth, chưa hỗ trợ).");
-            }
-            if let Some(e) = &self.error {
-                crate::widgets::banner(ui, crate::theme::Tone::Bad, Some(crate::icons::Icon::Alert), |ui| ui.label(e));
-            }
-            ui.horizontal(|ui| {
-                let add = ui.add_enabled_ui(!self.busy, |ui| {
-                    crate::widgets::button(
-                        ui,
-                        crate::widgets::Kind::Primary,
-                        Some(crate::icons::Icon::Plus),
-                        "Thêm tài khoản",
-                        34.0,
-                    )
-                });
-                if add.inner.clicked() {
-                    submit = true;
+            if self.preset == Preset::Stalwart {
+                ui.label("JMAP URL");
+                ui.add(
+                    TextEdit::singleline(&mut self.jmap_url)
+                        .hint_text("https://mail.vietsoft.vn/.well-known/jmap")
+                        .desired_width(field),
+                );
+                ui.end_row();
+            } else {
+                let host_width = (field - 200.0).max(110.0);
+                for (label, host, port, tls) in [
+                    ("IMAP", &mut self.imap_host, &mut self.imap_port, &mut self.imap_tls),
+                    ("SMTP", &mut self.smtp_host, &mut self.smtp_port, &mut self.smtp_tls),
+                ] {
+                    ui.label(label);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(TextEdit::singleline(host).desired_width(host_width));
+                        ui.add(TextEdit::singleline(port).desired_width(44.0));
+                        ui.radio_value(tls, TlsMode::Tls, "TLS");
+                        ui.radio_value(tls, TlsMode::Starttls, "STARTTLS");
+                    });
+                    ui.end_row();
                 }
-                if self.busy {
-                    ui.spinner();
+            }
+        });
+        let note = match (self.method, self.preset) {
+            (AuthMethod::Password, Preset::Gmail) => {
+                Some("Gmail: bật xác minh 2 bước rồi tạo mật khẩu ứng dụng tại myaccount.google.com/apppasswords.")
+            }
+            (AuthMethod::Password, Preset::Outlook) => Some(
+                "Outlook.com / Microsoft 365 thường đã tắt đăng nhập bằng mật khẩu: chọn \"OAuth 2.0 (PKCE)\" ở trên.",
+            ),
+            (AuthMethod::OAuth, Preset::Imap | Preset::Stalwart) => {
+                Some("Nhập địa chỉ cấp quyền, lấy token và phạm vi do quản trị máy chủ thư cung cấp.")
+            }
+            (AuthMethod::OAuth, _) => Some(
+                "Đăng ký ứng dụng loại máy tính (Desktop / Public client) với chuyển hướng http://127.0.0.1. \
+                 VietMail mở trang đăng nhập trên trình duyệt; mật khẩu không đi qua VietMail.",
+            ),
+            _ => None,
+        };
+        if let Some(note) = note {
+            ui.add(egui::Label::new(egui::RichText::new(note).small()).wrap());
+        }
+    }
+
+    fn footer(&mut self, ui: &mut eframe::egui::Ui) -> Option<FormAction> {
+        let mut action = None;
+        if let Some(e) = &self.error {
+            widgets::banner(ui, Tone::Bad, Some(Icon::Alert), |ui| ui.label(e));
+        }
+        if let Some(left) = self.seconds_left(Instant::now()) {
+            widgets::banner(ui, Tone::Info, Some(Icon::Globe), |ui| {
+                ui.label("Đang chờ bạn đăng nhập trên trình duyệt…");
+                ui.label(
+                    eframe::egui::RichText::new(format!(
+                        "Cửa sổ này vẫn dùng được. Hết hạn sau {}:{:02}.",
+                        left / 60,
+                        left % 60
+                    ))
+                    .small(),
+                );
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            let (icon, text) = match self.method {
+                AuthMethod::Password => (Icon::Plus, "Thêm tài khoản"),
+                AuthMethod::OAuth => (Icon::ExternalLink, "Đăng nhập qua trình duyệt"),
+            };
+            let submit = ui.add_enabled_ui(!self.busy, |ui| widgets::button(ui, Kind::Primary, Some(icon), text, 34.0));
+            if submit.inner.clicked() {
+                action = Some(FormAction::Submit);
+            }
+            if self.busy {
+                ui.spinner();
+                if self.waiting() {
+                    if widgets::button(ui, Kind::Secondary, Some(Icon::Close), "Hủy", 34.0).clicked() {
+                        action = Some(FormAction::CancelSignIn);
+                    }
+                } else {
                     ui.label("Đang kết nối…");
                 }
-            });
+            }
         });
-        submit
+        action
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn oauth_form(preset: Preset) -> AccountForm {
+        let mut form = AccountForm::default();
+        form.set_method(AuthMethod::OAuth);
+        form.set_preset(preset);
+        form.address = "an@vietsoft.vn".into();
+        form.client_id = " client-123 ".into();
+        form
+    }
+
+    #[test]
+    fn presets_fill_in_the_providers_oauth_endpoints_and_scopes() {
+        let gmail = oauth_form(Preset::Gmail).oauth_account().unwrap();
+        assert_eq!(gmail.provider, ProviderKind::Gmail);
+        assert_eq!(gmail.oauth.client_id, "client-123");
+        assert_eq!(gmail.oauth.auth_endpoint, "https://accounts.google.com/o/oauth2/v2/auth");
+        assert_eq!(gmail.oauth.token_endpoint, "https://oauth2.googleapis.com/token");
+        assert_eq!(gmail.oauth.scopes, ["https://mail.google.com/"]);
+        assert!(gmail.client_secret.is_none());
+        assert!(matches!(&gmail.server, ServerConfig::Imap { imap, .. } if imap.host == "imap.gmail.com"));
+
+        let outlook = oauth_form(Preset::Outlook).oauth_account().unwrap();
+        assert_eq!(outlook.provider, ProviderKind::Outlook);
+        assert!(outlook.oauth.auth_endpoint.starts_with("https://login.microsoftonline.com/"));
+        assert!(outlook.oauth.scopes.iter().any(|s| s == "offline_access"));
+        assert!(matches!(&outlook.server, ServerConfig::Imap { smtp, .. } if smtp.tls == TlsMode::Starttls));
+    }
+
+    #[test]
+    fn a_custom_server_needs_its_own_endpoints_and_scopes() {
+        let mut form = oauth_form(Preset::Stalwart);
+        form.jmap_url = "https://mail.vietsoft.vn/.well-known/jmap".into();
+        assert!(form.auth_endpoint.is_empty() && form.scopes.is_empty());
+        assert!(form.oauth_account().err().unwrap().contains("https://"));
+        form.auth_endpoint = "https://mail.vietsoft.vn/authorize/code".into();
+        form.token_endpoint = "https://mail.vietsoft.vn/auth/token".into();
+        assert!(form.oauth_account().err().unwrap().contains("scope"));
+        form.scopes = "  openid   offline_access ".into();
+        form.client_secret = Zeroizing::new(" s3cret ".into());
+        let new = form.oauth_account().unwrap();
+        assert_eq!(new.provider, ProviderKind::Stalwart);
+        assert_eq!(new.oauth.scopes, ["openid", "offline_access"]);
+        assert_eq!(new.client_secret.as_deref().map(String::as_str), Some("s3cret"));
+    }
+
+    #[test]
+    fn oauth_validation_says_what_is_missing() {
+        let mut form = oauth_form(Preset::Gmail);
+        form.client_id.clear();
+        assert!(form.oauth_account().err().unwrap().contains("Client ID"));
+        form.client_id = "id".into();
+        form.address = "khong-co-a-cong".into();
+        assert_eq!(form.oauth_account().err().unwrap(), "Nhập địa chỉ email.");
+        form.address = "an@gmail.com".into();
+        for bad in
+            ["http://accounts.google.com/auth", "https://", "https://user@evil.example/auth", "https://a.b/x#frag"]
+        {
+            form.auth_endpoint = bad.into();
+            assert!(form.oauth_account().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_method_toggle_picks_what_is_validated() {
+        let mut form = oauth_form(Preset::Gmail);
+        assert!(matches!(form.request(), Ok(NewRequest::OAuth(_))));
+        form.set_method(AuthMethod::Password);
+        assert!(form.request().err().unwrap().contains("mật khẩu"), "OAuth fields do not stand in for a password");
+        form.password = Zeroizing::new("abcd efgh ijkl mnop".into());
+        assert!(matches!(form.request(), Ok(NewRequest::Password(_))));
+    }
+
+    #[test]
+    fn changing_the_preset_keeps_the_client_id() {
+        let mut form = oauth_form(Preset::Gmail);
+        form.set_preset(Preset::Outlook);
+        assert_eq!(form.client_id.trim(), "client-123");
+        assert_eq!(form.preset.oauth().unwrap().token_endpoint, form.token_endpoint);
+    }
+
+    #[test]
+    fn waiting_for_the_browser_counts_down_and_can_stop() {
+        let mut form = oauth_form(Preset::Gmail);
+        let start = Instant::now();
+        form.start_waiting(start);
+        assert!(form.busy && form.waiting());
+        assert_eq!(form.seconds_left(start), Some(300));
+        assert_eq!(form.seconds_left(start + Duration::from_secs(61)), Some(239));
+        assert_eq!(form.seconds_left(start + Duration::from_secs(900)), Some(0));
+        form.stop_waiting(Some("Đã hủy.".into()));
+        assert!(!form.busy && !form.waiting());
+        assert_eq!(form.seconds_left(start), None);
+        assert_eq!(form.error.as_deref(), Some("Đã hủy."));
     }
 }

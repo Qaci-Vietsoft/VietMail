@@ -86,6 +86,8 @@ pub struct Settings {
     pub undo_send_seconds: u32,
     /// What this machine offers S/MIME and OpenPGP (`None`: not looked at).
     pub trust: Option<TrustSetup>,
+    /// The V-Launcher (V-Eco) status: tone, badge and sentence (`None`: not shown).
+    pub veco: Option<(Tone, &'static str, String)>,
 }
 
 /// The local side of secure mail: where domestic root certificates go, how many are there, and
@@ -153,6 +155,7 @@ impl Settings {
             busy: false,
             undo_send_seconds: prefs::DEFAULT_UNDO_SECONDS,
             trust: None,
+            veco: None,
         }
     }
 
@@ -190,7 +193,7 @@ impl Settings {
         let tab_before = self.tab;
         // Tall enough for the security cards at 1280×800; never taller than the window.
         let height = (ctx.content_rect().height() - 120.0).clamp(320.0, 620.0);
-        egui::Window::new(format!("Cài đặt — {}", self.address)).open(open).default_size([680.0, height]).show(
+        egui::Window::new(format!("Cài đặt — {}", self.address)).open(open).default_size([(ctx.content_rect().width() - 48.0).clamp(360.0, 680.0), height]).show(
             ctx,
             |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -350,6 +353,13 @@ impl Settings {
                 .weak(),
             );
         });
+        if let Some((tone, badge, text)) = &self.veco {
+            section(ui, Icon::Globe, "V-Eco (V-Launcher)", Some((badge, *tone)), |ui| {
+                ui.label(text.as_str()).on_hover_text(
+                    "Khi mở từ V-Launcher, VietMail dùng phiên V-Eco của bạn; khi mở trực tiếp, VietMail chạy độc lập.",
+                );
+            });
+        }
         intent
     }
 

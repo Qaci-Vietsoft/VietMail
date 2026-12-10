@@ -16,6 +16,8 @@ pub mod reading;
 pub mod rich;
 pub mod sample;
 pub mod settings;
+pub mod startup;
 pub mod texts;
 pub mod theme;
+pub mod veco;
 pub mod widgets;

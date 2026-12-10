@@ -699,10 +699,11 @@ fn ai_panel(ui: &mut Ui, panel: &AiPanel, ask: &mut impl FnMut(ReadIntent)) {
                 if !summary.action_items.is_empty() {
                     ui.label(theme::bold("Việc cần làm:", theme::SIZE_BODY));
                     for item in &summary.action_items {
-                        ui.horizontal(|ui| {
+                        // Long items wrap inside the pane instead of widening it.
+                        ui.horizontal_top(|ui| {
                             let color = ui.visuals().text_color();
                             icons::show(ui, Icon::Check, 14.0, color);
-                            ui.label(item);
+                            ui.add(egui::Label::new(item).wrap());
                         });
                     }
                 }
@@ -716,7 +717,7 @@ fn ai_panel(ui: &mut Ui, panel: &AiPanel, ask: &mut impl FnMut(ReadIntent)) {
             AiPanel::Suggestions(list) => {
                 ui.label(RichText::new("Chọn một gợi ý để mở bản nháp trả lời (bạn tự kiểm tra và bấm Gửi):").small());
                 for s in list {
-                    if ui.button(s).clicked() {
+                    if ui.add(egui::Button::new(s).wrap()).clicked() {
                         ask(ReadIntent::AiUseReply { text: s.clone() });
                     }
                 }
@@ -788,7 +789,9 @@ fn rsvp_word(r: RsvpResponse) -> &'static str {
     }
 }
 
-/// An e-invoice read from an XML attachment. The signature is checked for shape only.
+/// An e-invoice read from an XML attachment: the invoice facts, then one trust pill per
+/// `<DSCKS>` signature (seller `<NBan>`, tax authority `<CQT>`) with the signer and the chain
+/// check in words. Without certificate checks only the signature's shape is reported.
 fn invoice_card(ui: &mut Ui, inv: &vietmail_engine::EInvoiceView) {
     let Some(s) = &inv.summary else {
         widgets::banner(ui, Tone::Wait, Some(Icon::File), |ui| {
@@ -799,12 +802,8 @@ fn invoice_card(ui: &mut Ui, inv: &vietmail_engine::EInvoiceView) {
         });
         return;
     };
-    let sig = &s.signatures;
-    let (tone, text) = match (sig.seller_signed, sig.well_formed) {
-        (true, true) => (Tone::Ok, "Có chữ ký số của người bán (đúng cấu trúc, chưa xác minh chứng thư)."),
-        (true, false) => (Tone::Bad, "Khối chữ ký số không đúng cấu trúc."),
-        (false, _) => (Tone::Wait, "Không có chữ ký số của người bán."),
-    };
+    let rows = invoice_trust(inv);
+    let tone = invoice_tone(s.signatures.well_formed, &rows);
     widgets::banner(ui, tone, Some(Icon::File), |ui| {
         ui.label(
             theme::bold(
@@ -825,8 +824,59 @@ fn invoice_card(ui: &mut Ui, inv: &vietmail_engine::EInvoiceView) {
         if let Some(code) = &s.tax_authority_code {
             ui.label(RichText::new(format!("Mã CQT: {code}")).small());
         }
-        ui.label(text);
+        ui.add_space(4.0);
+        if !s.signatures.well_formed && (s.signatures.seller_signed || s.signatures.tax_authority_signed) {
+            ui.label("Khối chữ ký số không đúng cấu trúc XMLDSig.");
+        }
+        // The pills keep their own tone colours inside the banner (contrast checked in theme).
+        for row in &rows {
+            ui.horizontal_wrapped(|ui| {
+                let icon = match row.tone {
+                    Tone::Ok => Icon::ShieldCheck,
+                    _ => Icon::ShieldAlert,
+                };
+                widgets::pill(ui, Some(icon), &row.pill, row.tone).on_hover_text(&row.detail);
+            });
+            ui.label(RichText::new(&row.detail).size(theme::SIZE_SMALL));
+        }
     });
+}
+
+/// One signature's trust line on an invoice card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TrustRow {
+    pub tone: Tone,
+    pub pill: String,
+    pub detail: String,
+}
+
+/// The trust lines of a readable invoice: from the certificate checks when the engine made
+/// them, else from the signature's shape alone (never claiming a verified chain).
+pub(crate) fn invoice_trust(inv: &vietmail_engine::EInvoiceView) -> Vec<TrustRow> {
+    use texts::InvoiceSigner;
+    let row = |(tone, pill, detail): (Tone, String, String)| TrustRow { tone, pill, detail };
+    if let Some(checks) = &inv.certificate_checks {
+        return [(InvoiceSigner::Seller, &checks.seller), (InvoiceSigner::TaxAuthority, &checks.tax_authority)]
+            .into_iter()
+            .filter_map(|(role, check)| texts::invoice_certificate(role, check))
+            .map(row)
+            .collect();
+    }
+    let Some(s) = &inv.summary else { return Vec::new() };
+    let sig = &s.signatures;
+    let label = InvoiceSigner::Seller.label();
+    let shape = match (sig.seller_signed, sig.well_formed) {
+        (true, true) => (Tone::Wait, format!("{label}: chưa xác minh"), "Có chữ ký số của người bán (đúng cấu trúc, chưa xác minh chứng thư).".to_owned()),
+        (true, false) => (Tone::Bad, format!("{label}: không hợp lệ"), "Khối chữ ký số không đúng cấu trúc.".to_owned()),
+        (false, _) => (Tone::Wait, format!("{label}: không có"), "Không có chữ ký số của người bán.".to_owned()),
+    };
+    vec![row(shape)]
+}
+
+/// The card's tone: neutral (`vs-info`) so the green / amber pills inside stand out, and
+/// `vs-bad` when a signature block is broken or a certificate is expired, revoked or malformed.
+pub(crate) fn invoice_tone(well_formed: bool, rows: &[TrustRow]) -> Tone {
+    if !well_formed || rows.iter().any(|r| r.tone == Tone::Bad) { Tone::Bad } else { Tone::Info }
 }
 
 /// The badge colour and short type of a file (its VietSoft Suite app's colour when it has one).
@@ -1276,6 +1326,68 @@ mod tests {
             invitation: None,
             read_receipt: None,
         }
+    }
+
+    fn invoice(
+        signatures: vietmail_core_types::EInvoiceSignatures,
+        checks: Option<vietmail_engine::EInvoiceCertificateChecks>,
+    ) -> vietmail_engine::EInvoiceView {
+        let party = |name: &str| vietmail_core_types::EInvoiceParty { name: name.into(), tax_code: None };
+        vietmail_engine::EInvoiceView {
+            index: 0,
+            name: vietmail_core_types::SafeFileName::sanitize("hoadon.xml"),
+            summary: Some(vietmail_core_types::EInvoiceSummary {
+                form_no: None,
+                series: "C26TAA".into(),
+                number: "1".into(),
+                issued_on: "2026-12-10".into(),
+                currency: Some("VND".into()),
+                seller: party("Công ty A"),
+                buyer: party("Công ty B"),
+                total: "1000".into(),
+                total_in_words: None,
+                tax_authority_code: None,
+                signatures,
+            }),
+            error: None,
+            certificate_checks: checks,
+        }
+    }
+
+    fn check(status: vietmail_engine::EInvoiceCertificateStatus) -> vietmail_engine::EInvoiceCertificateCheck {
+        vietmail_engine::EInvoiceCertificateCheck { status, signer: None, revocation_checked: true }
+    }
+
+    #[test]
+    fn invoice_cards_show_one_trust_pill_per_signature_present() {
+        use vietmail_engine::{EInvoiceCertificateChecks, EInvoiceCertificateStatus as S};
+        let signed = vietmail_core_types::EInvoiceSignatures { seller_signed: true, tax_authority_signed: true, well_formed: true };
+        let both = invoice(signed, Some(EInvoiceCertificateChecks { seller: check(S::Valid), tax_authority: check(S::Valid) }));
+        let rows = invoice_trust(&both);
+        assert_eq!(rows.iter().map(|r| r.pill.as_str()).collect::<Vec<_>>(), ["Chữ ký người bán: hợp lệ", "Chữ ký CQT: hợp lệ"]);
+        assert_eq!(invoice_tone(true, &rows), Tone::Info);
+
+        let seller_only =
+            invoice(signed, Some(EInvoiceCertificateChecks { seller: check(S::Untrusted), tax_authority: check(S::Missing) }));
+        let rows = invoice_trust(&seller_only);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].tone, Tone::Wait);
+        assert_eq!(invoice_tone(true, &rows), Tone::Info);
+
+        let expired = invoice(signed, Some(EInvoiceCertificateChecks { seller: check(S::Expired), tax_authority: check(S::Valid) }));
+        assert_eq!(invoice_tone(true, &invoice_trust(&expired)), Tone::Bad);
+    }
+
+    #[test]
+    fn invoices_without_certificate_checks_never_claim_a_verified_chain() {
+        let shape = |seller_signed, well_formed| {
+            let sigs = vietmail_core_types::EInvoiceSignatures { seller_signed, tax_authority_signed: false, well_formed };
+            invoice_trust(&invoice(sigs, None)).remove(0)
+        };
+        assert_eq!((shape(true, true).tone, shape(true, true).pill.as_str()), (Tone::Wait, "Chữ ký người bán: chưa xác minh"));
+        assert_eq!(shape(true, false).tone, Tone::Bad);
+        assert_eq!(shape(false, true).pill, "Chữ ký người bán: không có");
+        assert_eq!(invoice_tone(false, &[]), Tone::Bad);
     }
 
     #[test]

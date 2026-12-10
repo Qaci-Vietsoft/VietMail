@@ -23,7 +23,7 @@ mod oids;
 mod sign;
 mod verify;
 
-pub use cert::{CertificateInfo, MIN_RSA_BITS, certificate_has_email_protection, certificate_info, root_anchor_der};
+pub use cert::{CertificateInfo, MIN_RSA_BITS, certificate_has_email_protection, certificate_info, document_signer_chain, root_anchor_der};
 pub use envelope::{ContentCipher, decrypt, encrypt, is_encrypted};
 pub use mime::{encrypt_entity, sign_entity};
 pub use sign::{Signer, sign_detached};

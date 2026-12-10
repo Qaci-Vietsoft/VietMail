@@ -475,14 +475,16 @@ impl KeyProvider for WindowsCertStore {
 }
 
 impl Engine {
-    fn verify(&self, leaf: &Cert, extra: &Store, at: UtcTimestamp, revocation: RevocationMode) -> Result<ChainVerdict, ErrorCode> {
+    fn verify(&self, leaf: &Cert, extra: &Store, at: UtcTimestamp, revocation: RevocationMode, email_protection: bool) -> Result<ChainVerdict, ErrorCode> {
         let time = filetime(at);
         let mut usage = EMAIL_PROTECTION.as_ptr().cast_mut();
         // SAFETY: all-zero is a valid `CERT_CHAIN_PARA` (no usage, no policy, defaults).
         let mut para: CERT_CHAIN_PARA = unsafe { std::mem::zeroed() };
         para.cbSize = len32(size_of::<CERT_CHAIN_PARA>())?;
-        para.RequestedUsage =
-            CERT_USAGE_MATCH { dwType: USAGE_MATCH_TYPE_AND, Usage: CTL_USAGE { cUsageIdentifier: 1, rgpszUsageIdentifier: &mut usage } };
+        if email_protection {
+            para.RequestedUsage =
+                CERT_USAGE_MATCH { dwType: USAGE_MATCH_TYPE_AND, Usage: CTL_USAGE { cUsageIdentifier: 1, rgpszUsageIdentifier: &mut usage } };
+        }
         let mut flags = CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT;
         if revocation == RevocationMode::Offline {
             // No network: only what is already cached (CRLs, AIA fetches) is used.
@@ -530,10 +532,38 @@ fn load_roots(dir: &std::path::Path) -> Result<Vec<Vec<u8>>, ErrorCode> {
     Ok(roots)
 }
 
-fn verify_anchored(roots: &[Vec<u8>], leaf: &Cert, extra: &Store, at: UtcTimestamp, revocation: RevocationMode) -> Result<ChainVerdict, ErrorCode> {
+fn verify_anchored(roots: &[Vec<u8>], leaf: &Cert, extra: &Store, at: UtcTimestamp, revocation: RevocationMode, email_protection: bool) -> Result<ChainVerdict, ErrorCode> {
     let roots = Store::with_certificates(roots)?;
     // Keep the exclusive root store alive until CryptoAPI has finished with the engine.
-    WindowsCertStore::exclusive_engine(&roots)?.verify(leaf, extra, at, revocation)
+    WindowsCertStore::exclusive_engine(&roots)?.verify(leaf, extra, at, revocation, email_protection)
+}
+
+impl WindowsCertStore {
+    fn verify_chain(
+        &self,
+        leaf: &Cert,
+        intermediates_der: &[Vec<u8>],
+        at: UtcTimestamp,
+        revocation: RevocationMode,
+        email_protection: bool,
+    ) -> Result<ChainVerdict, ErrorCode> {
+        let extra = Store::with_certificates(intermediates_der)?;
+        let extra_dir = match &self.roots {
+            TrustRoots::Isolated(roots) => return verify_anchored(roots, leaf, &extra, at, revocation, email_protection),
+            TrustRoots::System { extra_dir } => extra_dir,
+        };
+        let system = Engine(ptr::null_mut()).verify(leaf, &extra, at, revocation, email_protection)?;
+        if let Some(dir) = extra_dir
+            && system.failure == Some(ChainFailure::UntrustedRoot)
+        {
+            let roots = load_roots(dir)?;
+            if !roots.is_empty() {
+                return verify_anchored(&roots, leaf, &extra, at, revocation, email_protection);
+            }
+        }
+        Ok(system)
+    }
+
 }
 
 impl CertChainVerifier for WindowsCertStore {
@@ -551,21 +581,20 @@ impl CertChainVerifier for WindowsCertStore {
             Ok(false) => return Ok(untrusted(ChainFailure::MissingEmailProtectionEku)),
             Err(_) => return Ok(untrusted(ChainFailure::Malformed)),
         }
-        let extra = Store::with_certificates(intermediates_der)?;
-        let extra_dir = match &self.roots {
-            TrustRoots::Isolated(roots) => return verify_anchored(roots, &leaf, &extra, at, revocation),
-            TrustRoots::System { extra_dir } => extra_dir,
+        self.verify_chain(&leaf, intermediates_der, at, revocation, true)
+    }
+
+    fn verify_document_signing(
+        &self,
+        leaf_der: &[u8],
+        intermediates_der: &[Vec<u8>],
+        at: UtcTimestamp,
+        revocation: RevocationMode,
+    ) -> Result<Option<ChainVerdict>, ErrorCode> {
+        let Some(leaf) = Cert::from_der(leaf_der) else {
+            return Ok(Some(ChainVerdict { trusted: false, revocation_checked: false, failure: Some(ChainFailure::Malformed) }));
         };
-        let system = Engine(ptr::null_mut()).verify(&leaf, &extra, at, revocation)?;
-        if let Some(dir) = extra_dir
-            && system.failure == Some(ChainFailure::UntrustedRoot)
-        {
-            let roots = load_roots(dir)?;
-            if !roots.is_empty() {
-                return verify_anchored(&roots, &leaf, &extra, at, revocation);
-            }
-        }
-        Ok(system)
+        self.verify_chain(&leaf, intermediates_der, at, revocation, false).map(Some)
     }
 
     /// Imports into the user's store with a non-exportable key; the UTF-16 copy of the password

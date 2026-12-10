@@ -17,6 +17,10 @@ pub enum SecretKind {
     RefreshToken,
     /// 32-byte key sealing a token bundle too large for the OS store (AES-256-GCM).
     MasterKey,
+    /// OAuth account access token, expiry, refresh token and optional desktop client secret.
+    OAuthSession,
+    /// Key sealing an OAuth session that exceeds the OS vault's size limit.
+    OAuthSessionKey,
     /// The user's own API key for the account's cloud AI provider (BYOK); never written to a
     /// configuration file.
     AiApiKey,

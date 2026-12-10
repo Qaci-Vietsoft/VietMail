@@ -4,7 +4,8 @@
 //! A refresh token that fits the vault (≈ 2.5 KiB on Windows) is stored as is. A larger one is
 //! sealed with AES-256-GCM under a fresh 32-byte master key: the key goes to the vault, the
 //! ciphertext to `<dir>/<account>.tokens` (authenticated against the account id, so a sealed
-//! file copied to another account does not open). Access tokens are never persisted.
+//! file copied to another account does not open). OAuth sessions use a separate vault entry and
+//! keep the complete grant together so refresh-token rotation is an atomic replacement.
 
 use std::fs;
 use std::io::Write as _;
@@ -132,13 +133,62 @@ impl TokenVault {
         utf8(plain.to_vec()).map(Some)
     }
 
+    /// Stores an OAuth session as one vault value, or seals it under a separate vault key.
+    ///
+    /// # Errors
+    /// Vault, randomness or file errors.
+    pub fn save_oauth_session(&self, account: AccountId, session: &[u8]) -> Result<(), ErrorCode> {
+        let value_key = Self::key(account, SecretKind::OAuthSession);
+        let master_key = Self::key(account, SecretKind::OAuthSessionKey);
+        let existing_key = self.store.get(&master_key)?;
+        if existing_key.is_none() && session.len() <= self.store.max_secret_len() {
+            return self.store.put(&value_key, session);
+        }
+        if u64::try_from(session.len()).unwrap_or(u64::MAX) > MAX_SEALED - 64 {
+            return Err(ErrorCode::LimitExceeded { limit: vietmail_core_types::LimitKind::SecretSize });
+        }
+        let key = match existing_key {
+            Some(key) => key,
+            None => {
+                let key = random::<KEY_LEN>()?;
+                self.store.put(&master_key, key.as_slice())?;
+                Zeroizing::new(key.to_vec())
+            }
+        };
+        let path = self.oauth_path(account);
+        write_atomically(&self.dir, &path, &seal(&key, account, session)?)?;
+        self.store.delete(&value_key)
+    }
+
+    /// Loads the current OAuth session. During a size transition the sealed value is newer.
+    ///
+    /// # Errors
+    /// Vault or file errors, or a malformed sealed session.
+    pub fn load_oauth_session(&self, account: AccountId) -> Result<Option<Zeroizing<Vec<u8>>>, ErrorCode> {
+        if let Some(key) = self.store.get(&Self::key(account, SecretKind::OAuthSessionKey))? {
+            let path = self.oauth_path(account);
+            match fs::metadata(&path) {
+                Ok(metadata) if metadata.len() <= MAX_SEALED => return open(&key, account, &fs::read(path)?).map(Some),
+                Ok(_) => return Err(crypto_failure()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        self.store.get(&Self::key(account, SecretKind::OAuthSession))
+    }
+
+    fn oauth_path(&self, account: AccountId) -> PathBuf {
+        self.dir.join(format!("{account}.oauth.tokens"))
+    }
+
     /// Account removal: every secret of the account leaves the vault and the disk.
     ///
     /// # Errors
     /// Vault or file errors.
     pub fn forget(&self, account: AccountId) -> Result<(), ErrorCode> {
         self.store.delete_all_for(account)?;
-        remove_if_present(&self.sealed_path(account))
+        remove_if_present(&self.sealed_path(account))?;
+        remove_if_present(&self.oauth_path(account))
     }
 }
 
@@ -244,6 +294,31 @@ mod tests {
         vault.save_refresh_token(acc, "small").unwrap();
         assert!(!dir.path().join(format!("{acc}.tokens")).exists());
         assert_eq!(vault.load_refresh_token(acc).unwrap().unwrap().as_str(), "small");
+    }
+
+    #[test]
+    fn a_growing_oauth_grant_rotates_in_one_vault_slot_and_is_removed() {
+        let (mem, vault, dir) = setup();
+        let account = AccountId::new();
+        let direct = SecretKey { account, kind: SecretKind::OAuthSession };
+        let master = SecretKey { account, kind: SecretKind::OAuthSessionKey };
+        vault.save_oauth_session(account, b"short-grant").unwrap();
+        assert_eq!(mem.get(&direct).unwrap().unwrap().as_slice(), b"short-grant");
+        assert!(mem.get(&master).unwrap().is_none());
+
+        let large = vec![b'x'; 5000];
+        vault.save_oauth_session(account, &large).unwrap();
+        let sealed = dir.path().join(format!("{account}.oauth.tokens"));
+        assert!(mem.get(&direct).unwrap().is_none());
+        assert!(mem.get(&master).unwrap().is_some());
+        assert_ne!(fs::read(sealed).unwrap(), large);
+        assert_eq!(vault.load_oauth_session(account).unwrap().unwrap().as_slice(), large);
+
+        vault.save_oauth_session(account, b"rotated").unwrap();
+        assert_eq!(vault.load_oauth_session(account).unwrap().unwrap().as_slice(), b"rotated");
+        vault.forget(account).unwrap();
+        assert!(vault.load_oauth_session(account).unwrap().is_none());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]

@@ -44,6 +44,31 @@ pub fn certificate_info(der: &[u8]) -> Result<CertificateInfo, ErrorCode> {
     })
 }
 
+/// Splits unordered XML KeyInfo certificates into one signer and its supplied CA certificates.
+///
+/// # Errors
+/// `crypto_malformed` if the set has malformed DER, multiple end entities, or no signing leaf.
+pub fn document_signer_chain(mut certificates: Vec<Vec<u8>>) -> Result<(Vec<u8>, Vec<Vec<u8>>), ErrorCode> {
+    certificates.sort_unstable();
+    certificates.dedup();
+    let mut signer = None;
+    for (index, der) in certificates.iter().enumerate() {
+        let cert = parse(der)?;
+        let tbs = &cert.tbs_certificate;
+        let constraints = tbs.get::<BasicConstraints>().map_err(|_| ErrorCode::CryptoMalformed)?;
+        if constraints.is_some_and(|(_, constraints)| constraints.ca) {
+            continue;
+        }
+        let usage = tbs.get::<KeyUsage>().map_err(|_| ErrorCode::CryptoMalformed)?;
+        if signer.is_some() || usage.is_some_and(|(_, usage)| !usage.digital_signature() && !usage.non_repudiation()) {
+            return Err(ErrorCode::CryptoMalformed);
+        }
+        signer = Some(index);
+    }
+    let signer = certificates.remove(signer.ok_or(ErrorCode::CryptoMalformed)?);
+    Ok((signer, certificates))
+}
+
 /// Parses one PEM or DER trust anchor and returns its DER encoding. The anchor must be a
 /// self-issued CA certificate. The platform chain engine validates the chain signatures.
 ///

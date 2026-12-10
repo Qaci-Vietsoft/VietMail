@@ -117,6 +117,18 @@ pub trait CertChainVerifier: Send + Sync {
         revocation: RevocationMode,
     ) -> Result<ChainVerdict, ErrorCode>;
 
+    /// Checks an end-entity document-signing certificate and chain at time `at`.
+    /// Implementations without document-signing support report that no verdict is available.
+    fn verify_document_signing(
+        &self,
+        _leaf_der: &[u8],
+        _intermediates_der: &[Vec<u8>],
+        _at: UtcTimestamp,
+        _revocation: RevocationMode,
+    ) -> Result<Option<ChainVerdict>, ErrorCode> {
+        Ok(None)
+    }
+
     /// Imports a `.p12` / `.pfx` into the OS store. The password is wiped by the caller's
     /// [`SecretString`] on drop, success or failure.
     fn import_pkcs12(&self, pfx: &[u8], password: &SecretString) -> Result<CertMetadata, ErrorCode>;

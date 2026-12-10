@@ -91,12 +91,12 @@ fn session_json(port: u16) -> String {
     json!({
       "capabilities": {
         "urn:ietf:params:jmap:core": {"maxSizeUpload": 50_000_000, "maxCallsInRequest": 32, "maxObjectsInGet": 500, "maxObjectsInSet": 500},
-        "urn:ietf:params:jmap:mail": {}, "urn:ietf:params:jmap:submission": {}
+        "urn:ietf:params:jmap:mail": {}, "urn:ietf:params:jmap:submission": {}, "urn:ietf:params:jmap:sieve": {}
       },
       "accounts": {
         "a1": {"name": "alice@company.example", "isPersonal": true, "isReadOnly": false,
                "accountCapabilities": {"urn:ietf:params:jmap:mail": {},
-                 "urn:ietf:params:jmap:submission": {"maxDelayedSend": 86400}}},
+                 "urn:ietf:params:jmap:submission": {"maxDelayedSend": 86400}, "urn:ietf:params:jmap:sieve": {"sieveExtensions": ["include", "vacation"]}}},
         "s9": {"name": "support@company.example", "isPersonal": false, "isReadOnly": false,
                "accountCapabilities": {"urn:ietf:params:jmap:mail": {}, "urn:ietf:params:jmap:submission": {}}}
       },
@@ -115,6 +115,14 @@ fn session_json(port: u16) -> String {
 async fn jmap_server<F>(api: F) -> (Pki, JmapBackend)
 where
     F: Fn(&str, &Value, usize) -> Value + Send + Sync + 'static,
+{
+    jmap_server_with_blobs(api, |_| (404, "{}".into())).await
+}
+
+async fn jmap_server_with_blobs<F, B>(api: F, blobs: B) -> (Pki, JmapBackend)
+where
+    F: Fn(&str, &Value, usize) -> Value + Send + Sync + 'static,
+    B: Fn(HttpRequest) -> (u16, String) + Send + Sync + 'static,
 {
     let pki = Pki::new();
     let (listener, port) = listen().await;
@@ -146,7 +154,7 @@ where
                     .collect();
                 (200, json!({"methodResponses": responses, "sessionState": "st"}).to_string())
             }
-            _ => (404, "{}".into()),
+            _ => blobs(req),
         }
     });
     let backend = JmapBackend::new(JmapConfig {
@@ -336,4 +344,84 @@ async fn shared_account_backend_works_on_the_shared_account_id() {
     assert!(support.list_mailboxes().await.unwrap().is_empty());
     let bad = RemoteSharedAccount { account_id: "bad id".into(), name: "x".into(), read_only: true };
     assert!(b.open_shared(&bad).is_err());
+}
+
+
+/// One JMAP session exercises sharing, a preserved active vacation script, and scheduled submission.
+#[tokio::test]
+async fn jmap_shared_rights_vacation_include_and_delayed_submission_run_over_tls() {
+    const VACATION: &str = "require [\"vacation\"];\nvacation \"Away for Tet\";\n";
+    const RULES: &str = "require [\"fileinto\"];\nfileinto \"Archive\";\n";
+    const MESSAGE: &[u8] = b"Subject: scheduled\r\n\r\nMessage\r\n";
+    let at = SystemClock::new().now_utc().saturating_add_millis(3_600_000);
+    let (_pki, backend) = jmap_server_with_blobs(move |method, args, number| match (number, method) {
+        (0, "Mailbox/get") => {
+            assert_eq!(args["accountId"], "s9");
+            json!({"list": [{"id": "Shared", "name": "Support", "myRights": {"mayReadItems": true, "mayAddItems": false}}]})
+        }
+        (1, "SieveScript/get") => {
+            assert_eq!(args["accountId"], "a1");
+            json!({"list": [{"id": "Vacation", "name": "vacation", "isActive": true, "blobId": "Before"}]})
+        }
+        (2, "SieveScript/set") => {
+            assert_eq!(*args, json!({"accountId": "a1", "create": {"script": {"name": "vietmail-rules", "blobId": "Rules"}}}));
+            json!({"created": {"script": {"id": "RulesScript"}}})
+        }
+        (3, "SieveScript/set") => {
+            assert_eq!(*args, json!({"accountId": "a1", "update": {"Vacation": {"blobId": "Patched"}}}));
+            json!({"updated": {"Vacation": null}})
+        }
+        (4, "Mailbox/get") => {
+            assert_eq!(args["accountId"], "a1");
+            json!({"list": [{"id": "Drafts", "name": "Drafts", "role": "drafts"}, {"id": "Sent", "name": "Sent", "role": "sent"}]})
+        }
+        (5, "Email/import") => {
+            assert_eq!(args["emails"]["imp"]["blobId"], "Outgoing");
+            assert_eq!(args["emails"]["imp"]["mailboxIds"]["Drafts"], true);
+            json!({"created": {"imp": {"id": "Mail"}}})
+        }
+        (6, "EmailSubmission/set") => {
+            assert_eq!(args["create"]["sub"]["emailId"], "Mail");
+            assert_eq!(args["create"]["sub"]["envelope"]["mailFrom"]["parameters"]["HOLDUNTIL"], at.to_rfc3339());
+            assert_eq!(args["onSuccessUpdateEmail"]["#sub"]["mailboxIds/Sent"], true);
+            json!({"created": {"sub": {"id": "Scheduled"}}})
+        }
+        (7, "EmailSubmission/set") => {
+            assert_eq!(args["update"]["Scheduled"]["undoStatus"], "canceled");
+            json!({"updated": {"Scheduled": null}})
+        }
+        _ => panic!("unexpected JMAP call {number} {method} {args}"),
+    }, |request| match (request.method.as_str(), request.path.as_str(), request.header("content-type")) {
+        ("GET", "/jmap/download/a1/Before/blob", _) => (200, VACATION.to_owned()),
+        ("POST", "/jmap/upload/a1/", Some("application/sieve")) if request.body == RULES.as_bytes() => {
+            (200, json!({"blobId": "Rules"}).to_string())
+        }
+        ("POST", "/jmap/upload/a1/", Some("application/sieve")) => {
+            let body = std::str::from_utf8(&request.body).unwrap();
+            assert!(body.contains("vacation \"Away for Tet\";"));
+            assert_eq!(body.matches("include :personal \"vietmail-rules\";").count(), 1, "{body}");
+            (200, json!({"blobId": "Patched"}).to_string())
+        }
+        ("POST", "/jmap/upload/a1/", Some("message/rfc822")) => {
+            assert_eq!(request.body, MESSAGE);
+            (200, json!({"blobId": "Outgoing"}).to_string())
+        }
+        _ => panic!("unexpected blob request {}", request.path),
+    }).await;
+    let caps = backend.capabilities().await.unwrap();
+    assert!(caps.sharing && caps.sieve && caps.vacation_sieve);
+    let shared = backend.shared_accounts().await.unwrap();
+    let mailboxes = backend.open_shared(&shared[0]).unwrap().list_mailboxes().await.unwrap();
+    assert!(mailboxes[0].rights.may_read_items && !mailboxes[0].rights.may_add_items);
+    backend.install_rules(RULES).await.unwrap();
+    let submitted = backend.submit(&SubmitRequest {
+        raw: MESSAGE.to_vec(),
+        envelope_from: EmailAddress::new("alice@company.example"),
+        recipients: vec![EmailAddress::new("bob@company.example")],
+        send_at: Some(at),
+        identity_id: Some("Identity".into()),
+    }).await.unwrap();
+    assert!(submitted.scheduled_on_server);
+    assert_eq!(submitted.submission_id.as_deref(), Some("Scheduled"));
+    backend.cancel_submission(submitted.submission_id.as_deref().unwrap()).await.unwrap();
 }

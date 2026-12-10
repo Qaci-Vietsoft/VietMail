@@ -21,10 +21,21 @@ pub struct HttpResponse {
     pub body: Vec<u8>,
 }
 
+/// Whether a URL uses plain HTTP to a literal loopback IP.
+#[must_use]
+pub fn is_loopback_http(url: &url::Url) -> bool {
+    url.scheme() == "http" && match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    }
+}
+
 /// The shared HTTPS client.
 #[derive(Debug, Clone)]
 pub struct HttpClient {
     inner: reqwest::Client,
+    loopback_http: bool,
 }
 
 /// How a request authenticates.
@@ -58,16 +69,37 @@ impl HttpClient {
     /// # Errors
     /// `tls_handshake_failed` when TLS cannot be configured, `network_unavailable` otherwise.
     pub fn new(anchors: &TrustAnchors, timeout: Duration) -> Result<Self, ErrorCode> {
+        Self::build(anchors, timeout, false)
+    }
+
+    /// Enables plain HTTP to numeric loopback addresses for local development.
+    ///
+    /// # Errors
+    /// As [`Self::new`].
+    pub fn with_loopback_http(anchors: &TrustAnchors, timeout: Duration) -> Result<Self, ErrorCode> {
+        Self::build(anchors, timeout, true)
+    }
+
+    fn build(anchors: &TrustAnchors, timeout: Duration, loopback_http: bool) -> Result<Self, ErrorCode> {
         let config = tls::client_config(anchors, &[b"h2", b"http/1.1"])?;
         let inner = reqwest::Client::builder()
             .tls_backend_preconfigured((*config).clone())
-            .https_only(true)
+            .https_only(!loopback_http)
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(timeout)
-            .read_timeout(timeout)
-            .build()
-            .map_err(|e| map_error(&e))?;
-        Ok(Self { inner })
+            .read_timeout(timeout);
+        let inner = if loopback_http { inner.no_proxy() } else { inner }.build().map_err(|e| map_error(&e))?;
+        Ok(Self { inner, loopback_http })
+    }
+
+    fn checked_url(&self, url: &str) -> Result<url::Url, ErrorCode> {
+        let bad = || ErrorCode::InvalidInput { field: vietmail_core_types::InputField::Url };
+        let url = url::Url::parse(url).map_err(|_| bad())?;
+        if url.scheme() == "https" || (self.loopback_http && is_loopback_http(&url)) {
+            Ok(url)
+        } else {
+            Err(bad())
+        }
     }
 
     /// `POST` with a body.
@@ -75,7 +107,7 @@ impl HttpClient {
     /// # Errors
     /// Transport errors, `limit_exceeded { server_response }` for an oversized reply.
     pub async fn post(&self, url: &str, auth: &Auth<'_>, content_type: &'static str, body: Vec<u8>) -> Result<HttpResponse, ErrorCode> {
-        let mut req = self.inner.post(url).header(CONTENT_TYPE, content_type).body(body);
+        let mut req = self.inner.post(self.checked_url(url)?).header(CONTENT_TYPE, content_type).body(body);
         if let Some(h) = header(auth)? {
             req = req.header(AUTHORIZATION, h);
         }
@@ -97,7 +129,7 @@ impl HttpClient {
     /// # Errors
     /// As [`HttpClient::post`].
     pub async fn get(&self, url: &str, auth: &Auth<'_>, max: usize) -> Result<HttpResponse, ErrorCode> {
-        let mut req = self.inner.get(url);
+        let mut req = self.inner.get(self.checked_url(url)?);
         if let Some(h) = header(auth)? {
             req = req.header(AUTHORIZATION, h);
         }
@@ -109,7 +141,7 @@ impl HttpClient {
     /// # Errors
     /// Transport errors; `server_rejected { http }` for a non-2xx status.
     pub async fn open_stream(&self, url: &str, auth: &Auth<'_>) -> Result<reqwest::Response, ErrorCode> {
-        let mut req = self.inner.get(url).header("Accept", "text/event-stream").timeout(Duration::from_secs(24 * 3600));
+        let mut req = self.inner.get(self.checked_url(url)?).header("Accept", "text/event-stream").timeout(Duration::from_secs(24 * 3600));
         if let Some(h) = header(auth)? {
             req = req.header(AUTHORIZATION, h);
         }

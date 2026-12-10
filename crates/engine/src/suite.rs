@@ -13,12 +13,14 @@ use vietmail_core_types::{
     MessageId, RequiredCapability, RsvpResponse, SafeFileName,
 };
 use vietmail_mime_codec::{AttachmentPart, ParseLimits};
+use vietmail_model::einvoice::{EmbeddedCertificates, parse_einvoice_with_certificates};
 use vietmail_model::ical::{parse_calendar, rsvp_reply};
 use vietmail_model::{OrganizationDomains, check_external_sender};
-use vietmail_ports::{CalendarAction, CalendarHandoff, MessageRecord};
+use vietmail_ports::{CalendarAction, CalendarHandoff, ChainFailure, MessageRecord, RevocationMode};
 
 use crate::api::{
-    AttachmentView, CalendarReply, CalendarSync, CommandResult, DraftKind, DraftOrigin, EInvoiceView, InvitationApproval,
+    AttachmentView, CalendarReply, CalendarSync, CommandResult, DraftKind, DraftOrigin, EInvoiceCertificateCheck, EInvoiceCertificateChecks,
+    EInvoiceCertificateStatus, EInvoiceView, InvitationApproval,
     InvitationView, OriginAction, QueryResult, ReportFormat, SendSchedule,
 };
 use crate::core::{Core, put_setting};
@@ -240,36 +242,69 @@ impl Core {
     /// The XML attachments of a message read as invoices. Encrypted or not yet downloaded
     /// messages have none.
     pub(crate) fn query_einvoices(&self, account: AccountId, message: MessageId) -> Result<QueryResult, ErrorCode> {
-        Ok(QueryResult::EInvoices { invoices: self.einvoices(account, message)? })
+        let invoices = self.invoice_attachments(account, message)?.map(|(index, attachment)| {
+            let parsed = parse_einvoice_with_certificates(&attachment.data).map(|(summary, certificates)| {
+                let checks = EInvoiceCertificateChecks {
+                    seller: self.check_invoice_certificate(certificates.seller),
+                    tax_authority: self.check_invoice_certificate(certificates.tax_authority),
+                };
+                (summary, checks)
+            });
+            let (summary, certificate_checks, error) = match parsed {
+                Ok((summary, checks)) => (Some(summary), Some(checks), None),
+                Err(error) => (None, None, Some(error)),
+            };
+            EInvoiceView { index, name: file_name(&attachment), summary, error, certificate_checks }
+        }).collect();
+        Ok(QueryResult::EInvoices { invoices })
     }
 
-    fn einvoices(&self, account: AccountId, message: MessageId) -> Result<Vec<EInvoiceView>, ErrorCode> {
+    fn invoice_attachments(&self, account: AccountId, message: MessageId) -> Result<impl Iterator<Item = (u32, AttachmentPart)>, ErrorCode> {
         let record = self.message(account, message)?;
-        let (Some(body), false) = (&record.body, record.encrypted) else { return Ok(Vec::new()) };
-        let raw = self.read_blob(account, body)?;
-        Ok(attached_files(&raw)
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| {
-                let name = a.filename.as_deref().unwrap_or("").to_ascii_lowercase();
-                name.ends_with(".xml") || a.content_type.ends_with("/xml")
-            })
-            .map(|(i, a)| {
-                let parsed = vietmail_model::parse_einvoice(&a.data);
-                EInvoiceView {
-                    index: u32::try_from(i).unwrap_or(u32::MAX),
-                    name: file_name(a),
-                    error: parsed.as_ref().err().cloned(),
-                    summary: parsed.ok(),
-                }
-            })
-            .collect())
+        let files = match (&record.body, record.encrypted) {
+            (Some(body), false) => attached_files(&self.read_blob(account, body)?),
+            _ => Vec::new(),
+        };
+        Ok(files.into_iter().enumerate().filter(|(_, attachment)| {
+            let name = attachment.filename.as_deref().unwrap_or("").to_ascii_lowercase();
+            name.ends_with(".xml") || attachment.content_type.ends_with("/xml")
+        }).map(|(index, attachment)| (u32::try_from(index).unwrap_or(u32::MAX), attachment)))
+    }
+
+    fn check_invoice_certificate(&self, embedded: EmbeddedCertificates) -> EInvoiceCertificateCheck {
+        use EInvoiceCertificateStatus as Status;
+        let unchecked = |status, signer| EInvoiceCertificateCheck { status, signer, revocation_checked: false };
+        let chain = match embedded {
+            EmbeddedCertificates::Missing => return unchecked(Status::Missing, None),
+            EmbeddedCertificates::Malformed => return unchecked(Status::Malformed, None),
+            EmbeddedCertificates::Der(certs) => vietmail_smime::document_signer_chain(certs),
+        };
+        let Ok((leaf, intermediates)) = chain else { return unchecked(Status::Malformed, None) };
+        let Ok(info) = vietmail_smime::certificate_info(&leaf) else { return unchecked(Status::Malformed, None) };
+        let signer = Some(info.metadata);
+        let Some(certificates) = self.crypto.as_ref().and_then(|crypto| crypto.smime.as_ref()) else {
+            return unchecked(Status::Unavailable, signer);
+        };
+        // Invoice attachments may specify arbitrary AIA/CRL URLs. Only use the local stores/cache.
+        let verdict = self.blocking(|| certificates.chain.verify_document_signing(
+            &leaf, &intermediates, self.now(), RevocationMode::Offline,
+        ));
+        let Ok(Some(verdict)) = verdict else { return unchecked(Status::Unavailable, signer) };
+        let status = match verdict.failure {
+            None if verdict.trusted => Status::Valid,
+            None | Some(ChainFailure::UntrustedRoot) => Status::Untrusted,
+            Some(ChainFailure::Expired) => Status::Expired,
+            Some(ChainFailure::Revoked) => Status::Revoked,
+            Some(ChainFailure::Malformed | ChainFailure::MissingEmailProtectionEku) => Status::Malformed,
+        };
+        EInvoiceCertificateCheck { status, signer, revocation_checked: verdict.revocation_checked }
     }
 
     pub(crate) fn query_einvoice_report(&self, account: AccountId, messages: &[MessageId], format: ReportFormat) -> Result<QueryResult, ErrorCode> {
         let mut all = Vec::new();
-        for m in messages {
-            all.extend(self.einvoices(account, *m)?.into_iter().filter_map(|v| v.summary));
+        for message in messages {
+            all.extend(self.invoice_attachments(account, *message)?
+                .filter_map(|(_, attachment)| vietmail_model::parse_einvoice(&attachment.data).ok()));
         }
         let text = match format {
             ReportFormat::Csv => vietmail_model::einvoice_csv(&all),

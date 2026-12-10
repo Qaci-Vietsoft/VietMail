@@ -8,6 +8,7 @@
 //! - [`gpg_agent::GpgAgent`]: OpenPGP `KeyProvider` over `gpg-agent` (Assuan, TCP + nonce).
 //! - [`browser::SystemBrowser`]: `BrowserLauncher` (http/https only).
 //! - [`notifier::ToastNotifier`]: `Notifier` as toasts.
+//! - [`print::WindowsPrintService`]: safe HTML preview for printing.
 //!
 //! `unsafe` is denied crate-wide; only the FFI modules opt in with `#[allow(unsafe_code)]`, each
 //! block justified by a `// SAFETY:` comment.
@@ -26,5 +27,7 @@ pub mod credential_manager;
 pub mod motw;
 #[cfg(windows)]
 pub mod notifier;
+#[cfg(windows)]
+pub mod print;
 #[cfg(windows)]
 pub mod speech;

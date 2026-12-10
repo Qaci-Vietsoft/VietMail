@@ -54,6 +54,6 @@ pub use api::{
     Signatures, SyncReport, TemplateFieldInfo, TemplateInfo, ThreadSort, ThreadView, UnsubscribeOption,
 };
 pub use core::{EngineConfig, EngineDeps};
-pub use crypto::CryptoDeps;
+pub use crypto::{CryptoDeps, SmimeDeps};
 pub use facade::EngineFacade;
 pub use speech::insert_dictation;

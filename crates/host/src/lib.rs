@@ -21,7 +21,8 @@ mod suite_apps;
 #[cfg(feature = "seed")]
 pub mod seed;
 
-use std::path::{Path, PathBuf};
+use std::ffi::OsString;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -68,12 +69,14 @@ impl HostOptions {
     #[must_use]
     pub fn windows(data_dir: PathBuf, background: bool) -> Self {
         use vietmail_platform_win::{cng::WindowsCertStore, credential_manager::CredentialManager, gpg_agent::GpgAgent};
-        let certs = Arc::new(WindowsCertStore::default());
-        let crypto = GpgAgent::discover().map(|agent| CryptoDeps {
-            smime_keys: Arc::clone(&certs) as _,
-            chain: certs as _,
-            pgp_keys: Arc::new(agent),
-            revocation: vietmail_ports::RevocationMode::Online,
+        let certs = Arc::new(WindowsCertStore::with_trust_anchors_dir(data_dir.join("trust-anchors")));
+        let crypto = Some(CryptoDeps {
+            smime: Some(vietmail_engine::SmimeDeps {
+                smime_keys: Arc::clone(&certs) as _,
+                chain: certs,
+                revocation: vietmail_ports::RevocationMode::Online,
+            }),
+            pgp: GpgAgent::discover().map(|agent| Arc::new(agent) as _),
         });
         Self {
             data_dir,
@@ -129,17 +132,38 @@ impl Host {
             Some(Arc::new(vietmail_platform_win::speech::WindowsSpeech::default()));
         #[cfg(not(windows))]
         let speech = None;
+        #[cfg(windows)]
+        let notifier = background.then(|| {
+            use vietmail_platform_win::notifier::ToastNotifier;
+            use vietmail_ports::NotificationKind;
+
+            let render = Arc::new(|notice: &vietmail_ports::Notification| {
+                let body = match notice.kind {
+                    NotificationKind::NewMail { count } => format!("Bạn có {count} thư mới."),
+                    NotificationKind::AuthRequired => "Hãy đăng nhập lại để đồng bộ thư.".to_owned(),
+                    NotificationKind::OutboxNeedsReview => "Có thư trong Hộp thư đi cần bạn xem lại.".to_owned(),
+                };
+                ("VietMail".to_owned(), body)
+            });
+            Arc::new(ToastNotifier::new("VietSoft.VietMail", render)) as Arc<dyn vietmail_ports::Notifier>
+        });
+        #[cfg(windows)]
+        let print_service = background.then(|| {
+            Arc::new(vietmail_platform_win::print::WindowsPrintService::default()) as Arc<dyn vietmail_ports::PrintService>
+        });
+        #[cfg(not(windows))]
+        let (notifier, print_service) = (None, None);
         let engine = EngineFacade::new(
             EngineDeps {
                 store: Arc::clone(&store) as Arc<dyn MailStore>,
                 secrets: Arc::clone(&secrets),
                 clock: Arc::clone(&clock),
-                notifier: None,
+                notifier,
                 crypto,
                 unsubscribe: Some(unsubscribe),
                 spell_checker: None,
                 cloud_uploader: None,
-                print_service: None,
+                print_service,
                 // VietCalendar's hand-off contract is still open (spike 0.5): RSVP replies are
                 // sent, the calendar side reports `missing`.
                 calendar_bridge: None,
@@ -299,8 +323,30 @@ fn imap_name(server: &ServerMailboxRef) -> Option<&str> {
     }
 }
 
-/// The default data directory: `%LOCALAPPDATA%\VietMail` (else the current directory).
+/// The launcher-provided directory, or `%LOCALAPPDATA%\VietMail` for a standalone launch.
 #[must_use]
 pub fn default_data_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA").map_or_else(|| Path::new("VietMail").to_owned(), |d| Path::new(&d).join("VietMail"))
+    resolve_data_dir(std::env::var_os("FECO_APP_DATA_DIR"), std::env::var_os("LOCALAPPDATA"))
+}
+
+fn resolve_data_dir(feco_dir: Option<OsString>, local_app_data: Option<OsString>) -> PathBuf {
+    if let Some(dir) = feco_dir.filter(|dir| !dir.is_empty()) {
+        return dir.into();
+    }
+    local_app_data.map_or_else(|| PathBuf::from("VietMail"), |dir| PathBuf::from(dir).join("VietMail"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launcher_directory_overrides_the_standalone_default() {
+        let launched = PathBuf::from("feco").join("Dữ liệu VietMail");
+        let local = PathBuf::from("local");
+        assert_eq!(resolve_data_dir(Some(launched.clone().into()), Some(local.clone().into())), launched);
+        assert_eq!(resolve_data_dir(Some(OsString::new()), Some(local.clone().into())), local.join("VietMail"));
+        assert_eq!(resolve_data_dir(None, Some(local.clone().into())), local.join("VietMail"));
+        assert_eq!(resolve_data_dir(None, None), PathBuf::from("VietMail"));
+    }
 }

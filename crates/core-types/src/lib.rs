@@ -38,7 +38,7 @@ pub use calendar::{
 pub use capabilities::{AccountCapabilities, DelayedSendCapability, LabelModel, PushMode};
 pub use display::{DisplayBlock, ImageBlock, ImageSource, ImageState, Inline, ListItem, TextStyle};
 pub use error::{
-    AttachmentBlockReason, CryptoAlgorithm, CryptoFeature, EntityKind, ErrorCode, InputField, IoKind, LimitKind,
+    AttachmentBlockReason, CryptoAlgorithm, CryptoFeature, EntityKind, ErrorCode, InputField, IoKind, KeyTokenIssue, LimitKind,
     OAuthFailure, PlatformService, Protocol, RecipientKeyProblem, RequiredCapability, TlsFailureKind, UnsubscribeBlock,
 };
 pub use einvoice::{EInvoiceParty, EInvoiceSignatures, EInvoiceSummary};

@@ -11,7 +11,7 @@ vietmail-core-types.workspace = true
 vietmail-ports.workspace = true
 cms.workspace = true
 x509-cert.workspace = true
-der.workspace = true
+der = { workspace = true, features = ["pem"] }
 spki.workspace = true
 const-oid.workspace = true
 rsa.workspace = true

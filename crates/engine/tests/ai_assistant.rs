@@ -20,7 +20,7 @@ use vietmail_core_types::{
     AiTranslationRequest, ErrorCode, InputField, MailboxRole, MessageId, RequiredCapability, UtcTimestamp,
 };
 use vietmail_engine::{
-    AiApiKey, Command, CommandResult, CryptoDeps, Draft, DraftKind, OriginAction, Pkcs12Password, Query, QueryResult,
+    AiApiKey, Command, CommandResult, CryptoDeps, Draft, DraftKind, OriginAction, Pkcs12Password, Query, QueryResult, SmimeDeps,
 };
 use vietmail_ports::{
     AiConnection, AiProvider, CertChainVerifier, CertMetadata, ChainVerdict, KeyEncryptionAlgorithm, KeyHandle,
@@ -408,10 +408,12 @@ async fn decrypted_smime_and_openpgp_mail_never_reaches_a_cloud_provider() {
     let ai = Arc::new(FakeAi::default());
     let smime_key = RsaPrivateKey::from_pkcs8_der(&fx("smime/alice.key.der")).unwrap();
     let crypto = CryptoDeps {
-        smime_keys: Arc::new(SoftSmime(smime_key.clone())),
-        chain: Arc::new(SoftChain),
-        pgp_keys: Arc::new(SoftSmime(smime_key)),
-        revocation: RevocationMode::Offline,
+        smime: Some(SmimeDeps {
+            smime_keys: Arc::new(SoftSmime(smime_key.clone())),
+            chain: Arc::new(SoftChain),
+            revocation: RevocationMode::Offline,
+        }),
+        pgp: Some(Arc::new(SoftSmime(smime_key))),
     };
     let adapters = Adapters { ai: Some(Arc::clone(&ai) as Arc<dyn AiProvider>), ..Adapters::default() };
     let h = Harness::with_crypto_and_adapters(crypto, CRYPTO_NOW_MS, adapters);

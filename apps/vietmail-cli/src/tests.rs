@@ -79,6 +79,47 @@ async fn ok(w: &World, args: &[&str]) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn demo_seed_exposes_invoice_reports_and_an_offline_receipt_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(MemorySecrets::default());
+    let (code, lines) = cli(dir.path(), &secrets, &["demo", "seed"], "").await;
+    assert_eq!(code, EXIT_OK, "{lines:?}");
+    let ids = &lines[0]["ok"];
+    let receipt = &ids["read_receipt"];
+    let invoice = &ids["invoice"];
+    let account = ids["account"].as_str().unwrap().parse().unwrap();
+    let w = World { dir, secrets, account };
+
+    let list = json!({"kind": "e_invoices", "account": account, "message": invoice});
+    let parsed = ok(&w, &["query", &list.to_string()]).await;
+    assert_eq!(parsed["invoices"][0]["summary"]["number"], "0001234");
+    for format in ["csv", "json"] {
+        let report = json!({"kind": "e_invoice_report", "account": account, "messages": [invoice], "format": format});
+        let result = ok(&w, &["query", &report.to_string()]).await;
+        let text = result["text"].as_str().unwrap();
+        if format == "json" {
+            let rows: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(rows[0]["seller"]["name"], "Công ty TNHH Phần mềm Minh Hà");
+        } else {
+            assert!(text.contains("\"C26TAA\",\"0001234\",\"2026-12-08\""), "{text}");
+        }
+    }
+
+    let read = json!({"command": "read_message", "account": account, "message": receipt}).to_string();
+    let reading = ok(&w, &["exec", &read]).await;
+    assert_eq!(reading["view"]["read_receipt"]["to"]["addr"], "hopdong@vietsoft-demo.example");
+    assert_eq!(reading["view"]["read_receipt"]["differs_from_sender"], false);
+    let send = json!({"command": "send_read_receipt", "account": account, "message": receipt}).to_string();
+    let queued = ok(&w, &["exec", &send]).await;
+    assert_eq!(queued["item"]["recipients"][0]["addr"], "hopdong@vietsoft-demo.example");
+    assert!(ok(&w, &["exec", &read]).await["view"]["read_receipt"].is_null());
+
+    let (code, _) = cli(w.dir.path(), &w.secrets, &["demo", "seed"], "").await;
+    assert_eq!(code, EXIT_USAGE);
+    assert_eq!(ok(&w, &["query", r#"{"kind":"accounts"}"#]).await["accounts"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn search_without_accents_draft_send_with_undo_window_and_undo_all_return_json() {
     let w = world();
     let a = w.account.to_string();

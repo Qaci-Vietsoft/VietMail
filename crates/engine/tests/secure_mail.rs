@@ -19,12 +19,12 @@ use rsa::pkcs8::DecodePrivateKey;
 use rsa::{Pkcs1v15Encrypt, Pkcs1v15Sign, RsaPrivateKey};
 use support::{FakeServer, Flavor, Harness};
 use vietmail_core_types::{
-    AccountId, DisplayBlock, EmailAddress, ErrorCode, ImageState, MessageId, RecipientKeyProblem, SignatureCoverage,
+    AccountId, DisplayBlock, EmailAddress, ErrorCode, ImageState, MessageId, PlatformService, RecipientKeyProblem, SignatureCoverage,
     SignatureStatus, UtcTimestamp,
 };
 use vietmail_engine::{
     Command, CommandResult, CryptoDeps, Draft, DraftContent, DraftKind, MessageView, Pkcs12Password, Query, QueryResult,
-    SecureProtocol, SecurityOptions, SendSchedule,
+    SecureProtocol, SecurityOptions, SendSchedule, SmimeDeps,
 };
 use vietmail_mime_codec::{ParseLimits, SecurePart, SignatureProtocol, secure_parts};
 use vietmail_openpgp::{KeyOrigin, OwnKey, PublicKeyring};
@@ -193,12 +193,18 @@ struct World {
 /// Alice's account, with Alice's S/MIME and OpenPGP keys in the providers (and Bob's, so the
 /// tests can play Bob's side with the same stand-ins).
 async fn world() -> World {
+    world_with_crypto(true, true).await
+}
+
+async fn world_with_crypto(smime: bool, pgp: bool) -> World {
     let chain = Arc::new(SoftChain::default());
     let crypto = CryptoDeps {
-        smime_keys: Arc::new(SoftSmime::with(&["alice", "bob"])),
-        chain: Arc::clone(&chain) as Arc<dyn CertChainVerifier>,
-        pgp_keys: Arc::new(SoftAgent::with(&["alice", "bob"])),
-        revocation: RevocationMode::Offline,
+        smime: smime.then(|| SmimeDeps {
+            smime_keys: Arc::new(SoftSmime::with(&["alice", "bob"])),
+            chain: Arc::clone(&chain) as Arc<dyn CertChainVerifier>,
+            revocation: RevocationMode::Offline,
+        }),
+        pgp: pgp.then(|| Arc::new(SoftAgent::with(&["alice", "bob"])) as Arc<dyn KeyProvider>),
     };
     let h = Harness::with_crypto(crypto, NOW_MS);
     let server = FakeServer::new(Flavor::Jmap, "alice@example.com");
@@ -408,7 +414,7 @@ async fn decrypted_plaintext_never_reaches_blobs_store_or_search_index() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn pgp_send_needs_a_confirmed_key_then_encrypts_to_recipient_and_sender() {
-    let w = world().await;
+    let w = world_with_crypto(false, true).await;
     set_pgp_identity(&w).await;
     let CommandResult::Keys { fingerprints } = w.h.exec(Command::ImportPublicKey { account: w.alice, data: fx("pgp/bob.pub.asc") }).await
     else {
@@ -445,8 +451,8 @@ async fn pgp_send_needs_a_confirmed_key_then_encrypts_to_recipient_and_sender() 
 // ---- email-encryption › Ký, mã hóa khi gửi và giải mã khi nhận thư S/MIME qua kho khóa hệ điều hành
 
 #[tokio::test(flavor = "multi_thread")]
-async fn smime_identity_from_pkcs12_signs_encrypts_and_reads_through_the_key_provider() {
-    let w = world().await;
+async fn smime_signs_verifies_encrypts_and_decrypts_without_a_pgp_provider() {
+    let w = world_with_crypto(true, false).await;
     let CommandResult::Certificate { metadata } = w
         .h
         .exec(Command::ImportPkcs12 { account: w.alice, pfx: fx("smime/alice.p12"), password: Pkcs12Password::new(PASSWORD.into()) })
@@ -469,6 +475,14 @@ async fn smime_identity_from_pkcs12_signs_encrypts_and_reads_through_the_key_pro
     assert_eq!(view.signatures.len(), 1, "{view:?}");
     assert_eq!(view.signatures[0].report.status, SignatureStatus::Verified);
     assert!(!view.signatures[0].report.revocation_checked);
+
+    let alice_cert = fx("smime/alice.der");
+    let encrypted = vietmail_smime::encrypt_entity(&signed, &[&alice_cert], vietmail_smime::ContentCipher::Aes256Gcm).unwrap();
+    let raw = [headers("Thu mat", "smime-encrypted").as_bytes(), b"MIME-Version: 1.0\r\n", &encrypted].concat();
+    let id = deliver_and_sync(&w, raw, "Thu mat").await;
+    let view = read(&w, id).await;
+    assert!(view.decrypted, "{view:?}");
+    assert_eq!(view.signatures[0].report.status, SignatureStatus::Verified);
 
     // Carol never wrote: no certificate, no encrypted mail.
     let security = SecurityOptions { protocol: Some(SecureProtocol::Smime), sign: true, encrypt: true };
@@ -517,4 +531,38 @@ async fn the_pkcs12_password_is_never_printed_serialized_or_stored() {
     w.h.exec(cmd).await;
     assert!(!disk_contains(w.h.dir.path(), PASSWORD.as_bytes()));
     assert!(!disk_contains(w.h.dir.path(), &fx("smime/alice.p12")[..64]), "the .p12 itself is not kept");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_certificate_already_in_the_key_provider_can_be_selected_without_import() {
+    let w = world_with_crypto(true, false).await;
+    let account = w.alice;
+    let CommandResult::Certificate { metadata } = w.h.exec(Command::SetSmimeIdentity { account, handle: KeyHandle("alice".into()) }).await else { panic!() };
+    assert_eq!(metadata, vietmail_smime::certificate_info(&fx("smime/alice.der")).unwrap().metadata);
+    assert!(w.chain.passwords_seen.lock().unwrap().is_empty());
+    let security = SecurityOptions { protocol: Some(SecureProtocol::Smime), sign: true, encrypt: false };
+    let draft = new_draft(&w, "bob@example.com", "Bản đã ký", security).await;
+    let signed = send_now(&w, &draft).await;
+    assert!(matches!(
+        secure_parts(&signed, &ParseLimits::default()).unwrap().as_slice(),
+        [SecurePart::Signed { protocol: SignatureProtocol::Smime, .. }],
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn openpgp_private_operations_report_a_missing_gpg_agent() {
+    let w = world_with_crypto(true, false).await;
+    set_pgp_identity(&w).await;
+    let expected = ErrorCode::PlatformFailure { service: PlatformService::GpgAgent };
+    let security = SecurityOptions { protocol: Some(SecureProtocol::OpenPgp), sign: true, encrypt: false };
+    let draft = new_draft(&w, "bob@example.com", "Tin nhắn OpenPGP", security).await;
+    let send = Command::Send { account: w.alice, draft: draft.id, schedule: SendSchedule::Now, acknowledge_no_attachment: false };
+    assert_eq!(w.h.try_exec(send).await.unwrap_err(), expected);
+
+    let encrypted = pgp_from_bob("Tin mật");
+    let raw = [headers("Thu OpenPGP", "pgp-no-agent").as_bytes(), b"MIME-Version: 1.0\r\n", &encrypted].concat();
+    let id = deliver_and_sync(&w, raw, "Thu OpenPGP").await;
+    let view = read(&w, id).await;
+    assert!(!view.decrypted);
+    assert_eq!(view.problems, [expected]);
 }

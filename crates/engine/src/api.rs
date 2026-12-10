@@ -188,6 +188,8 @@ pub enum Command {
     /// Imports a `.p12` / `.pfx` into the OS certificate store as the account's S/MIME identity;
     /// only its public metadata is kept.
     ImportPkcs12 { account: AccountId, pfx: Vec<u8>, password: Pkcs12Password },
+    /// Selects an existing S/MIME key by its OS handle, including a non-extractable token key.
+    SetSmimeIdentity { account: AccountId, handle: KeyHandle },
     /// The account's OpenPGP certificate and the `gpg-agent` keygrips of its signing key and
     /// encryption subkey.
     SetPgpIdentity { account: AccountId, certificate: Vec<u8>, signing: KeyHandle, decryption: KeyHandle },

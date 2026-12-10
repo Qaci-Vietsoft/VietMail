@@ -2,7 +2,7 @@
 
 use cms::cert::IssuerAndSerialNumber;
 use der::asn1::Ia5String;
-use der::{Decode, Encode};
+use der::{Decode, DecodePem, Encode};
 use rsa::RsaPublicKey;
 use rsa::pkcs1::DecodeRsaPublicKey;
 use rsa::traits::PublicKeyParts;
@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use vietmail_core_types::{CryptoAlgorithm, CryptoFeature, ErrorCode, UtcTimestamp};
 use vietmail_ports::CertMetadata;
 use x509_cert::Certificate;
-use x509_cert::ext::pkix::SubjectAltName;
+use x509_cert::ext::pkix::{BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectAltName};
 use x509_cert::ext::pkix::name::GeneralName;
 
 use crate::oids;
@@ -42,6 +42,44 @@ pub fn certificate_info(der: &[u8]) -> Result<CertificateInfo, ErrorCode> {
         },
         emails: emails(&cert),
     })
+}
+
+/// Parses one PEM or DER trust anchor and returns its DER encoding. The anchor must be a
+/// self-issued CA certificate. The platform chain engine validates the chain signatures.
+///
+/// # Errors
+/// `crypto_malformed` for an invalid certificate or a certificate that cannot serve as a root CA.
+pub fn root_anchor_der(bytes: &[u8]) -> Result<Vec<u8>, ErrorCode> {
+    let bytes = bytes.trim_ascii_start();
+    let cert = if bytes.starts_with(b"-----BEGIN CERTIFICATE-----") {
+        Certificate::from_pem(bytes.trim_ascii_end()).map_err(|_| ErrorCode::CryptoMalformed)?
+    } else {
+        parse(bytes)?
+    };
+    let tbs = &cert.tbs_certificate;
+    let constraints = tbs.get::<BasicConstraints>().map_err(|_| ErrorCode::CryptoMalformed)?;
+    let usage = tbs.get::<KeyUsage>().map_err(|_| ErrorCode::CryptoMalformed)?;
+    if tbs.issuer != tbs.subject
+        || !constraints.is_some_and(|(_, ca)| ca.ca)
+        || usage.is_some_and(|(_, usage)| !usage.key_cert_sign())
+    {
+        return Err(ErrorCode::CryptoMalformed);
+    }
+    cert.to_der().map_err(|_| ErrorCode::CryptoMalformed)
+}
+
+/// Whether a DER leaf explicitly includes the Email Protection extended key usage.
+///
+/// # Errors
+/// `crypto_malformed` for an invalid certificate or EKU extension.
+pub fn certificate_has_email_protection(der: &[u8]) -> Result<bool, ErrorCode> {
+    has_email_protection(&parse(der)?)
+}
+
+pub(crate) fn has_email_protection(cert: &Certificate) -> Result<bool, ErrorCode> {
+    const EMAIL_PROTECTION: const_oid::ObjectIdentifier = const_oid::ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.4");
+    let usage = cert.tbs_certificate.get::<ExtendedKeyUsage>().map_err(|_| ErrorCode::CryptoMalformed)?;
+    Ok(usage.is_some_and(|(_, eku)| eku.0.contains(&EMAIL_PROTECTION)))
 }
 
 pub(crate) fn parse(der: &[u8]) -> Result<Certificate, ErrorCode> {

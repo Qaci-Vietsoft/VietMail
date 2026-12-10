@@ -103,7 +103,7 @@ pub fn signature(protocol: vietmail_engine::SecureProtocol, report: &SignatureRe
     let partial = if report.coverage == SignatureCoverage::Partial { " (chỉ một phần thư được ký)" } else { "" };
     let revocation = if report.revocation_checked { "" } else { "; chưa kiểm tra thu hồi chứng thư (ngoại tuyến)" };
     match report.status {
-        SignatureStatus::Verified => (BandLevel::Trusted, format!("✔ Chữ ký số {kind}{who} hợp lệ{revocation}.")),
+        SignatureStatus::Verified => (BandLevel::Trusted, format!("Chữ ký số {kind}{who} hợp lệ{revocation}.")),
         SignatureStatus::ValidUntrustedSigner => {
             (BandLevel::Caution, format!("Chữ ký số {kind}{who} còn nguyên vẹn nhưng người ký chưa được tin cậy{partial}."))
         }

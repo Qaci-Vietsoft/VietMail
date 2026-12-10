@@ -1,5 +1,6 @@
-//! The reading pane: one message's header, security banners, a meeting invitation card, safe
-//! display blocks and files (save, or open in a VietSoft Suite application).
+//! The reading pane: the action bar, each message's sender row and verification pill, security
+//! banners (VietSoft `Message` style), a meeting invitation card, the message card with its safe
+//! display blocks, and file cards (save, or open in a VietSoft Suite application).
 //!
 //! Only the engine's display tree is drawn (never the mail's HTML): text, links, lists, quotes,
 //! tables and image placeholders. A remote image is never fetched by the demo, even when the
@@ -7,13 +8,15 @@
 
 use eframe::egui::{self, Color32, RichText, Ui};
 use vietmail_core_types::{
-    AiLanguage, AiSummary, DisplayBlock, EmailAddress, ImageSource, ImageState, Inline, ItipMethod, Keyword, MailboxId, MessageId, PhishingWarning, RsvpResponse, UtcTimestamp,
-    dangerous_extension,
+    AiLanguage, AiSummary, DisplayBlock, EmailAddress, ImageSource, ImageState, Inline, ItipMethod, Keyword, MailboxId,
+    MessageId, PhishingWarning, RsvpResponse, SuiteApp, UtcTimestamp, dangerous_extension,
 };
 use vietmail_engine::{AttachmentView, InvitationApproval, InvitationView, MessageView, UnsubscribeOption};
 use vietmail_ports::MessageRecord;
 
-use crate::texts;
+use crate::icons::{self, Icon};
+use crate::theme::{self, Palette, Tone};
+use crate::{texts, widgets};
 
 /// The header of a message as the pane shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,7 +63,9 @@ pub fn show_address(a: &EmailAddress) -> String {
 /// What the user asked of a message in the reading pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadIntent {
-    Reply { all: bool },
+    Reply {
+        all: bool,
+    },
     Forward,
     TogglePin,
     ToggleFlag,
@@ -71,43 +76,76 @@ pub enum ReadIntent {
     ReportPhishing,
     Print,
     ImmersiveReader,
-    AllowImages { sender: String },
+    AllowImages {
+        sender: String,
+    },
     Unsubscribe,
-    OpenLink { href: String },
+    OpenLink {
+        href: String,
+    },
     /// Answer the meeting invitation.
-    Rsvp { response: RsvpResponse },
+    Rsvp {
+        response: RsvpResponse,
+    },
     /// Remove a cancelled meeting from VietCalendar.
     RemoveCancelled,
     /// Save attachment `index` into a folder the user picks.
-    SaveFile { index: u32 },
+    SaveFile {
+        index: u32,
+    },
     /// Open attachment `index` in its VietSoft Suite application.
-    OpenFile { index: u32 },
+    OpenFile {
+        index: u32,
+    },
     /// Print on a printer (the engine's print service).
     PrintDevice,
-    MoveTo { mailbox: MailboxId },
-    AddLabel { label: String },
-    RemoveLabel { label: String },
+    MoveTo {
+        mailbox: MailboxId,
+    },
+    AddLabel {
+        label: String,
+    },
+    RemoveLabel {
+        label: String,
+    },
     /// Shared mailbox work status (`None` clears it); `assign_me` takes the message.
-    Workflow { status: Option<String>, assign_me: bool },
+    Workflow {
+        status: Option<String>,
+        assign_me: bool,
+    },
     /// Hide from Hộp thư đến until the chosen time.
-    Snooze { choice: SnoozeChoice },
+    Snooze {
+        choice: SnoozeChoice,
+    },
     /// Answer the sender's read receipt request.
-    ReadReceipt { send: bool },
+    ReadReceipt {
+        send: bool,
+    },
     /// Clear this sender's mail out of the folder into Thùng rác.
-    Sweep { mode: vietmail_model::SweepMode },
+    Sweep {
+        mode: vietmail_model::SweepMode,
+    },
     /// Always show this sender in that tab of Hộp thư đến.
-    FocusSender { focus: vietmail_model::Focus },
-    QuickStep { name: String },
+    FocusSender {
+        focus: vietmail_model::Focus,
+    },
+    QuickStep {
+        name: String,
+    },
     /// Save the summary table of this message's invoices (CSV).
     ExportInvoices,
     /// AI assistant: summarise the conversation of this message.
     AiSummarize,
     /// AI assistant: translate this message.
-    AiTranslate { target: AiLanguage },
+    AiTranslate {
+        target: AiLanguage,
+    },
     /// AI assistant: suggest up to three short replies.
     AiSuggestReplies,
     /// Open a reply draft starting with this suggestion (never sent by itself).
-    AiUseReply { text: String },
+    AiUseReply {
+        text: String,
+    },
     /// Hide the assistant's answer.
     AiDismiss,
 }
@@ -206,177 +244,166 @@ pub fn image_controls(in_junk: bool, decrypted: bool) -> ImageControls {
     }
 }
 
-const DANGER: Color32 = Color32::from_rgb(190, 40, 40);
-const CAUTION: Color32 = Color32::from_rgb(180, 110, 0);
-const TRUSTED: Color32 = Color32::from_rgb(30, 120, 60);
-
-/// A status colour readable on the current theme: on a dark background it is lightened, so
-/// red / amber / green text stays easy to scan.
-pub(crate) fn readable(ui: &Ui, color: Color32) -> Color32 {
-    if ui.visuals().dark_mode { color.lerp_to_gamma(Color32::WHITE, 0.45) } else { color }
+/// The verification pill next to the sender: what the checks found, in a few words. Only what
+/// was confirmed is claimed: "đã xác thực" needs a valid digital signature, a clean message with
+/// no signature only says that nothing was found.
+#[must_use]
+pub fn verification(view: &MessageView) -> (Tone, Icon, &'static str) {
+    let band = SecurityBand::of(view);
+    let signed = view
+        .signatures
+        .iter()
+        .any(|s| matches!(texts::signature(s.protocol, &s.report, s.signer.as_deref()).0, BandLevel::Trusted));
+    let external = view.warnings.iter().filter(|w| matches!(w, PhishingWarning::ExternalSender { .. })).count();
+    let cautions = band.lines.iter().filter(|l| l.0 == BandLevel::Caution).count();
+    match band.level {
+        BandLevel::Danger => (Tone::Bad, Icon::ShieldAlert, "Cảnh báo bảo mật"),
+        // Mail from outside the organisation, and nothing else to note.
+        BandLevel::Caution if external > 0 && cautions == external => (Tone::Wait, Icon::Alert, "Người gửi bên ngoài"),
+        BandLevel::Caution => (Tone::Wait, Icon::Alert, "Cần lưu ý"),
+        BandLevel::Trusted if signed => (Tone::Ok, Icon::ShieldCheck, "Người gửi đã xác thực"),
+        BandLevel::Trusted => (Tone::Ok, Icon::ShieldCheck, "Không có cảnh báo"),
+    }
 }
 
-/// Draws one message; returns the user's request, with the message it concerns.
-pub fn message(
+/// The sender's name without the address (`Name <addr>` → `Name`).
+#[must_use]
+pub fn sender_name(from: &str) -> &str {
+    match from.split_once('<') {
+        Some((name, rest)) => {
+            let name = name.trim().trim_matches('"').trim();
+            if name.is_empty() { rest.trim_end_matches('>').trim() } else { name }
+        }
+        None => from.trim(),
+    }
+}
+
+/// The action bar over the open conversation (acting on its newest message): reply, reply all,
+/// forward, archive, delete as icons, then "Thêm" with everything else.
+pub fn action_bar(
     ui: &mut Ui,
     summary: &MessageSummary,
-    view: Option<&Result<MessageView, String>>,
-    files: Option<&Vec<AttachmentView>>,
+    readable: bool,
     context: &ReadContext,
 ) -> Option<(MessageId, ReadIntent)> {
     let mut intent = None;
     let mut ask = |i: ReadIntent| intent = Some((summary.id, i));
-    ui.heading(&summary.subject);
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(&summary.from).strong());
-        ui.label(RichText::new(texts::date_time(summary.at)).weak());
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (icon, tip, i) in [
+            (Icon::Reply, "Trả lời", ReadIntent::Reply { all: false }),
+            (Icon::ReplyAll, "Trả lời tất cả", ReadIntent::Reply { all: true }),
+            (Icon::Forward, "Chuyển tiếp", ReadIntent::Forward),
+            (Icon::Archive, "Lưu trữ", ReadIntent::Archive),
+            (Icon::Trash, "Xoá", ReadIntent::Delete),
+        ] {
+            if widgets::icon_button(ui, icon, tip, 36.0).clicked() {
+                ask(i);
+            }
+        }
+        let more = widgets::icon_button(ui, Icon::More, "Thêm", 36.0);
+        more_menu(&more, summary, readable, context, &mut ask);
+        ui.add_space(6.0);
         if summary.pinned {
-            ui.label("📌");
+            icons::show(ui, Icon::Pin, 16.0, Palette::get(ui).muted_fg).on_hover_text("Đã ghim");
         }
         if summary.flagged {
-            ui.colored_label(readable(ui, DANGER), "⚑");
+            icons::show(ui, Icon::Flag, 16.0, Palette::get(ui).danger).on_hover_text("Đã gắn cờ");
         }
     });
-    if !summary.to.is_empty() {
-        ui.label(RichText::new(format!("Đến: {}", summary.to)).weak());
-    }
-    if !context.labels.is_empty() {
-        ui.horizontal_wrapped(|ui| {
-            for label in &context.labels {
-                if ui.small_button(format!("🏷 {label} ✕")).on_hover_text("Bỏ nhãn").clicked() {
-                    ask(ReadIntent::RemoveLabel { label: label.clone() });
-                }
-            }
-        });
-    }
-    ui.horizontal_wrapped(|ui| {
-        if ui.button("↩ Trả lời").clicked() {
-            ask(ReadIntent::Reply { all: false });
-        }
-        if ui.button("↩↩ Trả lời tất cả").clicked() {
-            ask(ReadIntent::Reply { all: true });
-        }
-        if ui.button("➡ Chuyển tiếp").clicked() {
-            ask(ReadIntent::Forward);
-        }
-        if ui.add_enabled(view.is_some_and(Result::is_ok), egui::Button::new("Đọc tập trung")).clicked() {
-            ask(ReadIntent::ImmersiveReader);
-        }
-        ui.separator();
-        if ui.button(if summary.pinned { "Bỏ ghim" } else { "📌 Ghim" }).clicked() {
+    intent
+}
+
+/// The "Thêm" menu of a message: every action not on the bar.
+#[allow(clippy::too_many_lines)] // one entry per action
+fn more_menu(
+    anchor: &egui::Response,
+    summary: &MessageSummary,
+    readable: bool,
+    context: &ReadContext,
+    ask: &mut impl FnMut(ReadIntent),
+) {
+    use egui::containers::menu::SubMenuButton;
+    egui::Popup::menu(anchor).width(240.0).show(|ui| {
+        let item = |ui: &mut Ui, icon: Icon, text: &str| widgets::menu_item(ui, icon, text).clicked();
+        if item(ui, Icon::Pin, if summary.pinned { "Bỏ ghim" } else { "Ghim" }) {
             ask(ReadIntent::TogglePin);
         }
-        if ui.button(if summary.flagged { "Bỏ cờ" } else { "⚑ Gắn cờ" }).clicked() {
+        if item(ui, Icon::Flag, if summary.flagged { "Bỏ cờ" } else { "Gắn cờ" }) {
             ask(ReadIntent::ToggleFlag);
         }
-        if ui.button("Chưa đọc").clicked() {
+        if item(ui, Icon::Mail, "Đánh dấu chưa đọc") {
             ask(ReadIntent::MarkUnread);
         }
-        if !context.quick_steps.is_empty() {
-            ui.menu_button("⚡ Thao tác nhanh", |ui| {
-                for name in &context.quick_steps {
-                    if ui.button(name).clicked() {
-                        ask(ReadIntent::QuickStep { name: name.clone() });
-                        ui.close();
-                    }
-                }
-            });
-        }
-        ui.menu_button("🧹 Dọn thư", |ui| {
-            use vietmail_model::{Focus, SweepMode};
-            ui.label(RichText::new(format!("Thư từ {} trong thư mục này:", summary.from)).weak());
-            for (mode, label) in [
-                (SweepMode::MoveAll, "Xóa tất cả"),
-                (SweepMode::MoveAllAndFuture, "Xóa tất cả và cả thư sau này"),
-                (SweepMode::KeepLatest, "Chỉ giữ thư mới nhất"),
-                (SweepMode::KeepRecent { days: 10 }, "Xóa thư cũ hơn 10 ngày"),
-            ] {
-                if ui.button(label).clicked() {
-                    ask(ReadIntent::Sweep { mode });
-                    ui.close();
-                }
-            }
-            ui.separator();
-            if ui.button("Luôn đưa người gửi này vào Ưu tiên").clicked() {
-                ask(ReadIntent::FocusSender { focus: Focus::Focused });
-                ui.close();
-            }
-            if ui.button("Luôn đưa người gửi này vào Khác").clicked() {
-                ask(ReadIntent::FocusSender { focus: Focus::Other });
-                ui.close();
-            }
-        });
-        ui.menu_button("⏰ Tạm ẩn", |ui| {
-            for choice in SnoozeChoice::ALL {
-                if ui.button(choice.label()).clicked() {
-                    ask(ReadIntent::Snooze { choice });
-                    ui.close();
-                }
-            }
-        });
-        if ui.button("🗄 Lưu trữ").clicked() {
-            ask(ReadIntent::Archive);
-        }
-        if ui.button("🗑 Xóa").clicked() {
-            ask(ReadIntent::Delete);
-        }
-        ui.menu_button("⚠ Báo cáo", |ui| {
-            if ui.button("Thư rác").clicked() {
-                ask(ReadIntent::ReportSpam);
-            }
-            if ui.button("Lừa đảo").clicked() {
-                ask(ReadIntent::ReportPhishing);
-            }
-        });
-        ui.menu_button("✨ Trợ lý AI", |ui| {
-            for (label, i) in [
-                ("Tóm tắt hội thoại", ReadIntent::AiSummarize),
-                ("Dịch sang tiếng Việt", ReadIntent::AiTranslate { target: AiLanguage::Vietnamese }),
-                ("Dịch sang tiếng Anh", ReadIntent::AiTranslate { target: AiLanguage::English }),
-                ("Gợi ý trả lời nhanh", ReadIntent::AiSuggestReplies),
-            ] {
-                if ui.button(label).clicked() {
-                    ask(i);
-                    ui.close();
-                }
-            }
-            ui.label(RichText::new("Thư mã hóa không bao giờ được gửi tới AI đám mây.").weak().small());
-        });
-        ui.menu_button("🖨 In", |ui| {
-            if ui.button("Xuất bản in HTML…").clicked() {
-                ask(ReadIntent::Print);
-            }
-            if ui.button("In ra máy in").clicked() {
-                ask(ReadIntent::PrintDevice);
-            }
-        });
-        ui.menu_button("📁 Chuyển tới", |ui| {
+        ui.separator();
+        SubMenuButton::new((icons::atom(Icon::Folder, 16.0), "Di chuyển tới")).ui(ui, |ui| {
             for (id, name) in &context.folders {
                 if ui.button(name).clicked() {
                     ask(ReadIntent::MoveTo { mailbox: *id });
                 }
             }
         });
-        ui.menu_button("🏷 Nhãn", |ui| {
+        SubMenuButton::new((icons::atom(Icon::Tag, 16.0), "Nhãn")).config(sticky()).ui(ui, |ui| {
             for label in context.known_labels.iter().filter(|l| !context.labels.contains(l)) {
                 if ui.button(label).clicked() {
                     ask(ReadIntent::AddLabel { label: label.clone() });
+                    ui.close();
                 }
             }
-            ui.separator();
+            if !context.known_labels.is_empty() {
+                ui.separator();
+            }
             let id = ui.make_persistent_id(("new-label", summary.id));
             let mut text = ui.data_mut(|d| d.get_temp::<String>(id).unwrap_or_default());
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut text).hint_text("Nhãn mới").desired_width(120.0));
+                ui.add(egui::TextEdit::singleline(&mut text).hint_text("Nhãn mới").desired_width(130.0));
                 if ui.button("Gắn").clicked() && !text.trim().is_empty() {
                     ask(ReadIntent::AddLabel { label: text.trim().to_owned() });
                     text.clear();
+                    ui.close();
                 }
             });
             ui.data_mut(|d| d.insert_temp(id, text));
         });
+        SubMenuButton::new((icons::atom(Icon::Clock, 16.0), "Tạm ẩn")).ui(ui, |ui| {
+            for choice in SnoozeChoice::ALL {
+                if ui.button(choice.label()).clicked() {
+                    ask(ReadIntent::Snooze { choice });
+                }
+            }
+        });
+        SubMenuButton::new((icons::atom(Icon::Broom, 16.0), "Dọn thư")).ui(ui, |ui| {
+            use vietmail_model::{Focus, SweepMode};
+            ui.label(RichText::new(format!("Thư từ {} trong thư mục này:", sender_name(&summary.from))).weak());
+            for (mode, label) in [
+                (SweepMode::MoveAll, "Xoá tất cả"),
+                (SweepMode::MoveAllAndFuture, "Xoá tất cả và cả thư sau này"),
+                (SweepMode::KeepLatest, "Chỉ giữ thư mới nhất"),
+                (SweepMode::KeepRecent { days: 10 }, "Xoá thư cũ hơn 10 ngày"),
+            ] {
+                if ui.button(label).clicked() {
+                    ask(ReadIntent::Sweep { mode });
+                }
+            }
+            ui.separator();
+            if ui.button("Luôn đưa người gửi này vào Ưu tiên").clicked() {
+                ask(ReadIntent::FocusSender { focus: Focus::Focused });
+            }
+            if ui.button("Luôn đưa người gửi này vào Khác").clicked() {
+                ask(ReadIntent::FocusSender { focus: Focus::Other });
+            }
+        });
+        if !context.quick_steps.is_empty() {
+            SubMenuButton::new((icons::atom(Icon::Bolt, 16.0), "Thao tác nhanh")).ui(ui, |ui| {
+                for name in &context.quick_steps {
+                    if ui.button(name).clicked() {
+                        ask(ReadIntent::QuickStep { name: name.clone() });
+                    }
+                }
+            });
+        }
         if context.shared {
-            ui.menu_button("👥 Trạng thái", |ui| {
+            SubMenuButton::new((icons::atom(Icon::User, 16.0), "Trạng thái xử lý")).ui(ui, |ui| {
                 for (status, word) in [("open", "Mới"), ("pending", "Đang xử lý"), ("done", "Đã xong")] {
                     if ui.button(word).clicked() {
                         ask(ReadIntent::Workflow { status: Some(status.into()), assign_me: false });
@@ -390,15 +417,128 @@ pub fn message(
                 }
             });
         }
+        ui.separator();
+        SubMenuButton::new((icons::atom(Icon::Sparkles, 16.0), "Trợ lý AI")).ui(ui, |ui| {
+            for (label, i) in [
+                ("Tóm tắt hội thoại", ReadIntent::AiSummarize),
+                ("Dịch sang tiếng Việt", ReadIntent::AiTranslate { target: AiLanguage::Vietnamese }),
+                ("Dịch sang tiếng Anh", ReadIntent::AiTranslate { target: AiLanguage::English }),
+                ("Gợi ý trả lời nhanh", ReadIntent::AiSuggestReplies),
+            ] {
+                if ui.button(label).clicked() {
+                    ask(i);
+                }
+            }
+            ui.label(RichText::new("Thư mã hoá không bao giờ được gửi tới AI đám mây.").weak().small());
+        });
+        if ui
+            .add_enabled(
+                readable,
+                egui::Button::new((icons::atom(Icon::BookOpen, 16.0), "Đọc tập trung")).frame_when_inactive(false),
+            )
+            .clicked()
+        {
+            ask(ReadIntent::ImmersiveReader);
+        }
+        SubMenuButton::new((icons::atom(Icon::Printer, 16.0), "In")).ui(ui, |ui| {
+            if ui.button("Xuất bản in HTML…").clicked() {
+                ask(ReadIntent::Print);
+            }
+            if ui.button("In ra máy in").clicked() {
+                ask(ReadIntent::PrintDevice);
+            }
+        });
+        ui.separator();
+        if item(ui, Icon::Junk, "Báo thư rác") {
+            ask(ReadIntent::ReportSpam);
+        }
+        if item(ui, Icon::ShieldAlert, "Báo lừa đảo") {
+            ask(ReadIntent::ReportPhishing);
+        }
     });
-    ui.separator();
+}
+
+/// A submenu that stays open while its text field is used.
+fn sticky() -> egui::containers::menu::MenuConfig {
+    egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+}
+
+/// Draws one message of the open conversation: the sender row with its verification pill, the
+/// labels, the banners, then the body card with its files. Returns the user's request.
+pub fn message(
+    ui: &mut Ui,
+    summary: &MessageSummary,
+    view: Option<&Result<MessageView, String>>,
+    files: Option<&Vec<AttachmentView>>,
+    context: &ReadContext,
+    with_menu: bool,
+) -> Option<(MessageId, ReadIntent)> {
+    let mut intent = None;
+    let mut ask = |i: ReadIntent| intent = Some((summary.id, i));
+    let p = Palette::get(ui);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        widgets::avatar(ui, &summary.from, 40.0, 12.0);
+        // Room on the right for the pill (and the message's own buttons).
+        let reserve = if with_menu { 330.0 } else { 220.0 };
+        let text_width = (ui.available_width() - reserve).max(140.0);
+        ui.allocate_ui_with_layout(egui::vec2(text_width, 40.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.add(
+                egui::Label::new(theme::bold(sender_name(&summary.from), theme::SIZE_BODY).color(p.heading)).truncate(),
+            )
+            .on_hover_text(&summary.from);
+            let to = if summary.to.is_empty() { String::new() } else { format!("gửi tới {} · ", summary.to) };
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("{to}{}", texts::date_time(summary.at))).size(13.0).color(p.muted_fg),
+                )
+                .truncate(),
+            );
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if with_menu {
+                let more = widgets::icon_button(ui, Icon::More, "Thao tác với thư này", 32.0);
+                more_menu(&more, summary, view.is_some_and(Result::is_ok), context, &mut ask);
+                for (icon, tip, i) in [
+                    (Icon::Forward, "Chuyển tiếp", ReadIntent::Forward),
+                    (Icon::Reply, "Trả lời", ReadIntent::Reply { all: false }),
+                ] {
+                    if widgets::icon_button(ui, icon, tip, 32.0).clicked() {
+                        ask(i);
+                    }
+                }
+            }
+            if let Some(Ok(view)) = view {
+                let (tone, icon, text) = verification(view);
+                widgets::pill(ui, Some(icon), text, tone);
+            }
+        });
+    });
+    if !context.labels.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            for label in &context.labels {
+                let chip = egui::Button::new((
+                    label_chip(label),
+                    RichText::new(label).size(13.0),
+                    icons::atom(Icon::Close, 12.0),
+                ))
+                .corner_radius(theme::radius(theme::R_PILL))
+                .small();
+                if ui.add(chip).on_hover_text("Bỏ nhãn").clicked() {
+                    ask(ReadIntent::RemoveLabel { label: label.clone() });
+                }
+            }
+        });
+    }
+    ui.add_space(4.0);
 
     match view {
         None => {
             ui.spinner();
         }
         Some(Err(e)) => {
-            ui.colored_label(readable(ui, DANGER), e);
+            widgets::banner(ui, Tone::Bad, Some(Icon::Alert), |ui| ui.label(e));
         }
         Some(Ok(view)) => {
             security_band(ui, &SecurityBand::of(view));
@@ -408,95 +548,144 @@ pub fn message(
             let blocked = count_blocked_images(&view.blocks);
             if blocked > 0 {
                 let controls = image_controls(context.in_junk, view.decrypted);
-                ui.horizontal_wrapped(|ui| {
-                    let caution = readable(ui, CAUTION);
-                    ui.label(RichText::new(format!("🛡 Đã chặn {blocked} ảnh từ Internet để bảo vệ quyền riêng tư.")).color(caution));
+                widgets::banner(ui, Tone::Wait, Some(Icon::Image), |ui| {
+                    ui.label(format!("Đã chặn {blocked} ảnh từ Internet để bảo vệ quyền riêng tư."));
                     if let Some(note) = controls.note {
-                        ui.label(RichText::new(note).color(caution));
+                        ui.label(note);
                     }
-                    if controls.allow_sender && ui.small_button("Luôn hiện ảnh từ người gửi này").clicked() {
+                    if controls.allow_sender && ui.small_button("Luôn hiện ảnh từ người gửi này").clicked()
+                    {
                         ask(ReadIntent::AllowImages { sender: summary.from_addr.clone() });
                     }
                 });
             }
             if let Some(option) = &view.unsubscribe {
-                ui.horizontal(|ui| {
+                widgets::banner(ui, Tone::Info, Some(Icon::Mail), |ui| {
                     let how = match option {
                         UnsubscribeOption::OneClick { .. } => "một chạm",
                         UnsubscribeOption::Mailto { .. } => "qua email",
                     };
-                    ui.label(format!("Thư từ danh sách gửi thư ({how})."));
-                    if ui.small_button("Hủy đăng ký").clicked() {
-                        ask(ReadIntent::Unsubscribe);
-                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!("Thư từ danh sách gửi thư ({how})."));
+                        if ui.small_button("Huỷ đăng ký").clicked() {
+                            ask(ReadIntent::Unsubscribe);
+                        }
+                    });
                 });
             }
             if let Some(inv) = &view.invitation {
                 invitation_card(ui, inv, &mut ask);
             }
             if let Some(req) = &view.read_receipt {
-                ui.horizontal_wrapped(|ui| {
+                let tone = if req.differs_from_sender { Tone::Wait } else { Tone::Info };
+                widgets::banner(ui, tone, Some(Icon::Check), |ui| {
                     ui.label(format!("Người gửi yêu cầu xác nhận đã đọc (gửi tới {}).", req.to.addr));
                     if req.differs_from_sender {
-                        ui.colored_label(readable(ui, DANGER), "Địa chỉ này không phải người gửi.");
+                        ui.label(theme::bold("Địa chỉ này không phải người gửi.", theme::SIZE_BODY));
                     }
-                    if ui.small_button("Gửi xác nhận").clicked() {
-                        ask(ReadIntent::ReadReceipt { send: true });
-                    }
-                    if ui.small_button("Không gửi").clicked() {
-                        ask(ReadIntent::ReadReceipt { send: false });
-                    }
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Gửi xác nhận").clicked() {
+                            ask(ReadIntent::ReadReceipt { send: true });
+                        }
+                        if ui.small_button("Không gửi").clicked() {
+                            ask(ReadIntent::ReadReceipt { send: false });
+                        }
+                    });
                 });
             }
             if !context.matched_files.is_empty() {
-                ui.label(RichText::new(format!("🔎 Khớp trong tệp đính kèm: {}", context.matched_files.join(", "))).strong());
+                widgets::banner(ui, Tone::Info, Some(Icon::Search), |ui| {
+                    ui.label(format!("Khớp trong tệp đính kèm: {}", context.matched_files.join(", ")));
+                });
             }
             for inv in &context.invoices {
                 invoice_card(ui, inv);
             }
-            if context.invoices.iter().any(|i| i.summary.is_some()) && ui.small_button("Xuất bảng kê hóa đơn (CSV)").clicked() {
+            if context.invoices.iter().any(|i| i.summary.is_some())
+                && ui
+                    .add(egui::Button::new((icons::atom(Icon::Download, 14.0), "Xuất bảng kê hoá đơn (CSV)")).small())
+                    .clicked()
+            {
                 ask(ReadIntent::ExportInvoices);
             }
-            if let Some(files) = files.filter(|f| !f.is_empty()) {
-                for file in files {
-                    file_row(ui, file, &mut ask);
+            ui.add_space(2.0);
+            widgets::card(ui, |ui| {
+                ui.style_mut()
+                    .text_styles
+                    .insert(egui::TextStyle::Body, egui::FontId::proportional(theme::SIZE_READING));
+                ui.spacing_mut().item_spacing.y = 10.0;
+                for block in &view.blocks {
+                    if let Some(href) = draw_block(ui, block) {
+                        ask(ReadIntent::OpenLink { href });
+                    }
                 }
-            } else if !view.attachments.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("📎");
-                    for name in &view.attachments {
-                        match dangerous_extension(name.as_str()) {
-                            Some(ext) => {
-                                ui.colored_label(readable(ui, DANGER), format!("⛔ {name}"))
-                                    .on_hover_text(format!("Tệp .{ext} bị chặn: không mở trực tiếp từ email."));
+                if view.blocks.is_empty() {
+                    ui.label(RichText::new("(Thư không có nội dung.)").color(p.muted_fg));
+                }
+                if let Some(files) = files.filter(|f| !f.is_empty()) {
+                    ui.add_space(6.0);
+                    // Cards in rows of as many as fit (frames do not wrap on their own).
+                    let gap = 10.0;
+                    let avail = ui.available_width();
+                    let per_row = ((avail + gap) / (240.0 + gap)).floor().clamp(1.0, 3.0);
+                    let width = ((avail - gap * (per_row - 1.0)) / per_row).min(360.0);
+                    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "per_row is 1 to 3")]
+                    for row in files.chunks(per_row as usize) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for file in row {
+                                file_card(ui, file, width, &mut ask);
                             }
-                            None => {
-                                ui.label(RichText::new(name.as_str()).underline());
+                        });
+                        ui.add_space(gap - ui.spacing().item_spacing.y);
+                    }
+                } else if !view.attachments.is_empty() {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        icons::show(ui, Icon::Paperclip, 16.0, p.muted_fg);
+                        for name in &view.attachments {
+                            match dangerous_extension(name.as_str()) {
+                                Some(ext) => {
+                                    ui.label(RichText::new(name.as_str()).color(p.bad_fg).strikethrough())
+                                        .on_hover_text(format!("Tệp .{ext} bị chặn: không mở trực tiếp từ email."));
+                                }
+                                None => {
+                                    ui.label(RichText::new(name.as_str()).underline());
+                                }
                             }
                         }
-                    }
-                });
-            }
-            ui.add_space(6.0);
-            for block in &view.blocks {
-                if let Some(href) = draw_block(ui, block) {
-                    ask(ReadIntent::OpenLink { href });
+                    });
                 }
-            }
+            });
         }
     }
     intent
 }
 
+/// The 10×10 colour chip of a label, as an atom.
+fn label_chip(label: &str) -> egui::Atom<'static> {
+    let color = widgets::color_for(label);
+    egui::Atom::paint(egui::Vec2::splat(10.0), move |ui, args| {
+        ui.painter().rect_filled(
+            egui::Rect::from_center_size(args.rect.center(), egui::Vec2::splat(10.0)),
+            theme::radius(3.0),
+            color,
+        );
+    })
+}
+
 /// The assistant's answer: a summary with its action items, a translation, or reply
 /// suggestions that each open a draft (nothing is sent from here).
 fn ai_panel(ui: &mut Ui, panel: &AiPanel, ask: &mut impl FnMut(ReadIntent)) {
-    let accent = Color32::from_rgb(110, 70, 170);
-    egui::Frame::new().fill(accent.gamma_multiply(0.10)).inner_margin(8.0).corner_radius(4.0).show(ui, |ui| {
+    widgets::banner(ui, Tone::Info, Some(Icon::Sparkles), |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("✨ Trợ lý AI").strong().color(accent));
-            if !matches!(panel, AiPanel::Busy) && ui.small_button("✕").on_hover_text("Ẩn").clicked() {
-                ask(ReadIntent::AiDismiss);
+            ui.label(theme::bold("Trợ lý AI", theme::SIZE_BODY));
+            if !matches!(panel, AiPanel::Busy) {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::icon_button(ui, Icon::Close, "Ẩn", 24.0).clicked() {
+                        ask(ReadIntent::AiDismiss);
+                    }
+                });
             }
         });
         match panel {
@@ -504,12 +693,16 @@ fn ai_panel(ui: &mut Ui, panel: &AiPanel, ask: &mut impl FnMut(ReadIntent)) {
                 ui.spinner();
             }
             AiPanel::Summary { summary, messages } => {
-                ui.label(RichText::new(format!("Tóm tắt {messages} thư:")).weak());
+                ui.label(RichText::new(format!("Tóm tắt {messages} thư:")).small());
                 ui.label(&summary.summary);
                 if !summary.action_items.is_empty() {
-                    ui.label(RichText::new("Việc cần làm:").strong());
+                    ui.label(theme::bold("Việc cần làm:", theme::SIZE_BODY));
                     for item in &summary.action_items {
-                        ui.label(format!("☐ {item}"));
+                        ui.horizontal(|ui| {
+                            let color = ui.visuals().text_color();
+                            icons::show(ui, Icon::Check, 14.0, color);
+                            ui.label(item);
+                        });
                     }
                 }
             }
@@ -520,7 +713,7 @@ fn ai_panel(ui: &mut Ui, panel: &AiPanel, ask: &mut impl FnMut(ReadIntent)) {
                 ui.label("Không có gợi ý nào.");
             }
             AiPanel::Suggestions(list) => {
-                ui.label(RichText::new("Chọn một gợi ý để mở bản nháp trả lời (bạn tự kiểm tra và bấm Gửi):").weak());
+                ui.label(RichText::new("Chọn một gợi ý để mở bản nháp trả lời (bạn tự kiểm tra và bấm Gửi):").small());
                 for s in list {
                     if ui.button(s).clicked() {
                         ask(ReadIntent::AiUseReply { text: s.clone() });
@@ -528,68 +721,62 @@ fn ai_panel(ui: &mut Ui, panel: &AiPanel, ask: &mut impl FnMut(ReadIntent)) {
                 }
             }
             AiPanel::Error(e) => {
-                ui.colored_label(DANGER, e);
+                ui.label(theme::bold(e, theme::SIZE_BODY).color(Palette::get(ui).bad_fg));
             }
         }
     });
-    ui.add_space(4.0);
 }
 
 /// The meeting card: what, when (Vietnam time), where, who organises, how far it is trusted,
 /// and the answers. Nothing is on the calendar until one of the buttons is pressed.
 fn invitation_card(ui: &mut Ui, inv: &InvitationView, ask: &mut impl FnMut(ReadIntent)) {
     let cancelled = inv.method == ItipMethod::Cancel;
-    let accent = if cancelled { CAUTION } else { Color32::from_rgb(30, 90, 160) };
-    egui::Frame::new()
-        .fill(accent.gamma_multiply(0.10))
-        .stroke(egui::Stroke::new(1.0, accent))
-        .inner_margin(8.0)
-        .corner_radius(4.0)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let title = if cancelled { "📅 Cuộc họp đã bị hủy" } else { "📅 Lời mời họp" };
-            ui.label(RichText::new(title).strong().color(accent));
-            let summary = if inv.event.summary.is_empty() { "(không có tiêu đề)" } else { inv.event.summary.as_str() };
-            ui.label(RichText::new(summary).strong().size(16.0));
-            ui.label(format!("🕑 {}", texts::event_span(&inv.event.start, inv.event.end.as_ref())));
-            if let Some(location) = &inv.event.location {
-                ui.label(format!("📍 {location}"));
-            }
-            if let Some(organizer) = &inv.event.organizer {
-                ui.label(format!("Người tổ chức: {}", show_address(organizer)));
-            }
-            if inv.event.rrule.is_some() {
-                ui.label(RichText::new("Cuộc họp định kỳ.").weak());
-            }
-            if inv.approval == InvitationApproval::PendingApproval {
-                ui.colored_label(
-                    DANGER,
-                    "⚠ Lời mời từ người bạn chưa từng liên hệ (hoặc thư có dấu hiệu đáng ngờ): chưa được thêm vào lịch.                      Chỉ trả lời nếu bạn tin người gửi.",
-                );
-            }
-            if let Some(answer) = inv.answered {
-                ui.label(RichText::new(format!("Bạn đã trả lời: {}.", rsvp_word(answer))).color(Color32::from_rgb(30, 120, 60)));
-            }
-            ui.horizontal(|ui| {
-                if cancelled {
-                    if ui.button("Xóa khỏi lịch").clicked() {
-                        ask(ReadIntent::RemoveCancelled);
-                    }
-                } else if inv.can_respond {
-                    for response in [RsvpResponse::Accepted, RsvpResponse::Tentative, RsvpResponse::Declined] {
-                        let label = match response {
-                            RsvpResponse::Accepted => "✔ Chấp nhận",
-                            RsvpResponse::Tentative => "？ Dự định",
-                            RsvpResponse::Declined => "✖ Từ chối",
-                        };
-                        if ui.button(label).clicked() {
-                            ask(ReadIntent::Rsvp { response });
-                        }
+    let tone = if cancelled { Tone::Wait } else { Tone::Info };
+    widgets::banner(ui, tone, Some(Icon::Calendar), |ui| {
+        ui.label(theme::bold(if cancelled { "Cuộc họp đã bị huỷ" } else { "Lời mời họp" }, theme::SIZE_SMALL));
+        let summary =
+            if inv.event.summary.is_empty() { "(không có tiêu đề)" } else { inv.event.summary.as_str() };
+        ui.label(theme::bold(summary, 16.0));
+        ui.label(format!("Thời gian: {}", texts::event_span(&inv.event.start, inv.event.end.as_ref())));
+        if let Some(location) = &inv.event.location {
+            ui.label(format!("Địa điểm: {location}"));
+        }
+        if let Some(organizer) = &inv.event.organizer {
+            ui.label(format!("Người tổ chức: {}", show_address(organizer)));
+        }
+        if inv.event.rrule.is_some() {
+            ui.label(RichText::new("Cuộc họp định kỳ.").small());
+        }
+        if inv.approval == InvitationApproval::PendingApproval {
+            ui.label(
+                theme::bold(
+                    "Lời mời từ người bạn chưa từng liên hệ (hoặc thư có dấu hiệu đáng ngờ): chưa được thêm vào lịch. Chỉ trả lời nếu bạn tin người gửi.",
+                    theme::SIZE_BODY,
+                )
+                .color(Palette::get(ui).bad_fg),
+            );
+        }
+        if let Some(answer) = inv.answered {
+            ui.label(theme::bold(format!("Bạn đã trả lời: {}.", rsvp_word(answer)), theme::SIZE_BODY));
+        }
+        ui.horizontal(|ui| {
+            if cancelled {
+                if ui.button("Xoá khỏi lịch").clicked() {
+                    ask(ReadIntent::RemoveCancelled);
+                }
+            } else if inv.can_respond {
+                for (response, icon, label) in [
+                    (RsvpResponse::Accepted, Icon::Check, "Chấp nhận"),
+                    (RsvpResponse::Tentative, Icon::Clock, "Dự định"),
+                    (RsvpResponse::Declined, Icon::Close, "Từ chối"),
+                ] {
+                    if ui.button((icons::atom(icon, 14.0), label)).clicked() {
+                        ask(ReadIntent::Rsvp { response });
                     }
                 }
-            });
+            }
         });
-    ui.add_space(4.0);
+    });
 }
 
 fn rsvp_word(r: RsvpResponse) -> &'static str {
@@ -602,12 +789,23 @@ fn rsvp_word(r: RsvpResponse) -> &'static str {
 
 /// An e-invoice read from an XML attachment. The signature is checked for shape only.
 fn invoice_card(ui: &mut Ui, inv: &vietmail_engine::EInvoiceView) {
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        let Some(s) = &inv.summary else {
-            ui.colored_label(CAUTION, format!("🧾 {}: không đọc được như hóa đơn điện tử (tệp hỏng hoặc có khai báo DTD bị chặn).", inv.name));
-            return;
-        };
-        ui.label(RichText::new(format!("🧾 Hóa đơn {} số {} — ngày {}", s.series, s.number, s.issued_on)).strong());
+    let Some(s) = &inv.summary else {
+        widgets::banner(ui, Tone::Wait, Some(Icon::File), |ui| {
+            ui.label(format!(
+                "{}: không đọc được như hoá đơn điện tử (tệp hỏng hoặc có khai báo DTD bị chặn).",
+                inv.name
+            ));
+        });
+        return;
+    };
+    let sig = &s.signatures;
+    let (tone, text) = match (sig.seller_signed, sig.well_formed) {
+        (true, true) => (Tone::Ok, "Có chữ ký số của người bán (đúng cấu trúc, chưa xác minh chứng thư)."),
+        (true, false) => (Tone::Bad, "Khối chữ ký số không đúng cấu trúc."),
+        (false, _) => (Tone::Wait, "Không có chữ ký số của người bán."),
+    };
+    widgets::banner(ui, tone, Some(Icon::File), |ui| {
+        ui.label(theme::bold(format!("Hoá đơn {} số {} — ngày {}", s.series, s.number, s.issued_on), theme::SIZE_BODY));
         let party = |p: &vietmail_core_types::EInvoiceParty| match &p.tax_code {
             Some(mst) => format!("{} (MST {mst})", p.name),
             None => p.name.clone(),
@@ -616,40 +814,103 @@ fn invoice_card(ui: &mut Ui, inv: &vietmail_engine::EInvoiceView) {
         ui.label(format!("Mua: {}", party(&s.buyer)));
         ui.label(format!("Tổng thanh toán: {} {}", s.total, s.currency.as_deref().unwrap_or("")));
         if let Some(code) = &s.tax_authority_code {
-            ui.label(RichText::new(format!("Mã CQT: {code}")).weak());
+            ui.label(RichText::new(format!("Mã CQT: {code}")).small());
         }
-        let sig = &s.signatures;
-        let (color, text) = match (sig.seller_signed, sig.well_formed) {
-            (true, true) => (Color32::from_rgb(30, 120, 60), "Có chữ ký số của người bán (đúng cấu trúc, chưa xác minh chứng thư)."),
-            (true, false) => (DANGER, "Khối chữ ký số không đúng cấu trúc."),
-            (false, _) => (CAUTION, "Không có chữ ký số của người bán."),
-        };
-        ui.colored_label(color, text);
+        ui.label(text);
     });
 }
 
-/// One attached file: its name and size, why it is blocked, or how to save / open it.
-fn file_row(ui: &mut Ui, file: &AttachmentView, ask: &mut impl FnMut(ReadIntent)) {
-    ui.horizontal_wrapped(|ui| {
-        let size = format!("{} KB", file.size.div_ceil(1024));
-        match &file.blocked {
-            Some(reason) => {
-                ui.colored_label(readable(ui, DANGER), format!("⛔ {} ({size})", file.name))
-                    .on_hover_text(format!("Không mở trực tiếp: {}.", texts::block_reason(reason)));
-            }
-            None => {
-                ui.label(format!("📎 {} ({size})", file.name));
-            }
-        }
-        if ui.small_button("Lưu…").on_hover_text("Lưu kèm Mark-of-the-Web").clicked() {
-            ask(ReadIntent::SaveFile { index: file.index });
-        }
-        if let Some(app) = file.suite_app
-            && ui.small_button(format!("Mở bằng {}", app.name())).clicked()
-        {
-            ask(ReadIntent::OpenFile { index: file.index });
-        }
-    });
+/// The badge colour and short type of a file (its VietSoft Suite app's colour when it has one).
+#[must_use]
+pub fn file_badge(name: &str, app: Option<SuiteApp>) -> (Color32, String) {
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_uppercase()).unwrap_or_default();
+    let color = match app {
+        Some(SuiteApp::VietWord) => Color32::from_rgb(0x23, 0x54, 0xCE),
+        Some(SuiteApp::VietCell) => Color32::from_rgb(0x08, 0x77, 0x4D),
+        Some(SuiteApp::VietSlide) => Color32::from_rgb(0x99, 0x66, 0x00),
+        Some(SuiteApp::VietPdf) => Color32::from_rgb(0xAC, 0x25, 0x48),
+        None => Color32::from_rgb(0x62, 0x62, 0x67),
+    };
+    let short: String = ext.chars().take(4).collect();
+    (color, if short.is_empty() { "TỆP".to_owned() } else { short })
+}
+
+/// One attached file as a card: type badge, name and size, and what can be done with it (open in
+/// its VietSoft Suite app, save); a blocked file is marked in the danger colours.
+fn file_card(ui: &mut Ui, file: &AttachmentView, width: f32, ask: &mut impl FnMut(ReadIntent)) {
+    let p = Palette::get(ui);
+    let blocked = file.blocked.as_ref();
+    let (fill, stroke) = if blocked.is_some() { (p.bad_bg, p.danger) } else { (p.card, p.border) };
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0, stroke))
+        .corner_radius(theme::radius(theme::R))
+        .inner_margin(egui::Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            // A fixed width so a row of cards wraps instead of running past the pane.
+            ui.set_width(width - 28.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if widgets::icon_button(ui, Icon::Download, "Lưu… (kèm Mark-of-the-Web)", 30.0).clicked() {
+                    ask(ReadIntent::SaveFile { index: file.index });
+                }
+                if let Some(app) = file.suite_app
+                    && blocked.is_none()
+                    && widgets::icon_button(ui, Icon::ExternalLink, &format!("Mở bằng {}", app.name()), 30.0).clicked()
+                {
+                    ask(ReadIntent::OpenFile { index: file.index });
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(32.0), egui::Sense::hover());
+                    let (color, short) = if blocked.is_some() {
+                        (p.danger, "!".to_owned())
+                    } else {
+                        file_badge(file.name.as_str(), file.suite_app)
+                    };
+                    ui.painter().rect_filled(rect, theme::radius(theme::R_SM), color);
+                    let g = ui.painter().layout_no_wrap(
+                        short,
+                        egui::FontId::new(if blocked.is_some() { 15.0 } else { 9.5 }, theme::bold_family()),
+                        Color32::WHITE,
+                    );
+                    ui.painter().galley(rect.center() - g.size() / 2.0, g, Color32::WHITE);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        let name_color = if blocked.is_some() { p.bad_fg } else { p.heading };
+                        ui.add(
+                            egui::Label::new(theme::bold(file.name.as_str(), theme::SIZE_BODY).color(name_color))
+                                .truncate(),
+                        )
+                        .on_hover_text(file.name.as_str());
+                        let size = format!("{} KB", file.size.div_ceil(1024));
+                        match (blocked, file.suite_app) {
+                            (Some(reason), _) => {
+                                ui.label(
+                                    RichText::new(format!("{size} · Bị chặn: {}", texts::block_reason(reason)))
+                                        .size(theme::SIZE_SMALL)
+                                        .color(p.bad_fg),
+                                );
+                            }
+                            (None, Some(app)) => {
+                                ui.label(
+                                    RichText::new(format!("{size} · Mở bằng {}", app.name()))
+                                        .size(theme::SIZE_SMALL)
+                                        .color(p.muted_fg),
+                                );
+                            }
+                            (None, None) => {
+                                ui.label(
+                                    RichText::new(format!("{size} · Lưu tệp"))
+                                        .size(theme::SIZE_SMALL)
+                                        .color(p.muted_fg),
+                                );
+                            }
+                        }
+                    });
+                });
+            });
+        });
 }
 
 /// How alarming the security band is.
@@ -677,7 +938,11 @@ impl SecurityBand {
         let mut lines: Vec<(BandLevel, String)> = Vec::new();
         lines.extend(view.warnings.iter().map(|w| {
             // Mail from outside the organisation is normal; the other signs are not.
-            let level = if matches!(w, PhishingWarning::ExternalSender { .. }) { BandLevel::Caution } else { BandLevel::Danger };
+            let level = if matches!(w, PhishingWarning::ExternalSender { .. }) {
+                BandLevel::Caution
+            } else {
+                BandLevel::Danger
+            };
             (level, texts::phishing(w))
         }));
         lines.extend(view.auth_warnings.iter().map(|w| (BandLevel::Danger, texts::auth(w))));
@@ -687,7 +952,10 @@ impl SecurityBand {
             lines.push((level, text));
         }
         if view.decrypted {
-            lines.push((BandLevel::Trusted, "🔓 Thư đã được giải mã trên máy này: mọi nội dung từ Internet bị chặn.".into()));
+            lines.push((
+                BandLevel::Trusted,
+                "Thư đã được giải mã trên máy này: mọi nội dung từ Internet bị chặn.".into(),
+            ));
         }
         lines.sort_by_key(|l| std::cmp::Reverse(l.0));
         let level = lines.first().map_or(BandLevel::Trusted, |l| l.0);
@@ -695,49 +963,43 @@ impl SecurityBand {
     }
 }
 
-fn level_color(ui: &Ui, level: BandLevel) -> Color32 {
-    readable(
-        ui,
-        match level {
-            BandLevel::Danger => DANGER,
-            BandLevel::Caution => CAUTION,
-            BandLevel::Trusted => TRUSTED,
-        },
-    )
+/// The band's tone: danger, caution or reassurance.
+fn level_tone(level: BandLevel) -> Tone {
+    match level {
+        BandLevel::Danger => Tone::Bad,
+        BandLevel::Caution => Tone::Wait,
+        BandLevel::Trusted => Tone::Ok,
+    }
 }
 
 fn security_band(ui: &mut Ui, band: &SecurityBand) {
     if band.lines.is_empty() {
         return;
     }
-    let color = level_color(ui, band.level);
-    let title = match band.level {
-        BandLevel::Danger => "⛔ Cảnh báo bảo mật",
-        BandLevel::Caution => "⚠ Lưu ý",
-        BandLevel::Trusted => "🛡 Bảo mật",
+    let (title, icon) = match band.level {
+        BandLevel::Danger => ("Cảnh báo bảo mật", Icon::ShieldAlert),
+        BandLevel::Caution => ("Lưu ý", Icon::Alert),
+        BandLevel::Trusted => ("Bảo mật", Icon::ShieldCheck),
     };
-    let fill = if ui.visuals().dark_mode { color.gamma_multiply(0.18) } else { color.gamma_multiply(0.12) };
-    egui::Frame::new()
-        .fill(fill)
-        .stroke(egui::Stroke::new(1.5, color))
-        .inner_margin(6.0)
-        .corner_radius(4.0)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new(title).color(color).strong());
-            for (level, text) in &band.lines {
-                let line = level_color(ui, *level);
-                ui.add(egui::Label::new(RichText::new(format!("• {text}")).color(line)).wrap());
-            }
-        });
-    ui.add_space(3.0);
+    widgets::banner(ui, level_tone(band.level), Some(icon), |ui| {
+        ui.label(theme::bold(title, theme::SIZE_BODY));
+        for (level, text) in &band.lines {
+            // A lighter finding under a worse one keeps its own colour.
+            let color = Palette::get(ui).tone(level_tone(*level)).1;
+            let text = RichText::new(format!("• {text}"));
+            let text = if *level == band.level { text } else { text.color(color) };
+            ui.add(egui::Label::new(text).wrap());
+        }
+    });
 }
 
 fn count_blocked_images(blocks: &[DisplayBlock]) -> usize {
     blocks
         .iter()
         .map(|b| match b {
-            DisplayBlock::Image(img) => usize::from(img.state == ImageState::Blocked && matches!(img.source, ImageSource::Remote { .. })),
+            DisplayBlock::Image(img) => {
+                usize::from(img.state == ImageState::Blocked && matches!(img.source, ImageSource::Remote { .. }))
+            }
             DisplayBlock::Quote { blocks } => count_blocked_images(blocks),
             DisplayBlock::List { items, .. } => items.iter().map(|i| count_blocked_images(&i.blocks)).sum(),
             DisplayBlock::Table { rows } => rows.iter().flatten().map(|cell| count_blocked_images(cell)).sum(),
@@ -772,11 +1034,21 @@ fn draw_block(ui: &mut Ui, block: &DisplayBlock) -> Option<String> {
             }
         }
         DisplayBlock::Quote { blocks } => {
-            egui::Frame::new().inner_margin(egui::Margin { left: 10, ..Default::default() }).stroke(egui::Stroke::new(1.0, Color32::GRAY)).show(ui, |ui| {
-                for b in blocks {
-                    clicked = clicked.take().or_else(|| draw_block(ui, b));
-                }
-            });
+            // A quote: a 3px bar in `border` at the left, text in `muted_fg`.
+            let p = Palette::get(ui);
+            let inner =
+                egui::Frame::new().inner_margin(egui::Margin { left: 14, ..Default::default() }).show(ui, |ui| {
+                    ui.visuals_mut().override_text_color = Some(p.muted_fg);
+                    for b in blocks {
+                        clicked = clicked.take().or_else(|| draw_block(ui, b));
+                    }
+                });
+            let r = inner.response.rect;
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(r.min, egui::vec2(3.0, r.height())),
+                theme::radius(1.5),
+                p.border,
+            );
         }
         DisplayBlock::Preformatted { text } => {
             ui.label(RichText::new(text).monospace());
@@ -785,12 +1057,16 @@ fn draw_block(ui: &mut Ui, block: &DisplayBlock) -> Option<String> {
         DisplayBlock::Image(img) => {
             let alt = img.alt.clone().unwrap_or_else(|| "ảnh".into());
             let text = match (&img.source, img.state) {
-                (ImageSource::Remote { .. }, ImageState::Blocked) => format!("[🛡 {alt} — ảnh từ Internet đã bị chặn]"),
-                (ImageSource::Remote { url }, ImageState::RemoteAllowed) => format!("[🖼 {alt} — {url}]"),
-                (_, ImageState::Rejected) => format!("[⛔ {alt} — ảnh bị từ chối]"),
-                _ => format!("[🖼 {alt}]"),
+                (ImageSource::Remote { .. }, ImageState::Blocked) => format!("{alt} — ảnh từ Internet đã bị chặn"),
+                (ImageSource::Remote { url }, ImageState::RemoteAllowed) => format!("{alt} — {url}"),
+                (_, ImageState::Rejected) => format!("{alt} — ảnh bị từ chối"),
+                _ => alt,
             };
-            ui.label(RichText::new(text).weak().italics());
+            let muted = Palette::get(ui).muted_fg;
+            ui.horizontal(|ui| {
+                icons::show(ui, Icon::Image, 16.0, muted);
+                ui.label(RichText::new(text).color(muted).italics());
+            });
         }
         DisplayBlock::Rule => {
             ui.separator();
@@ -798,7 +1074,11 @@ fn draw_block(ui: &mut Ui, block: &DisplayBlock) -> Option<String> {
         DisplayBlock::PartBoundary { decrypted, .. } => {
             ui.separator();
             if *decrypted {
-                ui.label(RichText::new("🔓 Phần được giải mã").weak());
+                let muted = Palette::get(ui).muted_fg;
+                ui.horizontal(|ui| {
+                    icons::show(ui, Icon::Unlock, 14.0, muted);
+                    ui.label(RichText::new("Phần được giải mã").color(muted));
+                });
             }
         }
         _ => {}
@@ -833,7 +1113,9 @@ fn cell_chars(blocks: &[DisplayBlock]) -> usize {
             DisplayBlock::Preformatted { text } => text.lines().map(|l| l.chars().count()).max().unwrap_or(0),
             DisplayBlock::Quote { blocks } => cell_chars(blocks),
             DisplayBlock::List { items, .. } => items.iter().map(|i| cell_chars(&i.blocks) + 2).max().unwrap_or(0),
-            DisplayBlock::Table { rows } => rows.iter().map(|r| r.iter().map(|c| cell_chars(c)).sum::<usize>()).max().unwrap_or(0),
+            DisplayBlock::Table { rows } => {
+                rows.iter().map(|r| r.iter().map(|c| cell_chars(c)).sum::<usize>()).max().unwrap_or(0)
+            }
             _ => 8,
         })
         .max()
@@ -844,15 +1126,18 @@ fn cell_chars(blocks: &[DisplayBlock]) -> usize {
 /// starve the others); together they take at most `available`, shared in proportion.
 #[must_use]
 pub(crate) fn column_widths(wanted_chars: &[usize], available: f32) -> Vec<f32> {
-    let wants: Vec<f32> =
-        wanted_chars.iter().map(|&c| f32::from(u16::try_from(c.clamp(4, 60)).unwrap_or(60)) * CHAR_WIDTH + 2.0 * CELL_PAD).collect();
+    let wants: Vec<f32> = wanted_chars
+        .iter()
+        .map(|&c| f32::from(u16::try_from(c.clamp(4, 60)).unwrap_or(60)) * CHAR_WIDTH + 2.0 * CELL_PAD)
+        .collect();
     let natural: f32 = wants.iter().sum();
     if natural <= 0.0 {
         return Vec::new();
     }
     // A little more than the content needs, within the pane.
     let total = (natural * 1.25).min(available.max(120.0));
-    let min = (4.0 * CHAR_WIDTH + 2.0 * CELL_PAD).min(total / f32::from(u16::try_from(wants.len()).unwrap_or(u16::MAX)));
+    let min =
+        (4.0 * CHAR_WIDTH + 2.0 * CELL_PAD).min(total / f32::from(u16::try_from(wants.len()).unwrap_or(u16::MAX)));
     wants.iter().map(|w| (w / natural * total).max(min)).collect()
 }
 
@@ -863,8 +1148,9 @@ fn table(ui: &mut Ui, rows: &[Vec<Vec<DisplayBlock>>]) -> Option<String> {
     if columns == 0 {
         return None;
     }
-    let wanted: Vec<usize> =
-        (0..columns).map(|c| rows.iter().filter_map(|r| r.get(c)).map(|cell| cell_chars(cell)).max().unwrap_or(0)).collect();
+    let wanted: Vec<usize> = (0..columns)
+        .map(|c| rows.iter().filter_map(|r| r.get(c)).map(|cell| cell_chars(cell)).max().unwrap_or(0))
+        .collect();
     let widths = column_widths(&wanted, ui.available_width() - 2.0);
     let stroke = egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color);
     let stripe = ui.visuals().faint_bg_color;
@@ -895,7 +1181,8 @@ fn table(ui: &mut Ui, rows: &[Vec<Vec<DisplayBlock>>]) -> Option<String> {
             }
             let mut x = left;
             for width in &widths {
-                let cell = egui::Rect::from_min_size(egui::pos2(x, row_rect.top()), egui::vec2(*width, row_rect.height()));
+                let cell =
+                    egui::Rect::from_min_size(egui::pos2(x, row_rect.top()), egui::vec2(*width, row_rect.height()));
                 ui.painter().rect_stroke(cell, 0.0, stroke, egui::StrokeKind::Inside);
                 x += width;
             }
@@ -995,7 +1282,10 @@ mod tests {
     #[test]
     fn table_columns_share_the_pane_in_proportion_to_their_content() {
         // Two phrases that used to wrap word by word: each column gets room for its text.
-        let widths = column_widths(&["Yêu cầu mật khẩu".chars().count(), "Tệp nén có mật khẩu, gửi mật khẩu qua kênh khác".chars().count()], 1200.0);
+        let widths = column_widths(
+            &["Yêu cầu mật khẩu".chars().count(), "Tệp nén có mật khẩu, gửi mật khẩu qua kênh khác".chars().count()],
+            1200.0,
+        );
         assert_eq!(widths.len(), 2);
         assert!(widths[0] >= 16.0 * CHAR_WIDTH, "{widths:?}");
         assert!(widths[1] > widths[0]);
@@ -1004,6 +1294,46 @@ mod tests {
         let narrow = column_widths(&[60, 60, 60], 300.0);
         assert!(narrow.iter().all(|w| *w >= 99.0), "{narrow:?}");
         assert!(column_widths(&[], 500.0).is_empty());
+    }
+
+    #[test]
+    fn the_pill_only_claims_what_was_checked() {
+        // Nothing found and nothing signed: no claim that the sender was verified.
+        assert_eq!(verification(&view()), (Tone::Ok, Icon::ShieldCheck, "Không có cảnh báo"));
+
+        let mut signed = view();
+        signed.signatures.push(SignatureView {
+            protocol: SecureProtocol::Smime,
+            report: SignatureReport::new(SignatureStatus::Verified, true, SignatureCoverage::Whole),
+            signer: Some("Trần Thị Bình".into()),
+        });
+        assert_eq!(verification(&signed).2, "Người gửi đã xác thực");
+
+        let mut external = signed.clone();
+        external.warnings.push(PhishingWarning::ExternalSender { sender_domain: "gmail.com".into() });
+        assert_eq!(verification(&external), (Tone::Wait, Icon::Alert, "Người gửi bên ngoài"));
+
+        let mut failed = view();
+        failed.auth_warnings.push(vietmail_core_types::AuthWarning::DmarcFail);
+        assert_eq!(verification(&failed), (Tone::Bad, Icon::ShieldAlert, "Cảnh báo bảo mật"));
+    }
+
+    #[test]
+    fn sender_names_drop_the_address() {
+        assert_eq!(sender_name("Minh Anh <minh.anh@vietsoft.vn>"), "Minh Anh");
+        assert_eq!(sender_name("\"Lê Minh\" <minh@y.vn>"), "Lê Minh");
+        assert_eq!(sender_name("<an@x.vn>"), "an@x.vn");
+        assert_eq!(sender_name("an@x.vn"), "an@x.vn");
+    }
+
+    #[test]
+    fn file_badges_use_the_suite_app_colour() {
+        let (word, short) = file_badge("Biên bản họp nhóm.docx", Some(SuiteApp::VietWord));
+        assert_eq!(word, Color32::from_rgb(0x23, 0x54, 0xCE));
+        assert_eq!(short, "DOCX");
+        assert_eq!(file_badge("bang-ke.xlsx", Some(SuiteApp::VietCell)).0, Color32::from_rgb(0x08, 0x77, 0x4D));
+        assert_eq!(file_badge("README", None).1, "TỆP");
+        assert_eq!(file_badge("anh.jpeg", None).1, "JPEG");
     }
 
     #[test]

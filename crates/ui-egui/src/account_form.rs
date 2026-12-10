@@ -70,7 +70,9 @@ impl AccountForm {
     fn apply_preset(&mut self) {
         let (imap, smtp): ((&str, u16, TlsMode), (&str, u16, TlsMode)) = match self.preset {
             Preset::Gmail => (("imap.gmail.com", 993, TlsMode::Tls), ("smtp.gmail.com", 465, TlsMode::Tls)),
-            Preset::Outlook => (("outlook.office365.com", 993, TlsMode::Tls), ("smtp.office365.com", 587, TlsMode::Starttls)),
+            Preset::Outlook => {
+                (("outlook.office365.com", 993, TlsMode::Tls), ("smtp.office365.com", 587, TlsMode::Starttls))
+            }
             Preset::Imap | Preset::Stalwart => (("", 993, TlsMode::Tls), ("", 465, TlsMode::Tls)),
         };
         self.imap_host = imap.0.into();
@@ -96,19 +98,31 @@ impl AccountForm {
         let user = if self.user.trim().is_empty() { address.to_owned() } else { self.user.trim().to_owned() };
         let port = |p: &str| p.trim().parse::<u16>().map_err(|_| "Cổng phải là số (vd. 993).".to_owned());
         let (provider, server) = match self.preset {
-            Preset::Stalwart => (ProviderKind::Stalwart, ServerConfig::Jmap { session_url: self.jmap_url.trim().to_owned(), user }),
+            Preset::Stalwart => {
+                (ProviderKind::Stalwart, ServerConfig::Jmap { session_url: self.jmap_url.trim().to_owned(), user })
+            }
             other => {
                 let provider = match other {
                     Preset::Gmail => ProviderKind::Gmail,
                     Preset::Outlook => ProviderKind::Outlook,
                     _ => ProviderKind::GenericImap,
                 };
-                let imap = EndpointConfig { host: self.imap_host.trim().to_owned(), port: port(&self.imap_port)?, tls: self.imap_tls };
-                let smtp = EndpointConfig { host: self.smtp_host.trim().to_owned(), port: port(&self.smtp_port)?, tls: self.smtp_tls };
+                let imap = EndpointConfig {
+                    host: self.imap_host.trim().to_owned(),
+                    port: port(&self.imap_port)?,
+                    tls: self.imap_tls,
+                };
+                let smtp = EndpointConfig {
+                    host: self.smtp_host.trim().to_owned(),
+                    port: port(&self.smtp_port)?,
+                    tls: self.smtp_tls,
+                };
                 (provider, ServerConfig::Imap { imap, smtp, managesieve: None, user })
             }
         };
-        server.validate(provider).map_err(|_| "Thông tin máy chủ chưa hợp lệ (JMAP cần địa chỉ https://).".to_owned())?;
+        server
+            .validate(provider)
+            .map_err(|_| "Thông tin máy chủ chưa hợp lệ (JMAP cần địa chỉ https://).".to_owned())?;
         Ok(NewAccount {
             address: EmailAddress::new(address),
             provider,
@@ -143,7 +157,9 @@ impl AccountForm {
                 ui.end_row();
                 if self.preset == Preset::Stalwart {
                     ui.label("JMAP URL");
-                    ui.add(TextEdit::singleline(&mut self.jmap_url).hint_text("https://mail.vietsoft.vn/.well-known/jmap"));
+                    ui.add(
+                        TextEdit::singleline(&mut self.jmap_url).hint_text("https://mail.vietsoft.vn/.well-known/jmap"),
+                    );
                     ui.end_row();
                 } else {
                     for (label, host, port, tls) in [
@@ -168,10 +184,19 @@ impl AccountForm {
                 ui.small("Outlook.com / Microsoft 365 có thể đã tắt đăng nhập bằng mật khẩu (cần OAuth, chưa hỗ trợ).");
             }
             if let Some(e) = &self.error {
-                ui.colored_label(egui::Color32::from_rgb(190, 40, 40), e);
+                crate::widgets::banner(ui, crate::theme::Tone::Bad, Some(crate::icons::Icon::Alert), |ui| ui.label(e));
             }
             ui.horizontal(|ui| {
-                if ui.add_enabled(!self.busy, egui::Button::new("Thêm")).clicked() {
+                let add = ui.add_enabled_ui(!self.busy, |ui| {
+                    crate::widgets::button(
+                        ui,
+                        crate::widgets::Kind::Primary,
+                        Some(crate::icons::Icon::Plus),
+                        "Thêm tài khoản",
+                        34.0,
+                    )
+                });
+                if add.inner.clicked() {
                     submit = true;
                 }
                 if self.busy {

@@ -5,13 +5,15 @@
 //! Nghị định 123 e-invoice XML for the invoice card and the CSV export, and a request for a read
 //! receipt for the MDN banner).
 //!
-//! Written only into an empty data directory, so a real account is never mixed with it unless
-//! the user adds one next to it.
+//! Written only when the user picks "Xem thử" on the first-run screen ([`seed_demo`]) and only
+//! into a store without accounts, so a real account is never mixed with it unless the user adds
+//! one next to it.
 
 use std::path::Path;
 
 use base64::Engine as _;
 use vietmail_core_types::{ErrorCode, Keyword, MailboxRole, UtcTimestamp};
+use vietmail_host::Host;
 use vietmail_host::seed::{Seed, SeedMessage, demo_invoice_message, demo_read_receipt_message};
 
 /// The sample account's address. Its domain is the organisation's own: mail from elsewhere is
@@ -35,7 +37,21 @@ struct Sample {
 /// # Errors
 /// Storage errors (another VietMail process holds the store).
 pub fn seed_if_empty(data_dir: &Path, now: UtcTimestamp) -> Result<bool, ErrorCode> {
-    let seed = Seed::open(data_dir)?;
+    seed_into(&Seed::open(data_dir)?, now)
+}
+
+/// "Xem thử hộp thư mẫu": seeds the sample mailbox into the running host's store when it holds
+/// no account yet (the engine lists it at once; it has no server and stays offline).
+///
+/// Returns whether it seeded.
+///
+/// # Errors
+/// Storage or MIME encoding errors.
+pub fn seed_demo(host: &Host, now: UtcTimestamp) -> Result<bool, ErrorCode> {
+    seed_into(&host.seed(), now)
+}
+
+fn seed_into(seed: &Seed, now: UtcTimestamp) -> Result<bool, ErrorCode> {
     if seed.has_accounts()? {
         return Ok(false);
     }
@@ -58,16 +74,23 @@ pub fn seed_if_empty(data_dir: &Path, now: UtcTimestamp) -> Result<bool, ErrorCo
 
 /// Headers common to every sample, then `content` (its own `Content-Type` and body).
 fn message(from: &str, to: &str, subject: &str, id: &str, refs: &[&str], extra: &str, content: &str) -> Vec<u8> {
-    let mut head = format!("From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\nMessage-ID: <{id}>\r\nMIME-Version: 1.0\r\n");
+    let mut head =
+        format!("From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\nMessage-ID: <{id}>\r\nMIME-Version: 1.0\r\n");
     if let Some(last) = refs.last() {
-        head.push_str(&format!("In-Reply-To: <{last}>\r\nReferences: {}\r\n", refs.iter().map(|r| format!("<{r}>")).collect::<Vec<_>>().join(" ")));
+        head.push_str(&format!(
+            "In-Reply-To: <{last}>\r\nReferences: {}\r\n",
+            refs.iter().map(|r| format!("<{r}>")).collect::<Vec<_>>().join(" ")
+        ));
     }
     head.push_str(extra);
     format!("{head}{content}").into_bytes()
 }
 
 fn plain(text: &str) -> String {
-    format!("Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n{}\r\n", text.replace('\n', "\r\n"))
+    format!(
+        "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n{}\r\n",
+        text.replace('\n', "\r\n")
+    )
 }
 
 fn html(text: &str, html: &str) -> String {
@@ -193,8 +216,18 @@ fn docx(paragraph: &str) -> Vec<u8> {
 /// MIME encoding errors.
 fn host_samples() -> Result<Vec<Sample>, ErrorCode> {
     Ok(vec![
-        Sample { folder: MailboxRole::Inbox, minutes_ago: 70, keywords: &[], raw: demo_invoice_message(SAMPLE_ADDRESS)? },
-        Sample { folder: MailboxRole::Inbox, minutes_ago: 15, keywords: &[], raw: demo_read_receipt_message(SAMPLE_ADDRESS)? },
+        Sample {
+            folder: MailboxRole::Inbox,
+            minutes_ago: 70,
+            keywords: &[],
+            raw: demo_invoice_message(SAMPLE_ADDRESS)?,
+        },
+        Sample {
+            folder: MailboxRole::Inbox,
+            minutes_ago: 15,
+            keywords: &[],
+            raw: demo_read_receipt_message(SAMPLE_ADDRESS)?,
+        },
     ])
 }
 
@@ -210,24 +243,49 @@ fn samples() -> Vec<Sample> {
             folder: MailboxRole::Inbox,
             minutes_ago: 300,
             keywords: SEEN,
-            raw: message(BINH, ME, "Kế hoạch Sprint 12", sprint[0], &[], "", &plain(
-                "Chào anh An,\n\nEm gửi kế hoạch Sprint 12: hoàn thiện đồng bộ IMAP, tìm kiếm tiếng Việt không dấu \
-                 và màn hình soạn thư.\nAnh xem giúp em trước buổi họp chiều nay nhé.\n\nTrân trọng,\nBình")),
+            raw: message(
+                BINH,
+                ME,
+                "Kế hoạch Sprint 12",
+                sprint[0],
+                &[],
+                "",
+                &plain(
+                    "Chào anh An,\n\nEm gửi kế hoạch Sprint 12: hoàn thiện đồng bộ IMAP, tìm kiếm tiếng Việt không dấu \
+                 và màn hình soạn thư.\nAnh xem giúp em trước buổi họp chiều nay nhé.\n\nTrân trọng,\nBình",
+                ),
+            ),
         },
         Sample {
             folder: MailboxRole::Sent,
             minutes_ago: 240,
             keywords: SEEN,
-            raw: message(ME, BINH, "Re: Kế hoạch Sprint 12", sprint[1], &sprint[..1], "", &plain(
-                "Chào Bình,\n\nAnh đồng ý với kế hoạch. Bổ sung thêm phần kiểm thử hoàn tác gửi thư.\n\nAn\n\n\
-                 > Em gửi kế hoạch Sprint 12: hoàn thiện đồng bộ IMAP, tìm kiếm tiếng Việt không dấu")),
+            raw: message(
+                ME,
+                BINH,
+                "Re: Kế hoạch Sprint 12",
+                sprint[1],
+                &sprint[..1],
+                "",
+                &plain(
+                    "Chào Bình,\n\nAnh đồng ý với kế hoạch. Bổ sung thêm phần kiểm thử hoàn tác gửi thư.\n\nAn\n\n\
+                 > Em gửi kế hoạch Sprint 12: hoàn thiện đồng bộ IMAP, tìm kiếm tiếng Việt không dấu",
+                ),
+            ),
         },
         Sample {
             folder: MailboxRole::Inbox,
             minutes_ago: 35,
             keywords: &[],
-            raw: message(BINH, ME, "Re: Kế hoạch Sprint 12", sprint[2], &sprint[..2], "", &plain(
-                "Dạ em cập nhật rồi ạ. Họp lúc 14:00 tại phòng họp tầng 3.\n\nBình")),
+            raw: message(
+                BINH,
+                ME,
+                "Re: Kế hoạch Sprint 12",
+                sprint[2],
+                &sprint[..2],
+                "",
+                &plain("Dạ em cập nhật rồi ạ. Họp lúc 14:00 tại phòng họp tầng 3.\n\nBình"),
+            ),
         },
         // Internal mail with files: a PDF (VietPDF), a Word file (VietWord), and a "Word" file
         // carrying VBA macros, which is blocked whatever its extension says.
@@ -236,7 +294,12 @@ fn samples() -> Vec<Sample> {
             minutes_ago: 90,
             keywords: &[],
             raw: message(
-                "Phòng Kế toán <ketoan@vietsoft.vn>", ME, "Báo cáo tài chính quý 4", "bctc-q4@vietsoft.vn", &[], "",
+                "Phòng Kế toán <ketoan@vietsoft.vn>",
+                ME,
+                "Báo cáo tài chính quý 4",
+                "bctc-q4@vietsoft.vn",
+                &[],
+                "",
                 &with_files(
                     "Kính gửi anh An,\n\nPhòng Kế toán gửi báo cáo tài chính quý 4 và kế hoạch ngân sách 2027 trong tệp đính kèm.\n\nTrân trọng.",
                     &[
@@ -246,7 +309,11 @@ fn samples() -> Vec<Sample> {
                             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                             &docx("Kế hoạch ngân sách 2027 (tài liệu mẫu của VietMail)."),
                         ),
-                        ("bang_luong_cap_nhat.docx", "application/octet-stream", &stored_zip(&[("word/vbaProject.bin", "macro")])),
+                        (
+                            "bang_luong_cap_nhat.docx",
+                            "application/octet-stream",
+                            &stored_zip(&[("word/vbaProject.bin", "macro")]),
+                        ),
                     ],
                 ),
             ),
@@ -256,11 +323,23 @@ fn samples() -> Vec<Sample> {
             folder: MailboxRole::Inbox,
             minutes_ago: 25,
             keywords: &[],
-            raw: message(BINH, ME, "Mời họp: Demo Sprint 12", "invite-sprint12@vietsoft.vn", &[], "", &invitation(
-                "Mời anh An dự buổi demo Sprint 12.\n\nBình",
-                "binh.tran@vietsoft.vn", "demo-sprint-12@vietsoft.vn", "Demo Sprint 12", "Phòng họp tầng 3",
-                "20261211T140000", "20261211T150000",
-            )),
+            raw: message(
+                BINH,
+                ME,
+                "Mời họp: Demo Sprint 12",
+                "invite-sprint12@vietsoft.vn",
+                &[],
+                "",
+                &invitation(
+                    "Mời anh An dự buổi demo Sprint 12.\n\nBình",
+                    "binh.tran@vietsoft.vn",
+                    "demo-sprint-12@vietsoft.vn",
+                    "Demo Sprint 12",
+                    "Phòng họp tầng 3",
+                    "20261211T140000",
+                    "20261211T150000",
+                ),
+            ),
         },
         // An invitation from a stranger: shown, waiting for approval, never put on the calendar.
         Sample {
@@ -268,11 +347,20 @@ fn samples() -> Vec<Sample> {
             minutes_ago: 45,
             keywords: &[],
             raw: message(
-                "Sự kiện Đầu tư <moi@su-kien-dau-tu.example>", ME, "Mời tham dự webinar: Bí quyết đầu tư 2027", "webinar-1@su-kien-dau-tu.example", &[], "",
+                "Sự kiện Đầu tư <moi@su-kien-dau-tu.example>",
+                ME,
+                "Mời tham dự webinar: Bí quyết đầu tư 2027",
+                "webinar-1@su-kien-dau-tu.example",
+                &[],
+                "",
                 &invitation(
                     "Đăng ký ngay để nhận quà.",
-                    "moi@su-kien-dau-tu.example", "webinar-dau-tu-2027", "Webinar: Bí quyết đầu tư 2027", "Trực tuyến",
-                    "20261212T200000", "20261212T213000",
+                    "moi@su-kien-dau-tu.example",
+                    "webinar-dau-tu-2027",
+                    "Webinar: Bí quyết đầu tư 2027",
+                    "Trực tuyến",
+                    "20261212T200000",
+                    "20261212T213000",
                 ),
             ),
         },
@@ -281,13 +369,21 @@ fn samples() -> Vec<Sample> {
             folder: MailboxRole::Inbox,
             minutes_ago: 60 * 24 * 3,
             keywords: &[Keyword::SEEN, Keyword::PINNED, Keyword::FLAGGED],
-            raw: message("Phòng CNTT <it@vietsoft.vn>", ME, "Quy định bảo mật thông tin nội bộ", "it-policy@vietsoft.vn", &[], "", &html(
-                "Quy định bảo mật: không mở tệp đính kèm lạ, kiểm tra người gửi trước khi bấm liên kết.",
-                "<h2>Quy định bảo mật thông tin</h2><ol><li>Không mở tệp <b>.exe</b>, <b>.js</b>, <b>.docm</b> từ email.</li>\
+            raw: message(
+                "Phòng CNTT <it@vietsoft.vn>",
+                ME,
+                "Quy định bảo mật thông tin nội bộ",
+                "it-policy@vietsoft.vn",
+                &[],
+                "",
+                &html(
+                    "Quy định bảo mật: không mở tệp đính kèm lạ, kiểm tra người gửi trước khi bấm liên kết.",
+                    "<h2>Quy định bảo mật thông tin</h2><ol><li>Không mở tệp <b>.exe</b>, <b>.js</b>, <b>.docm</b> từ email.</li>\
                  <li>Kiểm tra <i>tên miền người gửi</i> trước khi bấm liên kết.</li><li>Báo cáo thư lừa đảo bằng nút \
                  <b>Báo cáo</b>.</li></ol><table border=1><tr><th>Mức</th><th>Ví dụ</th></tr><tr><td>Cao</td>\
                  <td>Yêu cầu mật khẩu</td></tr><tr><td>Trung bình</td><td>Tệp nén có mật khẩu</td></tr></table>",
-            )),
+                ),
+            ),
         },
         // External sender (a university) writing in Vietnamese.
         Sample {
@@ -295,8 +391,15 @@ fn samples() -> Vec<Sample> {
             minutes_ago: 150,
             keywords: &[],
             raw: message(
-                "Phạm Thị Lan <lan.pham@daihoc-bachkhoa.edu.vn>", ME, "Mời tham dự hội thảo chuyển đổi số", "hoithao@daihoc-bachkhoa.edu.vn", &[], "",
-                &plain("Kính gửi anh An,\n\nTrường trân trọng mời anh tham dự hội thảo chuyển đổi số giáo dục ngày 20/12.\n\nPhạm Thị Lan"),
+                "Phạm Thị Lan <lan.pham@daihoc-bachkhoa.edu.vn>",
+                ME,
+                "Mời tham dự hội thảo chuyển đổi số",
+                "hoithao@daihoc-bachkhoa.edu.vn",
+                &[],
+                "",
+                &plain(
+                    "Kính gửi anh An,\n\nTrường trân trọng mời anh tham dự hội thảo chuyển đổi số giáo dục ngày 20/12.\n\nPhạm Thị Lan",
+                ),
             ),
         },
         // Look-alike domain (Cyrillic "о"), an address hidden in the display name, a link whose
@@ -306,7 +409,12 @@ fn samples() -> Vec<Sample> {
             minutes_ago: 20,
             keywords: &[],
             raw: message(
-                "\"ketoan@vietsoft.vn\" <ketoan@vietsоft.vn>", ME, "[Khẩn] Xác nhận tài khoản nhận lương tháng 12", "phish-1@mail.example", &[], "",
+                "\"ketoan@vietsoft.vn\" <ketoan@vietsоft.vn>",
+                ME,
+                "[Khẩn] Xác nhận tài khoản nhận lương tháng 12",
+                "phish-1@mail.example",
+                &[],
+                "",
                 &format!(
                     "Content-Type: multipart/mixed; boundary=\"mix\"\r\n\r\n--mix\r\n{}--mix\r\n\
                      Content-Type: application/octet-stream; name=\"bang_luong.pdf.exe\"\r\n\
@@ -326,7 +434,11 @@ fn samples() -> Vec<Sample> {
             minutes_ago: 60 * 26,
             keywords: SEEN,
             raw: message(
-                "Bản tin Công nghệ <news@bantin-congnghe.example>", ME, "Bản tin công nghệ tháng 12", "news-12@bantin-congnghe.example", &[],
+                "Bản tin Công nghệ <news@bantin-congnghe.example>",
+                ME,
+                "Bản tin công nghệ tháng 12",
+                "news-12@bantin-congnghe.example",
+                &[],
                 "List-Unsubscribe: <https://bantin-congnghe.example/huy?u=an>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n",
                 &html(
                     "Bản tin tháng 12: 5 xu hướng AI cho doanh nghiệp Việt.",
@@ -341,8 +453,15 @@ fn samples() -> Vec<Sample> {
             minutes_ago: 60 * 6,
             keywords: SEEN,
             raw: message(
-                "Lê Minh <minh.le@student.daihoc-bachkhoa.edu.vn>", ME, "Xin xác nhận thực tập", "sv-minh@student.daihoc-bachkhoa.edu.vn", &[], "",
-                &plain("Kính gửi anh An,\n\nEm là Lê Minh, sinh viên thực tập. Em xin giấy xác nhận thực tập để nộp cho nhà trường ạ.\n\nEm cảm ơn anh."),
+                "Lê Minh <minh.le@student.daihoc-bachkhoa.edu.vn>",
+                ME,
+                "Xin xác nhận thực tập",
+                "sv-minh@student.daihoc-bachkhoa.edu.vn",
+                &[],
+                "",
+                &plain(
+                    "Kính gửi anh An,\n\nEm là Lê Minh, sinh viên thực tập. Em xin giấy xác nhận thực tập để nộp cho nhà trường ạ.\n\nEm cảm ơn anh.",
+                ),
             ),
         },
         // Junk: remote content stays blocked there whatever the sender settings.
@@ -351,8 +470,16 @@ fn samples() -> Vec<Sample> {
             minutes_ago: 60 * 10,
             keywords: &[],
             raw: message(
-                "Khuyến mãi <qua-tang@trung-thuong.example>", ME, "Chúc mừng! Bạn trúng thưởng iPhone", "spam-1@trung-thuong.example", &[], "",
-                &html("Bấm vào đây để nhận quà.", "<p>Bấm <a href=\"http://trung-thuong.example/nhan\">vào đây</a> để nhận quà.</p><img src=\"https://trung-thuong.example/qua.png\">"),
+                "Khuyến mãi <qua-tang@trung-thuong.example>",
+                ME,
+                "Chúc mừng! Bạn trúng thưởng iPhone",
+                "spam-1@trung-thuong.example",
+                &[],
+                "",
+                &html(
+                    "Bấm vào đây để nhận quà.",
+                    "<p>Bấm <a href=\"http://trung-thuong.example/nhan\">vào đây</a> để nhận quà.</p><img src=\"https://trung-thuong.example/qua.png\">",
+                ),
             ),
         },
     ]

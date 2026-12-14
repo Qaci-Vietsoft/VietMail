@@ -3,13 +3,13 @@
 //! display blocks, and file cards (save, or open in a VietSoft Suite application).
 //!
 //! Only the engine's display tree is drawn (never the mail's HTML): text, links, lists, quotes,
-//! tables and image placeholders. A remote image is never fetched by the demo, even when the
-//! engine allows it; it is named instead.
+//! tables and image placeholders. No image is fetched or drawn yet: each is named in its place
+//! (showing real images is a separate step; Thư rác keeps them blocked in the engine).
 
 use eframe::egui::{self, Color32, RichText, Ui};
 use vietmail_core_types::{
-    AiLanguage, AiSummary, DisplayBlock, EmailAddress, ImageSource, ImageState, Inline, ItipMethod, Keyword, MailboxId,
-    MessageId, PhishingWarning, RsvpResponse, SuiteApp, UtcTimestamp, dangerous_extension,
+    DisplayBlock, EmailAddress, ImageState, Inline, ItipMethod, Keyword, MailboxId, MessageId,
+    PhishingWarning, RsvpResponse, SuiteApp, UtcTimestamp, dangerous_extension,
 };
 use vietmail_engine::{AttachmentView, InvitationApproval, InvitationView, MessageView, UnsubscribeOption};
 use vietmail_ports::MessageRecord;
@@ -30,6 +30,8 @@ pub struct MessageSummary {
     pub at: UtcTimestamp,
     pub pinned: bool,
     pub flagged: bool,
+    pub important: bool,
+    pub junk: bool,
     pub seen: bool,
 }
 
@@ -46,6 +48,8 @@ impl MessageSummary {
             at: m.sent_at.unwrap_or(m.received_at),
             pinned: has(Keyword::PINNED),
             flagged: has(Keyword::FLAGGED),
+            important: has(Keyword::IMPORTANT),
+            junk: has(Keyword::JUNK),
             seen: has(Keyword::SEEN),
         }
     }
@@ -73,12 +77,11 @@ pub enum ReadIntent {
     Archive,
     Delete,
     ReportSpam,
+    /// "Không phải thư rác": back to Hộp thư đến.
+    NotJunk,
     ReportPhishing,
     Print,
     ImmersiveReader,
-    AllowImages {
-        sender: String,
-    },
     Unsubscribe,
     OpenLink {
         href: String,
@@ -135,30 +138,10 @@ pub enum ReadIntent {
     },
     /// Save the summary table of this message's invoices (CSV).
     ExportInvoices,
-    /// AI assistant: summarise the conversation of this message.
-    AiSummarize,
-    /// AI assistant: translate this message.
-    AiTranslate {
-        target: AiLanguage,
+    /// A manual AI action: asks for confirmation before anything is sent.
+    Ai {
+        action: crate::ai::AiAction,
     },
-    /// AI assistant: suggest up to three short replies.
-    AiSuggestReplies,
-    /// Open a reply draft starting with this suggestion (never sent by itself).
-    AiUseReply {
-        text: String,
-    },
-    /// Hide the assistant's answer.
-    AiDismiss,
-}
-
-/// What the AI assistant answered about a message, shown above its text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AiPanel {
-    Busy,
-    Summary { summary: AiSummary, messages: u32 },
-    Translation(String),
-    Suggestions(Vec<String>),
-    Error(String),
 }
 
 /// The wake times offered by the "Tạm ẩn" menu.
@@ -219,51 +202,29 @@ pub struct ReadContext {
     pub invoices: Vec<vietmail_engine::EInvoiceView>,
     /// Attachments whose name or text matched the current search.
     pub matched_files: Vec<String>,
-    /// The AI assistant's last answer about this message.
-    pub ai: Option<AiPanel>,
     /// The message is in Thư rác: remote images stay blocked whatever the sender.
     pub in_junk: bool,
+    /// The account's AI provider, by name, when it can be used: "Trợ lý AI" is offered.
+    pub ai: Option<&'static str>,
 }
 
-/// What the blocked-images banner offers.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ImageControls {
-    /// "Luôn hiện ảnh từ người gửi này" is offered.
-    pub allow_sender: bool,
-    /// Why images cannot be allowed here.
-    pub note: Option<&'static str>,
-}
-
-/// Junk isolation wins over a sender exception, and decrypted mail never loads remote content:
-/// neither offers to allow the sender's images.
+/// The verification pill next to the sender, only when there is something to say: a risk, mail
+/// from outside the organisation, or a valid digital signature ("đã xác thực" is claimed only
+/// then). Ordinary clean mail has no pill, like Gmail and Outlook.
 #[must_use]
-pub fn image_controls(in_junk: bool, decrypted: bool) -> ImageControls {
-    if in_junk {
-        ImageControls { allow_sender: false, note: Some(texts::JUNK_IMAGES_BLOCKED) }
-    } else {
-        ImageControls { allow_sender: !decrypted, note: None }
-    }
-}
-
-/// The verification pill next to the sender: what the checks found, in a few words. Only what
-/// was confirmed is claimed: "đã xác thực" needs a valid digital signature, a clean message with
-/// no signature only says that nothing was found.
-#[must_use]
-pub fn verification(view: &MessageView) -> (Tone, Icon, &'static str) {
+pub fn verification(view: &MessageView) -> Option<(Tone, Icon, &'static str)> {
     let band = SecurityBand::of(view);
     let signed = view
         .signatures
         .iter()
         .any(|s| matches!(texts::signature(s.protocol, &s.report, s.signer.as_deref()).0, BandLevel::Trusted));
-    let external = view.warnings.iter().filter(|w| matches!(w, PhishingWarning::ExternalSender { .. })).count();
-    let cautions = band.lines.iter().filter(|l| l.0 == BandLevel::Caution).count();
+    let external = view.warnings.iter().any(|w| matches!(w, PhishingWarning::ExternalSender { .. }));
     match band.level {
-        BandLevel::Danger => (Tone::Bad, Icon::ShieldAlert, "Cảnh báo bảo mật"),
-        // Mail from outside the organisation, and nothing else to note.
-        BandLevel::Caution if external > 0 && cautions == external => (Tone::Wait, Icon::Alert, "Người gửi bên ngoài"),
-        BandLevel::Caution => (Tone::Wait, Icon::Alert, "Cần lưu ý"),
-        BandLevel::Trusted if signed => (Tone::Ok, Icon::ShieldCheck, "Người gửi đã xác thực"),
-        BandLevel::Trusted => (Tone::Ok, Icon::ShieldCheck, "Không có cảnh báo"),
+        BandLevel::Danger => Some((Tone::Bad, Icon::ShieldAlert, "Cảnh báo bảo mật")),
+        BandLevel::Caution => Some((Tone::Wait, Icon::Alert, "Cần lưu ý")),
+        BandLevel::Trusted if external => Some((Tone::Wait, Icon::Alert, "Người gửi bên ngoài")),
+        BandLevel::Trusted if signed => Some((Tone::Ok, Icon::ShieldCheck, "Người gửi đã xác thực")),
+        BandLevel::Trusted => None,
     }
 }
 
@@ -279,8 +240,16 @@ pub fn sender_name(from: &str) -> &str {
     }
 }
 
-/// The action bar over the open conversation (acting on its newest message): reply, reply all,
-/// forward, archive, delete as icons, then "Thêm" with everything else.
+/// Whether the action bar has room to name its reply buttons ("Trả lời", "Trả lời tất cả",
+/// "Chuyển tiếp"); narrower, they are icons with a tooltip like the rest.
+#[must_use]
+pub fn bar_labels(width: f32) -> bool {
+    width >= 560.0
+}
+
+/// The action bar over the open conversation: reply, reply all and forward (on its newest
+/// message; named when there is room), archive and delete (the whole conversation) as icons,
+/// then "Thêm" with everything else.
 pub fn action_bar(
     ui: &mut Ui,
     summary: &MessageSummary,
@@ -289,14 +258,29 @@ pub fn action_bar(
 ) -> Option<(MessageId, ReadIntent)> {
     let mut intent = None;
     let mut ask = |i: ReadIntent| intent = Some((summary.id, i));
+    let labels = bar_labels(ui.available_width());
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         for (icon, tip, i) in [
             (Icon::Reply, "Trả lời", ReadIntent::Reply { all: false }),
             (Icon::ReplyAll, "Trả lời tất cả", ReadIntent::Reply { all: true }),
             (Icon::Forward, "Chuyển tiếp", ReadIntent::Forward),
-            (Icon::Archive, "Lưu trữ", ReadIntent::Archive),
-            (Icon::Trash, "Xoá", ReadIntent::Delete),
+        ] {
+            let clicked = if labels {
+                widgets::button(ui, widgets::Kind::Secondary, Some(icon), tip, 32.0).clicked()
+            } else {
+                widgets::icon_button(ui, icon, tip, 36.0).clicked()
+            };
+            if clicked {
+                ask(i);
+            }
+        }
+        if labels {
+            ui.add_space(6.0);
+        }
+        for (icon, tip, i) in [
+            (Icon::Archive, "Lưu trữ cuộc trò chuyện", ReadIntent::Archive),
+            (Icon::Trash, "Xóa cuộc trò chuyện", ReadIntent::Delete),
         ] {
             if widgets::icon_button(ui, icon, tip, 36.0).clicked() {
                 ask(i);
@@ -377,10 +361,10 @@ fn more_menu(
             use vietmail_model::{Focus, SweepMode};
             ui.label(RichText::new(format!("Thư từ {} trong thư mục này:", sender_name(&summary.from))).weak());
             for (mode, label) in [
-                (SweepMode::MoveAll, "Xoá tất cả"),
-                (SweepMode::MoveAllAndFuture, "Xoá tất cả và cả thư sau này"),
+                (SweepMode::MoveAll, "Xóa tất cả"),
+                (SweepMode::MoveAllAndFuture, "Xóa tất cả và cả thư sau này"),
                 (SweepMode::KeepLatest, "Chỉ giữ thư mới nhất"),
-                (SweepMode::KeepRecent { days: 10 }, "Xoá thư cũ hơn 10 ngày"),
+                (SweepMode::KeepRecent { days: 10 }, "Xóa thư cũ hơn 10 ngày"),
             ] {
                 if ui.button(label).clicked() {
                     ask(ReadIntent::Sweep { mode });
@@ -419,19 +403,6 @@ fn more_menu(
             });
         }
         ui.separator();
-        SubMenuButton::new((icons::atom(Icon::Sparkles, 16.0), "Trợ lý AI")).ui(ui, |ui| {
-            for (label, i) in [
-                ("Tóm tắt hội thoại", ReadIntent::AiSummarize),
-                ("Dịch sang tiếng Việt", ReadIntent::AiTranslate { target: AiLanguage::Vietnamese }),
-                ("Dịch sang tiếng Anh", ReadIntent::AiTranslate { target: AiLanguage::English }),
-                ("Gợi ý trả lời nhanh", ReadIntent::AiSuggestReplies),
-            ] {
-                if ui.button(label).clicked() {
-                    ask(i);
-                }
-            }
-            ui.label(RichText::new("Thư mã hoá không bao giờ được gửi tới AI đám mây.").weak().small());
-        });
         if ui
             .add_enabled(
                 readable,
@@ -440,6 +411,16 @@ fn more_menu(
             .clicked()
         {
             ask(ReadIntent::ImmersiveReader);
+        }
+        if let Some(provider) = context.ai {
+            SubMenuButton::new((icons::atom(Icon::Sparkles, 16.0), "Trợ lý AI")).ui(ui, |ui| {
+                ui.label(RichText::new(format!("{provider} · hỏi trước khi gửi")).weak());
+                for action in crate::ai::AiAction::ALL {
+                    if ui.add_enabled(readable, egui::Button::new(action.label())).clicked() {
+                        ask(ReadIntent::Ai { action });
+                    }
+                }
+            });
         }
         SubMenuButton::new((icons::atom(Icon::Printer, 16.0), "In")).ui(ui, |ui| {
             // "In ngay" goes through the Windows print service; the HTML export always works.
@@ -451,7 +432,7 @@ fn more_menu(
             }
         });
         ui.separator();
-        if item(ui, Icon::Junk, "Báo thư rác") {
+        if !context.in_junk && !summary.junk && item(ui, Icon::Junk, "Báo thư rác") {
             ask(ReadIntent::ReportSpam);
         }
         if item(ui, Icon::ShieldAlert, "Báo lừa đảo") {
@@ -511,14 +492,17 @@ pub fn message(
                     }
                 }
             }
-            if let Some(Ok(view)) = view {
-                let (tone, icon, text) = verification(view);
+            if let Some((tone, icon, text)) = view.and_then(|v| v.as_ref().ok()).and_then(verification) {
                 widgets::pill(ui, Some(icon), text, tone);
             }
         });
     });
-    if !context.labels.is_empty() {
+    if summary.important || !context.labels.is_empty() {
         ui.horizontal_wrapped(|ui| {
+            if summary.important {
+                icons::show(ui, Icon::Tag, 16.0, p.wait_fg);
+                ui.label(RichText::new("Quan trọng").strong().color(p.wait_fg));
+            }
             for label in &context.labels {
                 let chip = egui::Button::new((
                     label_chip(label),
@@ -543,24 +527,15 @@ pub fn message(
             widgets::banner(ui, Tone::Bad, Some(Icon::Alert), |ui| ui.label(e));
         }
         Some(Ok(view)) => {
-            security_band(ui, &SecurityBand::of(view));
-            if let Some(panel) = &context.ai {
-                ai_panel(ui, panel, &mut ask);
-            }
-            let blocked = count_blocked_images(&view.blocks);
-            if blocked > 0 {
-                let controls = image_controls(context.in_junk, view.decrypted);
-                widgets::banner(ui, Tone::Wait, Some(Icon::Image), |ui| {
-                    ui.label(format!("Đã chặn {blocked} ảnh từ Internet để bảo vệ quyền riêng tư."));
-                    if let Some(note) = controls.note {
-                        ui.label(note);
-                    }
-                    if controls.allow_sender && ui.small_button("Luôn hiện ảnh từ người gửi này").clicked()
-                    {
-                        ask(ReadIntent::AllowImages { sender: summary.from_addr.clone() });
+            if summary.junk || context.in_junk {
+                widgets::banner(ui, Tone::Wait, Some(Icon::Junk), |ui| {
+                    ui.add(egui::Label::new(format!("Thư này nằm trong Thư rác. {}", junk_reason(view))).wrap());
+                    if ui.small_button("Không phải thư rác").clicked() {
+                        ask(ReadIntent::NotJunk);
                     }
                 });
             }
+            security_band(ui, &SecurityBand::of(view), view.decrypted);
             if let Some(option) = &view.unsubscribe {
                 widgets::banner(ui, Tone::Info, Some(Icon::Mail), |ui| {
                     let how = match option {
@@ -676,60 +651,6 @@ fn label_chip(label: &str) -> egui::Atom<'static> {
     })
 }
 
-/// The assistant's answer: a summary with its action items, a translation, or reply
-/// suggestions that each open a draft (nothing is sent from here).
-fn ai_panel(ui: &mut Ui, panel: &AiPanel, ask: &mut impl FnMut(ReadIntent)) {
-    widgets::banner(ui, Tone::Info, Some(Icon::Sparkles), |ui| {
-        ui.horizontal(|ui| {
-            ui.label(theme::bold("Trợ lý AI", theme::SIZE_BODY));
-            if !matches!(panel, AiPanel::Busy) {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if widgets::icon_button(ui, Icon::Close, "Ẩn", 24.0).clicked() {
-                        ask(ReadIntent::AiDismiss);
-                    }
-                });
-            }
-        });
-        match panel {
-            AiPanel::Busy => {
-                ui.spinner();
-            }
-            AiPanel::Summary { summary, messages } => {
-                ui.label(RichText::new(format!("Tóm tắt {messages} thư:")).small());
-                ui.label(&summary.summary);
-                if !summary.action_items.is_empty() {
-                    ui.label(theme::bold("Việc cần làm:", theme::SIZE_BODY));
-                    for item in &summary.action_items {
-                        // Long items wrap inside the pane instead of widening it.
-                        ui.horizontal_top(|ui| {
-                            let color = ui.visuals().text_color();
-                            icons::show(ui, Icon::Check, 14.0, color);
-                            ui.add(egui::Label::new(item).wrap());
-                        });
-                    }
-                }
-            }
-            AiPanel::Translation(text) => {
-                ui.label(text);
-            }
-            AiPanel::Suggestions(list) if list.is_empty() => {
-                ui.label("Không có gợi ý nào.");
-            }
-            AiPanel::Suggestions(list) => {
-                ui.label(RichText::new("Chọn một gợi ý để mở bản nháp trả lời (bạn tự kiểm tra và bấm Gửi):").small());
-                for s in list {
-                    if ui.add(egui::Button::new(s).wrap()).clicked() {
-                        ask(ReadIntent::AiUseReply { text: s.clone() });
-                    }
-                }
-            }
-            AiPanel::Error(e) => {
-                ui.label(theme::bold(e, theme::SIZE_BODY).color(Palette::get(ui).bad_fg));
-            }
-        }
-    });
-}
-
 /// The meeting card: what, when (Vietnam time), where, who organises, how far it is trusted,
 /// and the answers. Nothing is on the calendar until one of the buttons is pressed.
 fn invitation_card(ui: &mut Ui, inv: &InvitationView, ask: &mut impl FnMut(ReadIntent)) {
@@ -764,7 +685,7 @@ fn invitation_card(ui: &mut Ui, inv: &InvitationView, ask: &mut impl FnMut(ReadI
         }
         ui.horizontal_wrapped(|ui| {
             if cancelled {
-                if ui.button("Xoá khỏi lịch").clicked() {
+                if ui.button("Xóa khỏi lịch").clicked() {
                     ask(ReadIntent::RemoveCancelled);
                 }
             } else if inv.can_respond {
@@ -809,19 +730,19 @@ fn invoice_card(ui: &mut Ui, inv: &vietmail_engine::EInvoiceView) {
     let rows = invoice_trust(inv);
     let tone = invoice_tone(s.signatures.well_formed, &rows);
     widgets::banner(ui, tone, Some(Icon::File), |ui| {
-        ui.label(
-            theme::bold(
-                format!("Hoá đơn {} số {} — ngày {}", s.series, s.number, texts::invoice_date(&s.issued_on)),
-                theme::SIZE_BODY,
-            ),
-        );
+        ui.label(theme::bold(
+            format!("Hoá đơn {} số {} — ngày {}", s.series, s.number, texts::invoice_date(&s.issued_on)),
+            theme::SIZE_BODY,
+        ));
         let party = |p: &vietmail_core_types::EInvoiceParty| match &p.tax_code {
             Some(mst) => format!("{} (MST {mst})", p.name),
             None => p.name.clone(),
         };
         ui.label(format!("Bán: {}", party(&s.seller)));
         ui.label(format!("Mua: {}", party(&s.buyer)));
-        ui.label(format!("Tổng thanh toán: {} {}", texts::amount(&s.total), s.currency.as_deref().unwrap_or("")).trim_end());
+        ui.label(
+            format!("Tổng thanh toán: {} {}", texts::amount(&s.total), s.currency.as_deref().unwrap_or("")).trim_end(),
+        );
         if let Some(words) = s.total_in_words.as_deref().filter(|w| !w.trim().is_empty()) {
             ui.label(RichText::new(format!("Bằng chữ: {words}")).italics());
         }
@@ -870,8 +791,14 @@ pub(crate) fn invoice_trust(inv: &vietmail_engine::EInvoiceView) -> Vec<TrustRow
     let sig = &s.signatures;
     let label = InvoiceSigner::Seller.label();
     let shape = match (sig.seller_signed, sig.well_formed) {
-        (true, true) => (Tone::Wait, format!("{label}: chưa xác minh"), "Có chữ ký số của người bán (đúng cấu trúc, chưa xác minh chứng thư).".to_owned()),
-        (true, false) => (Tone::Bad, format!("{label}: không hợp lệ"), "Khối chữ ký số không đúng cấu trúc.".to_owned()),
+        (true, true) => (
+            Tone::Wait,
+            format!("{label}: chưa xác minh"),
+            "Có chữ ký số của người bán (đúng cấu trúc, chưa xác minh chứng thư).".to_owned(),
+        ),
+        (true, false) => {
+            (Tone::Bad, format!("{label}: không hợp lệ"), "Khối chữ ký số không đúng cấu trúc.".to_owned())
+        }
         (false, _) => (Tone::Wait, format!("{label}: không có"), "Không có chữ ký số của người bán.".to_owned()),
     };
     vec![row(shape)]
@@ -995,20 +922,22 @@ pub struct SecurityBand {
 }
 
 impl SecurityBand {
-    /// The band for a message; empty `lines` means there is nothing to say.
+    /// The band for a message; empty `lines` means there is nothing to say. Mail from outside
+    /// the organisation is normal: it gets the pill only, never a band of its own.
     #[must_use]
     pub fn of(view: &MessageView) -> Self {
         let mut lines: Vec<(BandLevel, String)> = Vec::new();
-        lines.extend(view.warnings.iter().map(|w| {
-            // Mail from outside the organisation is normal; the other signs are not.
-            let level = if matches!(w, PhishingWarning::ExternalSender { .. }) {
-                BandLevel::Caution
-            } else {
-                BandLevel::Danger
-            };
-            (level, texts::phishing(w))
-        }));
+        lines.extend(
+            view.warnings
+                .iter()
+                .filter(|w| !matches!(w, PhishingWarning::ExternalSender { .. }))
+                .map(|w| (BandLevel::Danger, texts::phishing(w))),
+        );
         lines.extend(view.auth_warnings.iter().map(|w| (BandLevel::Danger, texts::auth(w))));
+        lines.extend(view.attachments.iter().filter_map(|name| {
+            dangerous_extension(name.as_str())
+                .map(|_| (BandLevel::Danger, format!("Tệp đính kèm nguy hiểm đã bị chặn: {}", name.as_str())))
+        }));
         lines.extend(view.problems.iter().map(|p| (BandLevel::Caution, texts::error(p))));
         for s in &view.signatures {
             let (level, text) = texts::signature(s.protocol, &s.report, s.signer.as_deref());
@@ -1035,8 +964,88 @@ fn level_tone(level: BandLevel) -> Tone {
     }
 }
 
-fn security_band(ui: &mut Ui, band: &SecurityBand) {
-    if band.lines.is_empty() {
+/// Why a link deserves a question before it opens: where it really goes (its host, or the whole
+/// address when it is not a web link), and the domain its text showed when that differs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkRisk {
+    pub shown: Option<String>,
+    pub actual: String,
+}
+
+/// The host of a web address, lower case, without user info or port, and whether user info
+/// (`https://paypal.com@evil.example/`, a classic disguise) was there.
+fn link_host(href: &str) -> Option<(String, bool)> {
+    let rest = href.split_once("://")?.1;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let (userinfo, host) = match authority.rsplit_once('@') {
+        Some((_, host)) => (true, host),
+        None => (false, authority),
+    };
+    let host = if host.starts_with('[') {
+        host.split(']').next().map(|h| format!("{h}]")).unwrap_or_default()
+    } else {
+        host.split(':').next().unwrap_or_default().to_owned()
+    };
+    Some((host.trim_end_matches('.').to_ascii_lowercase(), userinfo))
+}
+
+/// Whether `host` is `domain` or one of its subdomains.
+fn host_in(host: &str, domain: &str) -> bool {
+    let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+    host == domain || host.ends_with(&format!(".{domain}"))
+}
+
+/// Ordinary links open straight away, like Gmail; a link is asked about only when something is
+/// off: the message is in Thư rác or carries a disguise (look-alike domain, name and address
+/// that differ), the link's text named another domain, the address is not `http(s)`/`mailto`,
+/// or its host is an IP address, a punycode (`xn--`) name or hides behind user info.
+#[must_use]
+pub fn link_risk(href: &str, view: Option<&MessageView>, in_junk: bool) -> Option<LinkRisk> {
+    let href = href.trim();
+    let lower = href.to_ascii_lowercase();
+    let whole = || LinkRisk { shown: None, actual: href.chars().take(120).collect() };
+    if lower.starts_with("mailto:") {
+        return None;
+    }
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Some(whole());
+    }
+    let Some((host, userinfo)) = link_host(href) else { return Some(whole()) };
+    let risk = |shown: Option<String>| Some(LinkRisk { shown, actual: host.clone() });
+    let warnings = view.map_or(&[][..], |v| v.warnings.as_slice());
+    for w in warnings {
+        if let PhishingWarning::LinkDomainMismatch { shown_domain, actual_domain } = w
+            && host_in(&host, actual_domain)
+        {
+            return risk(Some(shown_domain.clone()));
+        }
+    }
+    let disguised = warnings.iter().any(|w| {
+        matches!(w, PhishingWarning::HomographDomain { .. } | PhishingWarning::DisplayNameAddressMismatch { .. })
+    });
+    let odd_host = host.is_empty()
+        || host.starts_with('[')
+        || host.parse::<std::net::Ipv4Addr>().is_ok()
+        || host.split('.').any(|label| label.starts_with("xn--"));
+    (in_junk || disguised || userinfo || odd_host).then(|| LinkRisk { shown: None, actual: host.clone() })
+}
+
+/// Why a message is in Thư rác, in one sentence: its first phishing or sender check finding,
+/// else the spam filter's own verdict.
+#[must_use]
+pub fn junk_reason(view: &MessageView) -> String {
+    view.warnings
+        .iter()
+        .find(|w| !matches!(w, PhishingWarning::ExternalSender { .. }))
+        .map(texts::phishing)
+        .or_else(|| view.auth_warnings.first().map(texts::auth))
+        .unwrap_or_else(|| "Bộ lọc thư rác đã đánh dấu thư này.".to_owned())
+}
+
+/// Draws the band when there is a risk to point out, or a note about decrypted mail; a valid
+/// signature alone is already said by the pill.
+fn security_band(ui: &mut Ui, band: &SecurityBand, decrypted: bool) {
+    if band.lines.is_empty() || (band.level == BandLevel::Trusted && !decrypted) {
         return;
     }
     let (title, icon) = match band.level {
@@ -1054,21 +1063,6 @@ fn security_band(ui: &mut Ui, band: &SecurityBand) {
             ui.add(egui::Label::new(text).wrap());
         }
     });
-}
-
-fn count_blocked_images(blocks: &[DisplayBlock]) -> usize {
-    blocks
-        .iter()
-        .map(|b| match b {
-            DisplayBlock::Image(img) => {
-                usize::from(img.state == ImageState::Blocked && matches!(img.source, ImageSource::Remote { .. }))
-            }
-            DisplayBlock::Quote { blocks } => count_blocked_images(blocks),
-            DisplayBlock::List { items, .. } => items.iter().map(|i| count_blocked_images(&i.blocks)).sum(),
-            DisplayBlock::Table { rows } => rows.iter().flatten().map(|cell| count_blocked_images(cell)).sum(),
-            _ => 0,
-        })
-        .sum()
 }
 
 /// Draws a block; returns a link the user clicked.
@@ -1119,12 +1113,7 @@ fn draw_block(ui: &mut Ui, block: &DisplayBlock) -> Option<String> {
         DisplayBlock::Table { rows } => clicked = table(ui, rows),
         DisplayBlock::Image(img) => {
             let alt = img.alt.clone().unwrap_or_else(|| "ảnh".into());
-            let text = match (&img.source, img.state) {
-                (ImageSource::Remote { .. }, ImageState::Blocked) => format!("{alt} — ảnh từ Internet đã bị chặn"),
-                (ImageSource::Remote { url }, ImageState::RemoteAllowed) => format!("{alt} — {url}"),
-                (_, ImageState::Rejected) => format!("{alt} — ảnh bị từ chối"),
-                _ => alt,
-            };
+            let text = if img.state == ImageState::Rejected { format!("{alt} — ảnh bị từ chối") } else { alt };
             let muted = Palette::get(ui).muted_fg;
             ui.horizontal(|ui| {
                 icons::show(ui, Icon::Image, 16.0, muted);
@@ -1365,43 +1354,52 @@ mod tests {
     #[test]
     fn invoice_cards_show_one_trust_pill_per_signature_present() {
         use vietmail_engine::{EInvoiceCertificateChecks, EInvoiceCertificateStatus as S};
-        let signed = vietmail_core_types::EInvoiceSignatures { seller_signed: true, tax_authority_signed: true, well_formed: true };
-        let both = invoice(signed, Some(EInvoiceCertificateChecks { seller: check(S::Valid), tax_authority: check(S::Valid) }));
+        let signed = vietmail_core_types::EInvoiceSignatures {
+            seller_signed: true,
+            tax_authority_signed: true,
+            well_formed: true,
+        };
+        let both = invoice(
+            signed,
+            Some(EInvoiceCertificateChecks { seller: check(S::Valid), tax_authority: check(S::Valid) }),
+        );
         let rows = invoice_trust(&both);
-        assert_eq!(rows.iter().map(|r| r.pill.as_str()).collect::<Vec<_>>(), ["Chữ ký người bán: hợp lệ", "Chữ ký CQT: hợp lệ"]);
+        assert_eq!(
+            rows.iter().map(|r| r.pill.as_str()).collect::<Vec<_>>(),
+            ["Chữ ký người bán: hợp lệ", "Chữ ký CQT: hợp lệ"]
+        );
         assert_eq!(invoice_tone(true, &rows), Tone::Info);
 
-        let seller_only =
-            invoice(signed, Some(EInvoiceCertificateChecks { seller: check(S::Untrusted), tax_authority: check(S::Missing) }));
+        let seller_only = invoice(
+            signed,
+            Some(EInvoiceCertificateChecks { seller: check(S::Untrusted), tax_authority: check(S::Missing) }),
+        );
         let rows = invoice_trust(&seller_only);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].tone, Tone::Wait);
         assert_eq!(invoice_tone(true, &rows), Tone::Info);
 
-        let expired = invoice(signed, Some(EInvoiceCertificateChecks { seller: check(S::Expired), tax_authority: check(S::Valid) }));
+        let expired = invoice(
+            signed,
+            Some(EInvoiceCertificateChecks { seller: check(S::Expired), tax_authority: check(S::Valid) }),
+        );
         assert_eq!(invoice_tone(true, &invoice_trust(&expired)), Tone::Bad);
     }
 
     #[test]
     fn invoices_without_certificate_checks_never_claim_a_verified_chain() {
         let shape = |seller_signed, well_formed| {
-            let sigs = vietmail_core_types::EInvoiceSignatures { seller_signed, tax_authority_signed: false, well_formed };
+            let sigs =
+                vietmail_core_types::EInvoiceSignatures { seller_signed, tax_authority_signed: false, well_formed };
             invoice_trust(&invoice(sigs, None)).remove(0)
         };
-        assert_eq!((shape(true, true).tone, shape(true, true).pill.as_str()), (Tone::Wait, "Chữ ký người bán: chưa xác minh"));
+        assert_eq!(
+            (shape(true, true).tone, shape(true, true).pill.as_str()),
+            (Tone::Wait, "Chữ ký người bán: chưa xác minh")
+        );
         assert_eq!(shape(true, false).tone, Tone::Bad);
         assert_eq!(shape(false, true).pill, "Chữ ký người bán: không có");
         assert_eq!(invoice_tone(false, &[]), Tone::Bad);
-    }
-
-    #[test]
-    fn junk_never_offers_to_allow_a_senders_images() {
-        let junk = image_controls(true, false);
-        assert!(!junk.allow_sender);
-        assert!(junk.note.is_some_and(|n| n.contains("Thư rác")), "{junk:?}");
-        assert!(!image_controls(true, true).allow_sender);
-        assert_eq!(image_controls(false, false), ImageControls { allow_sender: true, note: None });
-        assert!(!image_controls(false, true).allow_sender, "decrypted mail never loads remote content");
     }
 
     #[test]
@@ -1423,8 +1421,8 @@ mod tests {
 
     #[test]
     fn the_pill_only_claims_what_was_checked() {
-        // Nothing found and nothing signed: no claim that the sender was verified.
-        assert_eq!(verification(&view()), (Tone::Ok, Icon::ShieldCheck, "Không có cảnh báo"));
+        // Nothing found and nothing signed: no pill at all.
+        assert_eq!(verification(&view()), None);
 
         let mut signed = view();
         signed.signatures.push(SignatureView {
@@ -1432,15 +1430,67 @@ mod tests {
             report: SignatureReport::new(SignatureStatus::Verified, true, SignatureCoverage::Whole),
             signer: Some("Trần Thị Bình".into()),
         });
-        assert_eq!(verification(&signed).2, "Người gửi đã xác thực");
+        assert_eq!(verification(&signed).map(|v| v.2), Some("Người gửi đã xác thực"));
 
         let mut external = signed.clone();
         external.warnings.push(PhishingWarning::ExternalSender { sender_domain: "gmail.com".into() });
-        assert_eq!(verification(&external), (Tone::Wait, Icon::Alert, "Người gửi bên ngoài"));
+        assert_eq!(verification(&external), Some((Tone::Wait, Icon::Alert, "Người gửi bên ngoài")));
 
         let mut failed = view();
         failed.auth_warnings.push(vietmail_core_types::AuthWarning::DmarcFail);
-        assert_eq!(verification(&failed), (Tone::Bad, Icon::ShieldAlert, "Cảnh báo bảo mật"));
+        assert_eq!(verification(&failed), Some((Tone::Bad, Icon::ShieldAlert, "Cảnh báo bảo mật")));
+    }
+
+    #[test]
+    fn only_suspicious_links_ask_before_opening() {
+        let clean = view();
+        assert_eq!(link_risk("https://example.com/a?b=1", Some(&clean), false), None);
+        assert_eq!(link_risk("mailto:an@x.vn", Some(&clean), true), None);
+
+        let mut tricked = view();
+        tricked.warnings.push(PhishingWarning::LinkDomainMismatch {
+            shown_domain: "paypal.com".into(),
+            actual_domain: "evil.example".into(),
+        });
+        assert_eq!(
+            link_risk("https://login.evil.example/x", Some(&tricked), false),
+            Some(LinkRisk { shown: Some("paypal.com".into()), actual: "login.evil.example".into() })
+        );
+        // Another, ordinary link of the same message opens straight away.
+        assert_eq!(link_risk("https://vietsoft.vn", Some(&tricked), false), None);
+
+        for odd in [
+            "http://192.168.1.1/x",
+            "https://xn--pypal-4ve.com/",
+            "javascript:alert(1)",
+            "https://paypal.com@evil.example/",
+            "file:///C:/a.exe",
+        ] {
+            assert!(link_risk(odd, Some(&clean), false).is_some(), "{odd}");
+        }
+        assert_eq!(link_risk("https://paypal.com@evil.example:8443/", None, false).unwrap().actual, "evil.example");
+        assert!(link_risk("https://example.com", Some(&clean), true).is_some(), "anything in Thư rác asks");
+    }
+
+    #[test]
+    fn junk_reason_names_the_first_real_finding() {
+        assert_eq!(junk_reason(&view()), "Bộ lọc thư rác đã đánh dấu thư này.");
+        let mut v = view();
+        v.warnings.push(PhishingWarning::ExternalSender { sender_domain: "gmail.com".into() });
+        assert_eq!(junk_reason(&v), "Bộ lọc thư rác đã đánh dấu thư này.");
+        v.auth_warnings.push(vietmail_core_types::AuthWarning::DmarcFail);
+        assert!(junk_reason(&v).contains("DMARC"));
+        v.warnings.push(PhishingWarning::LinkDomainMismatch {
+            shown_domain: "paypal.com".into(),
+            actual_domain: "evil.example".into(),
+        });
+        assert!(junk_reason(&v).contains("evil.example"));
+    }
+
+    #[test]
+    fn the_bar_names_its_reply_buttons_only_when_there_is_room() {
+        assert!(bar_labels(720.0));
+        assert!(!bar_labels(420.0));
     }
 
     #[test]
@@ -1472,10 +1522,21 @@ mod tests {
             report: SignatureReport::new(SignatureStatus::Verified, true, SignatureCoverage::Whole),
             signer: Some("Trần Thị Bình".into()),
         });
+        // Outside the organisation is no risk: only the signature is left, and it is good.
         let band = SecurityBand::of(&v);
-        assert_eq!(band.level, BandLevel::Caution);
-        assert_eq!(band.lines.len(), 2);
-        assert!(band.lines[1].1.contains("hợp lệ"), "{band:?}");
+        assert_eq!(band.level, BandLevel::Trusted);
+        assert_eq!(band.lines.len(), 1);
+        assert!(band.lines[0].1.contains("hợp lệ"), "{band:?}");
+
+        let mut only_external = view();
+        only_external.warnings.push(PhishingWarning::ExternalSender { sender_domain: "gmail.com".into() });
+        assert!(SecurityBand::of(&only_external).lines.is_empty());
+
+        let mut file = view();
+        file.attachments.push(vietmail_core_types::SafeFileName::sanitize("hoa-don.pdf.exe"));
+        let band = SecurityBand::of(&file);
+        assert_eq!(band.level, BandLevel::Danger);
+        assert!(band.lines[0].1.contains("hoa-don.pdf.exe"), "{band:?}");
 
         v.signatures[0].report = SignatureReport::new(SignatureStatus::Tampered, true, SignatureCoverage::Whole);
         let band = SecurityBand::of(&v);

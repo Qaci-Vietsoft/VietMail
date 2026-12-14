@@ -2,16 +2,14 @@
 //! speaks codes; only the frontend chooses words.
 
 use vietmail_core_types::{
-    AttachmentBlockReason, AuthWarning, CalendarTime, CryptoAlgorithm, ErrorCode, IoKind, KeyTokenIssue, PhishingWarning, PlatformService,
-    RecipientKeyProblem, RequiredCapability, SignatureCoverage, SignatureReport, SignatureStatus, UnverifiableReason, UtcTimestamp,
+    AttachmentBlockReason, AuthWarning, CalendarTime, CryptoAlgorithm, ErrorCode, IoKind, KeyTokenIssue,
+    PhishingWarning, PlatformService, RecipientKeyProblem, RequiredCapability, SignatureCoverage, SignatureReport,
+    SignatureStatus, UnverifiableReason, UtcTimestamp,
 };
 use vietmail_engine::CalendarSync;
 
 /// Vietnam has one time zone without daylight saving (UTC+7). The demo shows every date in it.
 pub const ICT_OFFSET_MINUTES: i64 = 7 * 60;
-
-/// Why the blocked-images banner of a message in Thư rác offers no way to show them.
-pub const JUNK_IMAGES_BLOCKED: &str = "Thư trong Thư rác luôn bị chặn ảnh để đảm bảo an toàn; chuyển thư ra khỏi Thư rác nếu bạn tin người gửi.";
 
 /// The toast after "In ngay": Windows opened the print page; the user picks the printer there.
 pub const PRINT_HANDED_OVER: &str = "Đã mở bản in bằng Windows: chọn máy in và bấm In trong cửa sổ vừa mở.";
@@ -24,7 +22,9 @@ pub fn rsvp_queued(calendar: &CalendarSync) -> (String, bool) {
     match calendar {
         CalendarSync::Synced => (format!("{QUEUED}; đã cập nhật VietCalendar."), false),
         CalendarSync::Missing => (format!("{QUEUED}. Máy chưa có VietCalendar nên lịch chưa được cập nhật."), false),
-        CalendarSync::Failed { error } => (format!("{QUEUED}, nhưng VietCalendar báo lỗi: {}", self::error(error)), true),
+        CalendarSync::Failed { error } => {
+            (format!("{QUEUED}, nhưng VietCalendar báo lỗi: {}", self::error(error)), true)
+        }
     }
 }
 
@@ -83,7 +83,8 @@ pub fn amount(text: &str) -> String {
     let text = text.trim();
     let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
     let (sign, digits) = whole.strip_prefix('-').map_or(("", whole), |d| ("-", d));
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) || !fraction.bytes().all(|b| b.is_ascii_digit())
+    {
         return text.to_owned();
     }
     let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
@@ -127,21 +128,30 @@ pub fn parse_local_time(text: &str) -> Option<UtcTimestamp> {
 
 /// A signature in words, with how reassuring it is.
 #[must_use]
-pub fn signature(protocol: vietmail_engine::SecureProtocol, report: &SignatureReport, signer: Option<&str>) -> (crate::reading::BandLevel, String) {
+pub fn signature(
+    protocol: vietmail_engine::SecureProtocol,
+    report: &SignatureReport,
+    signer: Option<&str>,
+) -> (crate::reading::BandLevel, String) {
     use crate::reading::BandLevel;
     let kind = match protocol {
         vietmail_engine::SecureProtocol::Smime => "S/MIME",
         vietmail_engine::SecureProtocol::OpenPgp => "OpenPGP",
     };
     let who = signer.map(|s| format!(" của {s}")).unwrap_or_default();
-    let partial = if report.coverage == SignatureCoverage::Partial { " (chỉ một phần thư được ký)" } else { "" };
-    let revocation = if report.revocation_checked { "" } else { "; chưa kiểm tra thu hồi chứng thư (ngoại tuyến)" };
+    let partial =
+        if report.coverage == SignatureCoverage::Partial { " (chỉ một phần thư được ký)" } else { "" };
+    let revocation =
+        if report.revocation_checked { "" } else { "; chưa kiểm tra thu hồi chứng thư (ngoại tuyến)" };
     match report.status {
         SignatureStatus::Verified => (BandLevel::Trusted, format!("Chữ ký số {kind}{who} hợp lệ{revocation}.")),
-        SignatureStatus::ValidUntrustedSigner => {
-            (BandLevel::Caution, format!("Chữ ký số {kind}{who} còn nguyên vẹn nhưng người ký chưa được tin cậy{partial}."))
+        SignatureStatus::ValidUntrustedSigner => (
+            BandLevel::Caution,
+            format!("Chữ ký số {kind}{who} còn nguyên vẹn nhưng người ký chưa được tin cậy{partial}."),
+        ),
+        SignatureStatus::Tampered => {
+            (BandLevel::Danger, format!("Chữ ký số {kind}{who} không khớp: nội dung đã bị sửa sau khi ký."))
         }
-        SignatureStatus::Tampered => (BandLevel::Danger, format!("Chữ ký số {kind}{who} không khớp: nội dung đã bị sửa sau khi ký.")),
         SignatureStatus::Unverifiable { reason } => {
             let why = match reason {
                 UnverifiableReason::WeakAlgorithm => "thuật toán yếu",
@@ -214,7 +224,7 @@ pub fn error(e: &ErrorCode) -> String {
             "Máy chưa có VietCalendar.".into()
         }
         ErrorCode::CapabilityMissing { capability: vietmail_core_types::RequiredCapability::AiAssistant } => {
-            "Chưa bật Trợ lý AI: chọn nhà cung cấp trong Cài đặt › Trợ lý AI.".into()
+            ai::NOT_SET_UP.into()
         }
         ErrorCode::CapabilityMissing { capability: vietmail_core_types::RequiredCapability::PrintService } => {
             "Chưa có dịch vụ in hệ thống trong phiên này: dùng \"Xuất bản in (HTML)\" rồi in từ trình duyệt.".into()
@@ -262,17 +272,26 @@ pub fn error(e: &ErrorCode) -> String {
         ErrorCode::StorageCorrupted => "Dữ liệu trên máy bị hỏng ở một mục: VietMail bỏ qua mục đó để bảo vệ phần còn lại.".into(),
         ErrorCode::CapabilityMissing { capability } => format!("Máy này chưa có {}.", self::capability(capability)),
         ErrorCode::EncryptedContentBlockedForCloudAi => {
-            "Thư (hoặc hội thoại) đã mã hóa S/MIME / OpenPGP: VietMail không gửi nội dung này tới AI đám mây. Dùng mô hình chạy trên máy (Ollama, LM Studio) nếu cần.".into()
+            "Thư (hoặc hội thoại) đã mã hóa S/MIME / OpenPGP: VietMail không gửi nội dung này tới AI.".into()
         }
-        ErrorCode::InvalidInput { field: vietmail_core_types::InputField::AiEndpoint } => {
-            "Địa chỉ AI không hợp lệ: nhà cung cấp đám mây phải dùng https://, mô hình cục bộ chỉ chạy trên 127.0.0.1 / ::1 / localhost.".into()
-        }
-        ErrorCode::InvalidInput { field: vietmail_core_types::InputField::AiApiKey } => {
-            "API key bị thiếu hoặc bị nhà cung cấp AI từ chối.".into()
-        }
+        // Only the official endpoints: an old profile's local model or other address is refused.
+        ErrorCode::InvalidInput { field: vietmail_core_types::InputField::AiEndpoint } => ai::OFFICIAL_ONLY.into(),
+        ErrorCode::InvalidInput { field: vietmail_core_types::InputField::AiApiKey } => ai::KEY_REJECTED.into(),
+        ErrorCode::InvalidInput { field: vietmail_core_types::InputField::AiModel } => ai::MODEL_INVALID.into(),
         ErrorCode::ServerTemporarilyUnavailable { protocol: vietmail_core_types::Protocol::AiProvider } => {
             "Nhà cung cấp AI đang bận hoặc hết hạn mức: thử lại sau.".into()
         }
+        ErrorCode::ServerTemporarilyUnavailable { .. } => {
+            "Máy chủ tạm thời không phản hồi. VietMail sẽ tự thử lại.".into()
+        }
+        ErrorCode::ServerRejected { protocol: vietmail_core_types::Protocol::Smtp } => {
+            "Máy chủ từ chối gửi thư: kiểm tra lại địa chỉ người nhận rồi thử lại.".into()
+        }
+        ErrorCode::ServerRejected { protocol: vietmail_core_types::Protocol::AiProvider } => {
+            "Nhà cung cấp AI từ chối yêu cầu: kiểm tra lại khóa hoặc mô hình trong Cài đặt › Trợ lý AI.".into()
+        }
+        ErrorCode::ServerRejected { .. } => "Máy chủ từ chối yêu cầu. Kiểm tra lại thông tin rồi thử lại.".into(),
+        ErrorCode::ProtocolViolation { .. } => "Máy chủ phản hồi không đúng định dạng. Thử lại sau.".into(),
         ErrorCode::PermissionDenied { .. } => "Bạn không có quyền thao tác trong thư mục này.".into(),
         ErrorCode::SystemFolderProtected { .. } => "Không thể xóa thư mục hệ thống.".into(),
         ErrorCode::DangerousAttachmentBlocked { reason } => format!("Đã chặn tệp nguy hiểm: {}.", block_reason(reason)),
@@ -280,11 +299,64 @@ pub fn error(e: &ErrorCode) -> String {
         ErrorCode::PossibleMissingAttachment { matched_phrase } => {
             format!("Thư nhắc tới tệp đính kèm (\"{matched_phrase}\") nhưng chưa có tệp nào.")
         }
-        ErrorCode::InvalidInput { field } => format!("Dữ liệu chưa hợp lệ: {}.", code(field)),
-        ErrorCode::LimitExceeded { limit } => format!("Vượt giới hạn: {}.", code(limit)),
-        ErrorCode::EngineShutDown => "Engine đã dừng.".into(),
-        other => format!("Lỗi: {}", code(other)),
+        ErrorCode::InvalidInput { field: vietmail_core_types::InputField::Draft } => {
+            "Thư cần ít nhất một người nhận hợp lệ.".into()
+        }
+        ErrorCode::InvalidInput { field: vietmail_core_types::InputField::Address } => {
+            "Địa chỉ email chưa đúng định dạng.".into()
+        }
+        ErrorCode::InvalidInput { field: vietmail_core_types::InputField::Schedule } => {
+            "Thời điểm hẹn gửi phải ở trong tương lai.".into()
+        }
+        ErrorCode::InvalidInput { .. } => "Dữ liệu nhập chưa hợp lệ. Kiểm tra lại rồi thử lại.".into(),
+        ErrorCode::LimitExceeded { limit: vietmail_core_types::LimitKind::MessageSize } => {
+            "Thư vượt quá dung lượng cho phép của máy chủ.".into()
+        }
+        ErrorCode::LimitExceeded { limit: vietmail_core_types::LimitKind::AttachmentSize } => {
+            "Tệp đính kèm vượt quá dung lượng cho phép.".into()
+        }
+        ErrorCode::LimitExceeded { .. } => "Dữ liệu vượt quá giới hạn cho phép.".into(),
+        ErrorCode::NotFound { entity: vietmail_core_types::EntityKind::OutboxItem } => {
+            "Không tìm thấy thư trong Hộp thư đi (có thể đã được gửi).".into()
+        }
+        ErrorCode::NotFound { entity: vietmail_core_types::EntityKind::Draft } => "Không tìm thấy bản nháp.".into(),
+        ErrorCode::NotFound { .. } => "Không tìm thấy mục được yêu cầu.".into(),
+        ErrorCode::InvalidTransition { .. } => "Không thể thực hiện thao tác này ở trạng thái hiện tại.".into(),
+        ErrorCode::EngineShutDown => "Ứng dụng đang đóng.".into(),
+        _ => "Đã xảy ra lỗi không mong muốn. Vui lòng thử lại.".into(),
     }
+}
+
+/// Plain Vietnamese wording for a send failure that needs user action (never raw wire codes).
+#[must_use]
+pub fn send_error(e: &ErrorCode) -> String {
+    match e {
+        ErrorCode::ServerRejected { .. } => {
+            "Không gửi được thư: máy chủ từ chối (kiểm tra lại địa chỉ người nhận).".into()
+        }
+        ErrorCode::AuthRequired { .. } => {
+            "Không gửi được thư: phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.".into()
+        }
+        ErrorCode::SmtpAuthDisabledByTenant => {
+            "Không gửi được thư: tổ chức đã tắt đăng nhập SMTP cho tài khoản này.".into()
+        }
+        ErrorCode::LimitExceeded { limit: vietmail_core_types::LimitKind::MessageSize } => {
+            "Không gửi được thư: thư vượt quá dung lượng cho phép của máy chủ.".into()
+        }
+        ErrorCode::TlsHandshakeFailed { .. } => {
+            "Không gửi được thư: kết nối bảo mật tới máy chủ bị lỗi.".into()
+        }
+        ErrorCode::StarttlsRefused => {
+            "Không gửi được thư: máy chủ không hỗ trợ kết nối bảo mật.".into()
+        }
+        other => format!("Không gửi được thư: {}", error(other)),
+    }
+}
+
+/// Short technical identifier for an error, shown only when the user opens "Chi tiết".
+#[must_use]
+pub fn error_detail(e: &ErrorCode) -> String {
+    e.to_string()
 }
 
 /// An operating-system service that failed, with what still works and what to do next.
@@ -397,13 +469,127 @@ pub const fn oauth_failure(reason: vietmail_core_types::OAuthFailure) -> &'stati
     }
 }
 
+/// The AI assistant: one provider per mail account (Gemini linked first, an official API key as
+/// the fallback), and nothing sent until the user confirms.
+pub mod ai {
+    pub const NOT_SET_UP: &str = "Tài khoản này chưa có Trợ lý AI: mở Cài đặt › Trợ lý AI để liên kết Google Gemini \
+         hoặc nhập API key.";
+    pub const OFF: &str = "Chưa có nhà cung cấp AI cho tài khoản này. VietMail không gửi nội dung thư tới AI nào \
+         cho tới khi bạn thiết lập, và mỗi lần chỉ gửi sau khi bạn xác nhận.";
+    pub const ONE_PER_ACCOUNT: &str =
+        "Mỗi tài khoản thư dùng một nhà cung cấp AI: thiết lập mới sẽ thay thế thiết lập đang dùng.";
+    pub const LEGACY: &str = "Cấu hình AI từ phiên bản cũ (mô hình chạy trên máy hoặc địa chỉ khác địa chỉ chính thức) \
+         không được dùng. Xóa nó rồi liên kết Gemini hoặc nhập API key.";
+    pub const CLEAR_LEGACY: &str = "Xóa cấu hình cũ";
+    pub const INCOMPLETE: &str = "đã được chọn nhưng chưa dùng được (đang tắt hoặc thiếu thông tin đăng nhập): liên kết lại hoặc nhập khóa bên dưới.";
+    pub const READ_FAILED: &str = "Không đọc được cài đặt AI: các thao tác AI đang ẩn.";
+    pub const LINK_TITLE: &str = "Liên kết Google Gemini (khuyến nghị)";
+    pub const LINK: &str = "Google sẽ hỏi quyền Google Cloud (cloud-platform) và generative-language.retriever. \
+         Quyền Google Cloud rộng hơn quyền gọi Gemini. VietMail chỉ dùng các quyền này cho Gemini và không xin quyền Gmail. \
+         Lượt kiểm tra mô hình không chứa thư và có thể tính phí vào dự án Google Cloud. \
+         Hạn mức gói Gemini cá nhân không áp dụng. Gỡ liên kết sẽ xóa thông tin đăng nhập AI trên máy.";
+    pub const LINK_BUTTON: &str = "Liên kết với Google";
+    pub const LINK_NOT_PACKAGED: &str = "Bản VietMail này chưa kèm cấu hình liên kết Gemini (OAuth): dùng API key bên \
+         dưới, hoặc cài bản phát hành có liên kết Gemini.";
+    pub const LINK_WAITING: &str = "Đang chờ bạn đăng nhập Google trong trình duyệt…";
+    pub const LINK_FINISHING: &str = "Google đã trả lời: đang lưu liên kết…";
+    pub const LINKED: &str = "Đã liên kết Google Gemini cho tài khoản này.";
+    pub const KEY_TITLE: &str = "Dùng API key (dự phòng)";
+    pub const KEY_NOTE: &str = "Chỉ dùng địa chỉ chính thức của nhà cung cấp, không dùng máy chủ khác hay mô hình chạy \
+         trên máy. Khóa được lưu trong Windows Credential Manager và không bao giờ hiện lại.";
+    pub const GEMINI_KEY: &str = "API key lấy từ Google AI Studio; phí và hạn mức tính theo dự án Google của bạn.";
+    pub const OPENAI_LIMIT: &str = "Đăng nhập bằng tài khoản ChatGPT cần quyền đối tác của OpenAI mà VietMail chưa có, \
+         nên chỉ dùng được API key của OpenAI Platform (tính phí theo tài khoản API, không dùng gói ChatGPT).";
+    pub const CLAUDE_LIMIT: &str = "Liên kết tài khoản Claude cần máy chủ thanh toán liên kết (Linked billing) mà \
+         VietMail chưa có, nên chỉ dùng được API key từ Claude Console (tính phí API, không dùng gói Claude Pro/Max).";
+    pub const KEY_STORED: &str = "API key: •••••••• (đã lưu trong Windows Credential Manager)";
+    pub const KEY_HINT: &str = "Dán API key";
+    pub const KEY_KEEP_HINT: &str = "Để trống để giữ khóa đã lưu";
+    pub const KEY_MISSING: &str = "Nhập API key của nhà cung cấp đã chọn.";
+    pub const MODEL_MISSING: &str = "Nhập tên mô hình.";
+    pub const SAVE_KEY: &str = "Lưu khóa";
+    pub const SAVED: &str = "Đã lưu nhà cung cấp AI cho tài khoản này.";
+    pub const DISCONNECT: &str = "Ngắt kết nối";
+    pub const DISCONNECT_CONFIRM: &str =
+        "Bấm lần nữa để ngắt: VietMail xóa cấu hình và khóa (hoặc liên kết) AI của tài khoản này.";
+    pub const CLEARED: &str = "Đã ngắt Trợ lý AI của tài khoản này.";
+    pub const OFFICIAL_ONLY: &str = "Trợ lý AI chỉ dùng địa chỉ chính thức của Gemini, OpenAI, Claude hoặc DeepSeek: cấu hình cũ \
+         (máy chủ khác, mô hình trên máy) không được dùng.";
+    pub const KEY_REJECTED: &str = "API key bị thiếu hoặc không hợp lệ: nhập lại khóa trong Cài đặt › Trợ lý AI.";
+    pub const MODEL_INVALID: &str = "Tên mô hình không hợp lệ (chỉ chữ, số và . _ - : /).";
+    pub const CONFIRM_TITLE: &str = "Gửi nội dung thư tới AI?";
+    pub const CONFIRM_NOTE: &str = "Chỉ gửi khi bạn bấm \"Gửi\". Thư mã hóa S/MIME / OpenPGP không bao giờ được gửi. \
+         Kết quả chỉ hiện ở đây; VietMail không tự gửi thư nào.";
+    pub const STALE: &str = "Tài khoản hoặc nhà cung cấp AI vừa thay đổi: kết quả cũ bị bỏ, hãy chọn lại thao tác.";
+    pub const ANSWER_INVALID: &str = "Nhà cung cấp AI trả lời không hợp lệ.";
+    pub const NO_SUGGESTION: &str = "AI không đưa ra gợi ý nào cho thư này.";
+    pub const CHECK: &str = "Do AI tạo: kiểm tra lại trước khi dùng. VietMail không tự gửi gì.";
+}
+
+/// The compose window: keeping the user's edits while a draft is saved, sent or replaced.
+pub mod compose {
+    pub const SAVED: &str = "Đã lưu bản nháp.";
+    pub const SAVING_BEFORE_CLOSE: &str = "Đang lưu bản nháp trước khi đóng…";
+    pub const WAIT: &str = "Thư đang soạn đang được lưu hoặc gửi: chờ xong rồi mở thư khác.";
+    pub const NOT_FOUND: &str = "Không tìm thấy bản nháp này trên máy (có thể đã soạn trên thiết bị khác).";
+    pub const IN_OUTBOX: &str = "Thư này đang trong Hộp thư đi: bấm Hoàn tác ở đó để sửa tiếp.";
+    pub const EDIT: &str = "Sửa bản nháp";
+    pub const DRAFT_NOTE: &str = "Đây là bản nháp chưa gửi.";
+
+    /// A file whose upload finished after its draft was closed or replaced.
+    #[must_use]
+    pub fn attachment_dropped(filename: &str) -> String {
+        format!("Chưa đính kèm {filename}: thư nháp đã đóng trước khi tải tệp xong.")
+    }
+}
+
 /// The 1-click "Đăng nhập bằng Google" block of the add-account dialog.
 pub mod google {
     use vietmail_core_types::{ErrorCode, InputField};
 
-    pub const SIGN_IN: &str = "Đăng nhập bằng Google";
+    pub const SIGN_IN: &str = "Đăng nhập với Google";
     pub const READY: &str = "Mở trang đăng nhập của Google trên trình duyệt. VietMail tự nhận địa chỉ Gmail và \
          cấu hình IMAP/SMTP (XOAUTH2); mật khẩu không đi qua VietMail.";
+    pub const RETRY: &str = "Thử lại";
+    pub const WELCOME: &str = "Đăng nhập Gmail để đọc và gửi thư ngay. Bạn chọn tài khoản và cấp quyền trên \
+         trang của Google; VietMail không hỏi mật khẩu.";
+    pub const WAITING: &str = "Đang chờ bạn đăng nhập trên trình duyệt…";
+    /// Google answered; the host is storing the grant and attaching the account.
+    pub const FINISHING: &str = "Google đã xác nhận. VietMail đang hoàn tất đăng nhập…";
+    /// "Hủy" or a new try while the sign-in is being committed.
+    pub const FINISHING_WAIT: &str = "Đăng nhập đang được hoàn tất nên không hủy được lúc này. Vui lòng chờ \
+         trong giây lát.";
+    pub const DEMO: &str = "Xem thử hộp thư mẫu";
+    pub const DEMO_HINT: &str = "Hộp thư ngoại tuyến có sẵn thư mẫu; không kết nối máy chủ nào.";
+    pub const OTHER_ACCOUNT: &str = "Tài khoản khác…";
+    pub const RECONNECT: &str = "Đăng nhập lại với Google";
+    pub const RECONNECT_HINT: &str = "Google cần bạn đăng nhập lại để tiếp tục đồng bộ. Thư và thư nháp vẫn giữ \
+         nguyên.";
+    /// No Google client was shipped with this build: a packaging fault, never a set-up step for
+    /// the user.
+    pub const NOT_PACKAGED: &str = "Bản VietMail này thiếu cấu hình đăng nhập Google (lỗi đóng gói). Hãy báo bên \
+         phát hành VietMail; trong lúc chờ, bạn vẫn có thể xem thử hộp thư mẫu hoặc thêm tài khoản khác.";
+
+    /// The progress line while an account just signed in syncs for the first time.
+    #[must_use]
+    pub fn syncing(address: &str) -> String {
+        format!("Đang đồng bộ {address}… Thư mới hiện dần trong Hộp thư đến.")
+    }
+
+    /// The first sync of an account just signed in finished.
+    #[must_use]
+    pub fn synced(address: &str, new_messages: u32) -> String {
+        match new_messages {
+            0 => format!("Đã đồng bộ {address}."),
+            n => format!("Đã đồng bộ {address}: {n} thư mới."),
+        }
+    }
+
+    /// "Hết hạn sau m:ss" for the browser wait.
+    #[must_use]
+    pub fn countdown(seconds_left: u64) -> String {
+        format!("Cửa sổ này vẫn dùng được. Hết hạn sau {}:{:02}.", seconds_left / 60, seconds_left % 60)
+    }
     pub const MISSING: &str = "Chưa có ứng dụng Google OAuth. Trong Google Cloud Console › APIs & Services › \
          Credentials, tạo OAuth client ID loại \"Desktop app\", tải tệp client_secret_….json rồi nhập vào đây.";
     pub const IMPORT: &str = "Nhập tệp Google OAuth JSON…";
@@ -452,16 +638,15 @@ pub fn invoice_certificate(
 ) -> Option<(crate::theme::Tone, String, String)> {
     use crate::theme::Tone;
     use vietmail_engine::EInvoiceCertificateStatus as Status;
-    let who = check
-        .signer
-        .as_ref()
-        .map(|c| format!("{} ", common_name(&c.subject)))
-        .unwrap_or_default();
+    let who = check.signer.as_ref().map(|c| format!("{} ", common_name(&c.subject))).unwrap_or_default();
     let until = check.signer.as_ref().map(|c| date_time(c.not_after)).map(|d| format!(" (hiệu lực đến {d})"));
     let (tone, state, detail) = match check.status {
         Status::Valid => {
-            let revocation =
-                if check.revocation_checked { "" } else { " Chưa kiểm tra thu hồi chứng thư (ngoại tuyến)." };
+            let revocation = if check.revocation_checked {
+                ""
+            } else {
+                " Chưa kiểm tra thu hồi chứng thư (ngoại tuyến)."
+            };
             (
                 Tone::Ok,
                 "hợp lệ",
@@ -535,7 +720,9 @@ pub fn feco_error(e: &vietmail_host::feco::FecoError) -> String {
     match e {
         FecoError::Config { var } => format!("V-Launcher truyền thiếu hoặc sai cấu hình ({var})."),
         FecoError::ConsentRequired => "Cần đồng ý cấp quyền cho VietMail trong V-Launcher.".into(),
-        FecoError::InvalidCode => "Mã khởi chạy của V-Launcher đã hết hạn hoặc đã được dùng: mở lại VietMail từ V-Launcher.".into(),
+        FecoError::InvalidCode => {
+            "Mã khởi chạy của V-Launcher đã hết hạn hoặc đã được dùng: mở lại VietMail từ V-Launcher.".into()
+        }
         FecoError::Network(e) => error(e),
         FecoError::Rejected { status } => format!("Máy chủ V-Eco từ chối đăng nhập (HTTP {status})."),
         FecoError::InvalidResponse => "Máy chủ V-Eco trả lời không hợp lệ.".into(),
@@ -550,6 +737,24 @@ fn code<V: serde::Serialize>(v: &V) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ai_errors_point_to_the_ai_settings_and_never_to_a_local_model() {
+        use vietmail_core_types::{InputField, RequiredCapability};
+        let missing = error(&ErrorCode::CapabilityMissing { capability: RequiredCapability::AiAssistant });
+        assert_eq!(missing, ai::NOT_SET_UP);
+        assert!(missing.contains("Cài đặt › Trợ lý AI"));
+        assert_eq!(error(&ErrorCode::InvalidInput { field: InputField::AiEndpoint }), ai::OFFICIAL_ONLY);
+        assert!(ai::OFFICIAL_ONLY.contains("DeepSeek"), "OFFICIAL_ONLY names DeepSeek");
+        assert_eq!(error(&ErrorCode::InvalidInput { field: InputField::AiApiKey }), ai::KEY_REJECTED);
+        assert_eq!(error(&ErrorCode::InvalidInput { field: InputField::AiModel }), ai::MODEL_INVALID);
+        let encrypted = error(&ErrorCode::EncryptedContentBlockedForCloudAi);
+        for text in [missing, encrypted, ai::OFFICIAL_ONLY.to_owned(), ai::LEGACY.to_owned()] {
+            for offered in ["Ollama", "LM Studio", "localhost", "127.0.0.1"] {
+                assert!(!text.contains(offered), "{offered:?} in {text}");
+            }
+        }
+    }
 
     #[test]
     fn dates_are_shown_in_vietnam_time() {
@@ -595,11 +800,17 @@ mod tests {
         assert!(chain.contains("trust-anchors") && chain.contains("NEAC"), "{chain}");
         let print = error(&ErrorCode::PlatformFailure { service: PlatformService::Printing });
         assert!(print.contains("Xuất bản in (HTML)"), "{print}");
-        for issue in [KeyTokenIssue::DeviceUnavailable, KeyTokenIssue::PinRequired, KeyTokenIssue::PinRejected, KeyTokenIssue::Cancelled] {
+        for issue in [
+            KeyTokenIssue::DeviceUnavailable,
+            KeyTokenIssue::PinRequired,
+            KeyTokenIssue::PinRejected,
+            KeyTokenIssue::Cancelled,
+        ] {
             let text = error(&ErrorCode::CryptoToken { issue });
             assert!(text.contains("token") || text.contains("PIN"), "{text}");
         }
-        let missing = ErrorCode::CryptoRecipientKey { address: "binh@vietsoft.vn".into(), problem: RecipientKeyProblem::Missing };
+        let missing =
+            ErrorCode::CryptoRecipientKey { address: "binh@vietsoft.vn".into(), problem: RecipientKeyProblem::Missing };
         assert!(error(&missing).contains("binh@vietsoft.vn"));
         // Every platform service and every new crypto code is worded: no wire code leaks out.
         let services = [
@@ -635,13 +846,18 @@ mod tests {
 
     #[test]
     fn an_answered_invitation_is_queued_not_sent() {
-        for calendar in [CalendarSync::Synced, CalendarSync::Missing, CalendarSync::Failed { error: ErrorCode::NetworkUnavailable }] {
+        for calendar in
+            [CalendarSync::Synced, CalendarSync::Missing, CalendarSync::Failed { error: ErrorCode::NetworkUnavailable }]
+        {
             let (text, _) = rsvp_queued(&calendar);
             assert!(text.starts_with("Đã xếp hàng phản hồi"), "{text}");
             assert!(!text.contains("Đã gửi"), "{text}");
         }
         assert!(rsvp_queued(&CalendarSync::Missing).0.contains("chưa có VietCalendar"));
-        assert!(rsvp_queued(&CalendarSync::Failed { error: ErrorCode::NetworkUnavailable }).1, "a calendar failure is an error toast");
+        assert!(
+            rsvp_queued(&CalendarSync::Failed { error: ErrorCode::NetworkUnavailable }).1,
+            "a calendar failure is an error toast"
+        );
     }
 
     #[test]
@@ -676,7 +892,10 @@ mod tests {
         assert_eq!(event_span(&day, None), "10/12/2026 (cả ngày)");
     }
 
-    fn cert_check(status: vietmail_engine::EInvoiceCertificateStatus, revocation_checked: bool) -> vietmail_engine::EInvoiceCertificateCheck {
+    fn cert_check(
+        status: vietmail_engine::EInvoiceCertificateStatus,
+        revocation_checked: bool,
+    ) -> vietmail_engine::EInvoiceCertificateCheck {
         vietmail_engine::EInvoiceCertificateCheck {
             status,
             signer: Some(vietmail_ports::CertMetadata {
@@ -694,7 +913,8 @@ mod tests {
     fn invoice_certificates_name_the_signer_and_every_trust_state() {
         use crate::theme::Tone;
         use vietmail_engine::EInvoiceCertificateStatus as S;
-        let seller = |status, checked| invoice_certificate(InvoiceSigner::Seller, &cert_check(status, checked)).unwrap();
+        let seller =
+            |status, checked| invoice_certificate(InvoiceSigner::Seller, &cert_check(status, checked)).unwrap();
 
         let (tone, pill, detail) = seller(S::Valid, true);
         assert_eq!((tone, pill.as_str()), (Tone::Ok, "Chữ ký người bán: hợp lệ"));
@@ -726,7 +946,8 @@ mod tests {
         assert_eq!(cqt(S::Valid).map(|(t, p, _)| (t, p)), Some((Tone::Ok, "Chữ ký CQT: hợp lệ".to_owned())));
         assert_eq!(cqt(S::Untrusted).map(|(t, _, _)| t), Some(Tone::Wait));
 
-        let anonymous = vietmail_engine::EInvoiceCertificateCheck { status: S::Malformed, signer: None, revocation_checked: false };
+        let anonymous =
+            vietmail_engine::EInvoiceCertificateCheck { status: S::Malformed, signer: None, revocation_checked: false };
         let (_, _, detail) = invoice_certificate(InvoiceSigner::Seller, &anonymous).unwrap();
         assert!(!detail.contains("  "), "no double space without a signer: {detail}");
     }
@@ -746,10 +967,41 @@ mod tests {
         assert!(feco_error(&FecoError::InvalidCode).contains("V-Launcher"));
         assert!(feco_error(&FecoError::Rejected { status: 403 }).contains("HTTP 403"));
         assert!(feco_error(&FecoError::Config { var: "FECO_CLIENT_ID" }).contains("FECO_CLIENT_ID"));
-        assert_eq!(feco_error(&FecoError::Network(ErrorCode::NetworkUnavailable)), error(&ErrorCode::NetworkUnavailable));
-        for reason in [OAuthFailure::StateMismatch, OAuthFailure::AccessDenied, OAuthFailure::InvalidResponse, OAuthFailure::TimedOut] {
+        assert_eq!(
+            feco_error(&FecoError::Network(ErrorCode::NetworkUnavailable)),
+            error(&ErrorCode::NetworkUnavailable)
+        );
+        for reason in [
+            OAuthFailure::StateMismatch,
+            OAuthFailure::AccessDenied,
+            OAuthFailure::InvalidResponse,
+            OAuthFailure::TimedOut,
+        ] {
             assert_eq!(error(&ErrorCode::OAuthFailed { reason }), oauth_failure(reason));
         }
         assert!(oauth_failure(OAuthFailure::TimedOut).contains("5 phút"));
+    }
+
+    #[test]
+    fn send_and_general_errors_never_leak_raw_wire_codes() {
+        use vietmail_core_types::{AccountId, EntityKind, InputField, LimitKind, Protocol};
+        let cases = [
+            ErrorCode::ServerRejected { protocol: Protocol::Smtp },
+            ErrorCode::ServerTemporarilyUnavailable { protocol: Protocol::Smtp },
+            ErrorCode::AuthRequired { account: AccountId::new() },
+            ErrorCode::SmtpAuthDisabledByTenant,
+            ErrorCode::ProtocolViolation { protocol: Protocol::Imap },
+            ErrorCode::InvalidInput { field: InputField::Draft },
+            ErrorCode::InvalidInput { field: InputField::Address },
+            ErrorCode::InvalidInput { field: InputField::Schedule },
+            ErrorCode::LimitExceeded { limit: LimitKind::MessageSize },
+            ErrorCode::NotFound { entity: EntityKind::OutboxItem },
+            ErrorCode::InvalidTransition { from: "dispatching".into(), to: "removed".into() },
+        ];
+        for e in cases {
+            for text in [error(&e), send_error(&e)] {
+                assert!(!text.contains('{') && !text.contains('_'), "wire code leaked in {text:?} for {e:?}");
+            }
+        }
     }
 }

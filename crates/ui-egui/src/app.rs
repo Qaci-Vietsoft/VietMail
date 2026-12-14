@@ -14,23 +14,29 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
 use vietmail_core_types::{
-    AccountId, DraftId, ErrorCode, ForwardingAlert, ForwardingSource, Keyword, MailboxId, MailboxRole, MessageId,
-    OutboxItemId, OutboxState, UtcTimestamp,
+    AccountId, AccountRecord, DraftId, ErrorCode, ForwardingAlert, ForwardingSource, Keyword, MailboxId, MailboxRole,
+    MessageId, OutboxItemId, OutboxState, UtcTimestamp,
 };
 use vietmail_engine::{
-    AccountStatus, AccountView, AttachmentView, Command, CommandResult, DraftKind, MailboxView, MessageView, Query,
-    QueryResult, ReportKind, ReviewResolution, SendSchedule, SnoozedView, TemplateInfo, ThreadSort, ThreadView,
+    AccountStatus, AccountView, AttachmentView, Command, CommandResult, DomainEvent, DraftKind, MailboxView,
+    MessageView, Query, QueryResult, ReportKind, ReviewResolution, SendSchedule, SnoozedView, TemplateInfo, ThreadSort,
+    ThreadView,
 };
-use vietmail_host::Host;
+use vietmail_host::{Host, OAuthAttempt};
 use vietmail_ports::{BrowserLauncher, Clock, MessageRecord, OutboxItem, Page, RemoteMessage, SystemClock};
 
 use crate::account_form::{self, AccountForm, AuthMethod, FormAction, NewRequest};
+use crate::ai::{ActiveProvider, AiAction, AiIntent, AiOutcome, AiPanel, AiRequest, AiStatus, PanelAction};
 use crate::bridge::{Bridge, Done, Update};
 use crate::compose::{Compose, ComposeIntent, content_type_for};
 use crate::icons::{self, Icon};
+use crate::outbox::{
+    self, OutboxNotice, OutboxTracker, UNDO_SEND_SECONDS, UncertainAction, UncertainEffect, UncertainSendState,
+};
 use crate::prefs::{Prefs, Theme};
-use crate::reading::{self, AiPanel, MessageSummary, ReadContext, ReadIntent};
+use crate::reading::{self, MessageSummary, ReadContext, ReadIntent};
 use crate::settings::{Settings, SettingsIntent};
+use crate::sign_in::{self, Purpose, ReconnectAction, SignInState, WelcomeAction};
 use crate::texts;
 use crate::theme::{self, Palette, Tone};
 use crate::veco::{self, VecoState};
@@ -51,20 +57,37 @@ pub enum Tag {
     Threads(AccountId, MailboxId),
     /// The account's conversations carrying the label of this display name.
     LabelThreads(AccountId, String),
-    Records(AccountId, MailboxId),
-    /// One message's record (a label view spans folders whose records were not listed).
-    Record(AccountId),
+    /// A folder page of records, asked as fetch `u64` (see [`DesktopApp::next_fetch`]).
+    Records(AccountId, MailboxId, u64),
+    /// One message's record (a label view spans folders whose records were not listed), asked
+    /// as fetch `u64`.
+    Record(AccountId, u64),
     Read(MessageId),
-    Search(u64),
+    /// The active search (`revision`), asked as fetch `request`. Engine jobs run side by side,
+    /// so answers can arrive out of order: one older than the answer shown is dropped.
+    Search {
+        revision: u64,
+        request: u64,
+    },
     Outbox(AccountId),
     Drafts(AccountId),
     Templates,
     OpenDraft,
     Saved,
-    Sent,
+    Sent {
+        account: AccountId,
+        draft: DraftId,
+    },
+    ResolveReview {
+        account: AccountId,
+        item: OutboxItemId,
+        toast: String,
+    },
     Discarded,
+    /// A picked file stored for the draft that was open when it was picked.
     Attached {
         filename: String,
+        draft: DraftId,
     },
     Salutation,
     Spelling,
@@ -80,6 +103,15 @@ pub enum Tag {
         draft: DraftId,
     },
     AccountAdded,
+    /// A Google sign-in (adding or reconnecting a Gmail account); `attempt` tells a stale reply
+    /// (a cancelled or replaced try) from the one being waited for.
+    GoogleSignIn {
+        attempt: u64,
+    },
+    /// "Xem thử hộp thư mẫu" seeded: the accounts as they are now.
+    DemoSeeded,
+    /// The first sync of an account just signed in (or reconnected): ends its progress line.
+    FirstSync(AccountId),
     Print,
     ImmersiveReader(AccountId, MessageId),
     ReadAloud,
@@ -98,7 +130,13 @@ pub enum Tag {
     SettingsSaved {
         note: String,
     },
-    AccountRemoved,
+    /// "Ngắt kết nối hoặc gỡ tài khoản" of `account` (`address`) done; `purge`: its data on this
+    /// machine deleted too. Carried here, not read back from the window, which may have moved on.
+    AccountRemoved {
+        account: AccountId,
+        address: String,
+        purge: bool,
+    },
     /// The settled V-Launcher sign-in.
     Veco,
     LabelNames(AccountId),
@@ -117,8 +155,25 @@ pub enum Tag {
     Snoozed(AccountId),
     Forwarding(AccountId),
     QuickSteps(AccountId),
-    /// An AI assistant answer about a message.
-    Ai(MessageId),
+    /// An account's AI set-up; only the answer of the newest request (`revision`) counts.
+    AiSettings {
+        account: AccountId,
+        revision: u64,
+    },
+    /// Linking Google Gemini in the browser; `attempt` tells a cancelled or replaced try.
+    AiLink {
+        account: AccountId,
+        attempt: u64,
+    },
+    /// An API key saved or the provider cleared: the note to show when it worked.
+    AiSaved {
+        account: AccountId,
+        note: &'static str,
+    },
+    /// A confirmed AI action ([`AiPanel`] tells a stale request).
+    AiRun {
+        request: u64,
+    },
     /// Any other change: the toast to show when it worked.
     Changed {
         toast: String,
@@ -142,11 +197,80 @@ struct FolderDialog {
     name: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UndoTarget {
+    account: AccountId,
+    item: OutboxItemId,
+    draft: DraftId,
+}
+
+/// One message "Xóa" moved into Thùng rác, and the folder it left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TrashMove {
+    message: MessageId,
+    from: MailboxId,
+    trash: MailboxId,
+}
+
+/// What a toast's "Hoàn tác" takes back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UndoAction {
+    /// A message still in its undo-send window.
+    Send(UndoTarget),
+    /// Messages moved into Thùng rác: each goes back to the folder it left.
+    Trash { account: AccountId, moves: Vec<TrashMove> },
+}
+
+/// How "Xóa" treats messages: moved into Thùng rác (with "Hoàn tác"), or removed for good, after
+/// one confirmation, when the open folder is Thùng rác itself or the account has none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeletePlan {
+    MoveToTrash(MailboxId),
+    Permanent,
+}
+
+fn delete_plan(open_folder: Option<MailboxId>, trash: Option<MailboxId>) -> DeletePlan {
+    match trash {
+        Some(trash) if open_folder != Some(trash) => DeletePlan::MoveToTrash(trash),
+        _ => DeletePlan::Permanent,
+    }
+}
+
 struct Toast {
     text: String,
     error: bool,
     until: Instant,
-    undo: Option<(AccountId, OutboxItemId)>,
+    undo: Option<UndoAction>,
+    /// In-flight `"Đang gửi…"` toast tied to a draft so it is replaced once queued.
+    sending: Option<DraftId>,
+    /// Optional technical error code shown only behind "Chi tiết".
+    detail: Option<String>,
+    show_detail: bool,
+}
+
+/// A browser sign-in running on the engine runtime: its task and the host's view of the try.
+/// Aborting the task while the host stores the new grant and attaches the account would skip
+/// the host's rollback, so the task is aborted only when the host agrees ([`OAuthAttempt::cancel`]).
+struct BrowserJob {
+    task: tokio::task::AbortHandle,
+    attempt: OAuthAttempt,
+}
+
+impl BrowserJob {
+    /// Stops the try when the host has not started committing it; `false`: it is finishing and
+    /// its reply will come.
+    fn stop(&self) -> bool {
+        let stopped = self.attempt.cancel();
+        if stopped {
+            self.task.abort();
+        }
+        stopped
+    }
+
+    /// The host is storing the grant and attaching the account: "Hủy" no longer applies.
+    fn committing(&self) -> bool {
+        self.attempt.committing()
+    }
 }
 
 /// Toasts shown at once (the newest; one offering "Hoàn tác" is always among them).
@@ -166,6 +290,36 @@ fn toast_width(screen_width: f32) -> f32 {
 /// folder name fit above it); the V-Eco pill needs room of its own.
 fn header_compact(width: f32, pill: bool) -> bool {
     width < if pill { 1200.0 } else { 1040.0 }
+}
+
+/// Background sync failures of a transient kind (connection dropped, server busy) in a row
+/// before the user is told: the engine retries them on its own within seconds.
+const TRANSIENT_SYNC_FAILURES_SHOWN: u32 = 3;
+
+/// Whether `event` can change messages of the `open` account, so that the active search must
+/// be asked again. A pass that changed nothing, another account's mail, sign-in and outbox
+/// progress leave its hits as they are; a delivered message flags its original (possibly in
+/// another account) and drops its draft.
+fn changes_messages(event: &DomainEvent, open: Option<AccountId>) -> bool {
+    match event {
+        DomainEvent::SyncCompleted { account, report } => {
+            Some(*account) == open
+                && (report.new_messages > 0 || report.updated_messages > 0 || report.removed_messages > 0)
+        }
+        DomainEvent::MessageArrived { account, .. }
+        | DomainEvent::SnoozeWokeUp { account, .. }
+        | DomainEvent::MailboxesChanged { account }
+        | DomainEvent::ConflictDetected { account, .. }
+        | DomainEvent::OperationRejected { account, .. } => Some(*account) == open,
+        DomainEvent::OutboxStateChanged { state, .. } => state.is_none(),
+        DomainEvent::AccountAdded { .. }
+        | DomainEvent::AccountRemoved { .. }
+        | DomainEvent::SyncFailed { .. }
+        | DomainEvent::OutboxNeedsReview { .. }
+        | DomainEvent::AuthRequired { .. }
+        | DomainEvent::MessageReported { .. }
+        | DomainEvent::ExternalForwardingDetected { .. } => false,
+    }
 }
 
 /// Indexes of the toasts to draw, oldest first: undo toasts, then the newest others, at most
@@ -192,16 +346,27 @@ pub struct DesktopApp {
     records: HashMap<MessageId, MessageRecord>,
     /// Messages shown in the reading pane (a conversation or one search hit).
     open: Vec<MessageId>,
+    /// Opened before their record was loaded: marked read when it arrives. A record re-read
+    /// to refresh the reading pane is never marked again, so "chưa đọc" set here or on
+    /// another device stays.
+    mark_read_on_arrival: std::collections::HashSet<MessageId>,
     views: HashMap<MessageId, Result<MessageView, String>>,
     files: HashMap<MessageId, Vec<AttachmentView>>,
     invoices: HashMap<MessageId, Vec<vietmail_engine::EInvoiceView>>,
     matched_files: HashMap<MessageId, Vec<String>>,
-    /// The AI assistant's last answer per message (memory only).
-    ai: HashMap<MessageId, AiPanel>,
     selected_thread: Option<vietmail_core_types::ThreadId>,
     search: String,
     submitted_search: String,
     search_revision: u64,
+    /// The fetch of the newest search request sent, and of the answer shown.
+    search_request: u64,
+    search_shown: u64,
+    /// Requests that bring message records (a search, a folder page, one message), numbered in
+    /// the order they were sent.
+    fetches: u64,
+    /// The fetch each record in `records` came from: an answer to an older fetch, arriving
+    /// late, never replaces it, whichever request brought either.
+    record_fetch: HashMap<MessageId, u64>,
     hits: Option<Vec<MessageRecord>>,
     sort: ThreadSort,
     pinned_first: bool,
@@ -214,15 +379,32 @@ pub struct DesktopApp {
     outbox: Vec<OutboxItem>,
     draft_subjects: HashMap<DraftId, String>,
     show_outbox: bool,
+    outbox_tracker: OutboxTracker,
+    uncertain_sends: UncertainSendState,
+    open_sent_for: Option<AccountId>,
     snoozed: Vec<SnoozedView>,
     show_snoozed: bool,
     /// Forwarding outside the organisation waiting for the user's decision.
     alerts: Vec<ForwardingAlert>,
     compose: Option<Compose>,
+    /// Drafts whose compose window closed immediately on Gửi while `Command::Send` commits.
+    sending_drafts: HashMap<DraftId, Compose>,
+    opening_draft: bool,
+    quit_after_save: bool,
     speech: speech::SpeechUi,
     account_form: Option<AccountForm>,
     /// The browser sign-in of the add-account form, while it waits ("Hủy" aborts it).
-    oauth_job: Option<tokio::task::AbortHandle>,
+    oauth_job: Option<BrowserJob>,
+    /// The Google sign-in being waited for (first-run screen, dialog, reconnect).
+    sign_in: SignInState,
+    /// A Google client ships with this build: "Đăng nhập với Google" is one click.
+    google_ready: bool,
+    /// The first account list arrived (until then the first-run screen is not decided).
+    accounts_loaded: bool,
+    /// Restore the desktop when the active browser tab returns, even if the window is minimized.
+    oauth_window: egui::Context,
+    /// Accounts signed in (or reconnected) whose first sync is still running, with their address.
+    syncing: Vec<(AccountId, String)>,
     /// The V-Launcher (V-Eco) session: the launch state until `Host::connect_feco` settles it.
     veco: VecoState,
     settings: Option<Settings>,
@@ -231,14 +413,20 @@ pub struct DesktopApp {
     label_names: Vec<(String, String)>,
     user_templates: Vec<MessageRecord>,
     server_hits: Option<Vec<RemoteMessage>>,
-    pending_link: Option<String>,
+    /// A suspicious link waiting for the user's word ([`reading::link_risk`]).
+    pending_link: Option<(String, reading::LinkRisk)>,
+    /// Messages waiting for the "Xóa vĩnh viễn?" confirmation.
+    pending_purge: Option<(AccountId, Vec<MessageId>)>,
     toasts: Vec<Toast>,
+    /// Background sync passes failed in a row, per account (cleared by a completed pass).
+    sync_failures: std::collections::HashMap<AccountId, u32>,
     dirty: bool,
+    /// A refresh is due that may leave the active search as it is: only events that cannot
+    /// change what it finds came since the last one.
+    dirty_quiet: bool,
     last_refresh: Instant,
     /// The dark theme is shown (light by default, as in the design).
     dark: bool,
-    /// Seconds a sent message waits in Hộp thư đi, during which "Hoàn tác" brings it back.
-    undo_seconds: u32,
     /// Where `ui-prefs.json` and the S/MIME `trust-anchors` folder live.
     data_dir: PathBuf,
     /// The preferences last written to (or read from) `ui-prefs.json`.
@@ -248,11 +436,22 @@ pub struct DesktopApp {
     label: Option<(String, String)>,
     /// The quick reply under the open conversation.
     quick_reply: String,
+    /// Each account's AI set-up with the revision of the request that read it.
+    ai: HashMap<AccountId, (u64, AiStatus)>,
+    ai_revision: u64,
+    ai_saving: Option<AccountId>,
+    /// The build can link Google Gemini (`Host::gemini_available`).
+    gemini_available: bool,
+    /// The AI actions of the open conversation.
+    ai_panel: AiPanel,
+    /// The Gemini link waiting in the browser: for which account, which try.
+    ai_link: Option<(AccountId, u64, BrowserJob)>,
+    ai_attempt: u64,
 }
 
 impl DesktopApp {
     /// Builds the app over a running host and asks for the first data. The window's own
-    /// preferences (theme, undo-send delay, reading pane, density) are read from `data_dir`;
+    /// preferences (theme, reading pane, density) are read from `data_dir`;
     /// the fonts and styles are already installed ([`crate::startup::Startup`]). `veco` is the
     /// launch state; the V-Launcher sign-in (`Host::connect_feco`) starts here, off the UI thread,
     /// and updates the header pill when it settles.
@@ -267,8 +466,8 @@ impl DesktopApp {
     ) -> Self {
         let prefs = Prefs::load(&data_dir);
         theme::set_dark(ctx, prefs.dark());
-        let ctx = ctx.clone();
-        let bridge = Bridge::new(runtime, host, Arc::new(move || ctx.request_repaint()));
+        let wake_ctx = ctx.clone();
+        let bridge = Bridge::new(runtime, host, Arc::new(move || wake_ctx.request_repaint()));
         let mut app = Self {
             bridge,
             clock: SystemClock::new(),
@@ -279,15 +478,19 @@ impl DesktopApp {
             threads: Vec::new(),
             records: HashMap::new(),
             open: Vec::new(),
+            mark_read_on_arrival: std::collections::HashSet::new(),
             views: HashMap::new(),
             files: HashMap::new(),
             invoices: HashMap::new(),
             matched_files: HashMap::new(),
-            ai: HashMap::new(),
             selected_thread: None,
             search: String::new(),
             submitted_search: String::new(),
             search_revision: 0,
+            search_request: 0,
+            search_shown: 0,
+            fetches: 0,
+            record_fetch: HashMap::new(),
             hits: None,
             sort: ThreadSort::DateDesc,
             pinned_first: true,
@@ -299,13 +502,24 @@ impl DesktopApp {
             outbox: Vec::new(),
             draft_subjects: HashMap::new(),
             show_outbox: false,
+            outbox_tracker: OutboxTracker::default(),
+            uncertain_sends: UncertainSendState::default(),
+            open_sent_for: None,
             snoozed: Vec::new(),
             show_snoozed: false,
             alerts: Vec::new(),
             compose: None,
+            sending_drafts: HashMap::new(),
+            opening_draft: false,
+            quit_after_save: false,
             speech: speech::SpeechUi::default(),
             account_form: None,
             oauth_job: None,
+            sign_in: SignInState::default(),
+            google_ready: account_form::google_configured_default(&data_dir),
+            accounts_loaded: false,
+            oauth_window: ctx.clone(),
+            syncing: Vec::new(),
             veco,
             settings: None,
             folder_dialog: None,
@@ -313,15 +527,24 @@ impl DesktopApp {
             user_templates: Vec::new(),
             server_hits: None,
             pending_link: None,
+            pending_purge: None,
             toasts: Vec::new(),
+            sync_failures: std::collections::HashMap::new(),
             dirty: false,
+            dirty_quiet: false,
             last_refresh: Instant::now(),
             dark: prefs.dark(),
-            undo_seconds: prefs.undo_send_seconds,
             data_dir,
             saved_prefs: prefs,
             label: None,
             quick_reply: String::new(),
+            ai: HashMap::new(),
+            ai_revision: 0,
+            ai_saving: None,
+            gemini_available: false,
+            ai_panel: AiPanel::default(),
+            ai_link: None,
+            ai_attempt: 0,
         };
         for note in notes {
             app.toast(note, false);
@@ -348,8 +571,17 @@ impl DesktopApp {
 
     /// Asks again for everything on screen.
     fn refresh(&mut self) {
+        self.reload(true);
+    }
+
+    /// Asks again for everything on screen, the active search only when `search`.
+    fn reload(&mut self, search: bool) {
         self.dirty = false;
+        self.dirty_quiet = false;
         self.last_refresh = Instant::now();
+        if search {
+            self.search_again();
+        }
         self.query(Tag::Accounts, Query::Accounts);
         if let Some(account) = self.account {
             self.query(Tag::Mailboxes(account), Query::Mailboxes { account });
@@ -363,10 +595,56 @@ impl DesktopApp {
         }
     }
 
+    /// The active search again, so that its hits do not keep flags a sync or another action
+    /// changed.
+    fn search_again(&mut self) {
+        if let Some(account) = self.account
+            && self.hits.is_some()
+            && !self.submitted_search.is_empty()
+        {
+            self.ask_search(account, self.submitted_search.clone());
+        }
+    }
+
+    /// Numbers a request that brings message records.
+    fn next_fetch(&mut self) -> u64 {
+        self.fetches += 1;
+        self.fetches
+    }
+
+    /// Keeps each of `messages` (the answer to fetch `fetch`) unless the record held is from a
+    /// newer fetch, and shows what is kept in the search hits too.
+    fn store_records(&mut self, fetch: u64, messages: impl IntoIterator<Item = MessageRecord>) {
+        for m in messages {
+            if self.record_fetch.get(&m.id).is_some_and(|held| *held > fetch) {
+                continue;
+            }
+            self.record_fetch.insert(m.id, fetch);
+            if let Some(hit) = self.hits.iter_mut().flatten().find(|h| h.id == m.id) {
+                hit.clone_from(&m);
+            }
+            self.records.insert(m.id, m);
+        }
+    }
+
+    fn ask_search(&mut self, account: AccountId, query: String) {
+        self.search_request = self.next_fetch();
+        let tag = Tag::Search { revision: self.search_revision, request: self.search_request };
+        self.query(tag, Query::Search { account, query, mailbox: None });
+    }
+
     /// Asks for the conversation list on screen (the open label's, else the open folder's) and
-    /// the records it needs.
-    fn load_list(&self) {
+    /// the records it needs, so that nothing on screen keeps flags a sync or another action
+    /// changed. The active search does not depend on the folder, label, order or tab:
+    /// [`Self::refresh`] asks for it.
+    fn load_list(&mut self) {
         let Some(account) = self.account else { return };
+        // The open messages one by one: a search hit, an older message past the first page or
+        // one filed under a label may be outside the folder page read below.
+        for message in self.open.clone() {
+            let fetch = self.next_fetch();
+            self.query(Tag::Record(account, fetch), Query::Message { account, message });
+        }
         let label = self.label.as_ref().map(|(_, name)| name.as_str());
         let Some((tag, query)) =
             thread_list_query(account, self.mailbox, label, self.sort, self.pinned_first, self.focus)
@@ -374,16 +652,26 @@ impl DesktopApp {
             return;
         };
         self.query(tag, query);
-        match (label, self.mailbox) {
-            (None, Some(mailbox)) => {
-                self.query(Tag::Records(account, mailbox), Query::Messages { account, mailbox, page: PAGE });
-            }
-            // A label spans folders: re-read the open conversation's records one by one.
-            _ => {
-                for message in &self.open {
-                    self.query(Tag::Record(account), Query::Message { account, message: *message });
-                }
-            }
+        if let (None, Some(mailbox)) = (label, self.mailbox) {
+            let fetch = self.next_fetch();
+            self.query(Tag::Records(account, mailbox, fetch), Query::Messages { account, mailbox, page: PAGE });
+        }
+    }
+
+    fn close_reader(&mut self) {
+        self.open.clear();
+        self.ai_panel.reset();
+    }
+
+    /// The open conversation when `message` is in it, else `message` alone.
+    fn conversation_of(&self, message: MessageId) -> Vec<MessageId> {
+        if self.open.contains(&message) { self.open.clone() } else { vec![message] }
+    }
+
+    fn remove_from_reader(&mut self, message: MessageId) {
+        if self.open.contains(&message) {
+            self.open.retain(|m| *m != message);
+            self.ai_panel.reset();
         }
     }
 
@@ -392,7 +680,9 @@ impl DesktopApp {
             self.command(Tag::Read(*id), Command::ReadMessage { account, message: *id });
             if !self.records.contains_key(id) {
                 // Marked read when the record arrives (`Tag::Record`).
-                self.query(Tag::Record(account), Query::Message { account, message: *id });
+                self.mark_read_on_arrival.insert(*id);
+                let fetch = self.next_fetch();
+                self.query(Tag::Record(account, fetch), Query::Message { account, message: *id });
                 continue;
             }
             let unseen = self.records.get(id).is_some_and(|r| !r.keywords.iter().any(|k| k.as_str() == Keyword::SEEN));
@@ -405,30 +695,237 @@ impl DesktopApp {
         }
         if self.open != ids {
             self.quick_reply.clear();
+            // An AI result belongs to the conversation it was asked for.
+            self.ai_panel.reset();
         }
         self.open = ids;
     }
 
     fn select_account(&mut self, account: AccountId) {
         if self.account != Some(account) {
+            self.outbox.clear();
+            self.draft_subjects.clear();
             self.account = Some(account);
             self.mailbox = None;
             self.threads.clear();
             self.records.clear();
-            self.open.clear();
+            self.record_fetch.clear();
+            self.close_reader();
             self.label_names.clear();
             self.label = None;
             self.clear_search_results();
             self.snoozed.clear();
             self.alerts.clear();
+            self.ai_panel.reset();
+            self.request_ai_settings(account);
         }
         self.refresh();
+    }
+
+    // ---- AI assistant ------------------------------------------------------------------
+
+    /// The open account's AI provider, when AI actions can be offered.
+    fn ai_ready(&self) -> Option<ActiveProvider> {
+        if self.ai_saving.is_some() || self.ai_link.is_some() {
+            return None;
+        }
+        self.ai.get(&self.account?).and_then(|(_, status)| status.ready().cloned())
+    }
+
+    /// Reads `account`'s AI set-up again; an answer to an earlier request is then ignored. The
+    /// status in force stays until the answer comes.
+    fn request_ai_settings(&mut self, account: AccountId) {
+        self.ai_revision = self.ai_revision.wrapping_add(1);
+        let revision = self.ai_revision;
+        self.ai.entry(account).or_insert((revision, AiStatus::Loading)).0 = revision;
+        self.bridge.run(Tag::AiSettings { account, revision }, move |host| async move {
+            let gemini_available = host.gemini_available();
+            let result = host.engine().query(Query::AiSettings { account }).await?;
+            Ok(Done::AiSettings { result, gemini_available })
+        });
+    }
+
+    /// `account`'s AI set-up arrived (or could not be read: AI actions are then hidden).
+    fn ai_settings_arrived(
+        &mut self,
+        account: AccountId,
+        revision: u64,
+        result: Result<(QueryResult, bool), ErrorCode>,
+    ) {
+        if self.ai.get(&account).map(|(r, _)| *r) != Some(revision) {
+            return;
+        }
+        let status = match result {
+            Ok((QueryResult::AiSettings { config, has_api_key }, gemini_available)) => {
+                self.gemini_available = gemini_available;
+                let oauth = config.as_ref().is_some_and(|c| c.kind == vietmail_core_types::AiProviderKind::GeminiOAuth);
+                AiStatus::of(config.as_ref(), has_api_key && (!oauth || gemini_available))
+            }
+            Ok(_) => AiStatus::Failed(texts::ai::ANSWER_INVALID.to_owned()),
+            Err(e) => AiStatus::Failed(texts::error(&e)),
+        };
+        if let Some(st) = self.settings.as_mut().filter(|s| s.account == account) {
+            st.ai.set_status(status.clone(), self.gemini_available);
+        }
+        self.ai.insert(account, (revision, status));
+        let current = self.ai_ready();
+        self.ai_panel.provider_changed(self.account, current.as_ref());
+    }
+
+    fn on_ai_intent(&mut self, account: AccountId, intent: AiIntent) {
+        if self.ai_saving.is_some() || (self.ai_link.is_some() && !matches!(intent, AiIntent::CancelLink)) {
+            self.toast("Hãy hoàn tất thiết lập AI đang mở trước.", false);
+            return;
+        }
+        self.ai_panel.reset();
+        match intent {
+            AiIntent::Link { model } => self.link_gemini(account, model),
+            AiIntent::CancelLink => {
+                if self.ai_link.as_ref().is_none_or(|(_, _, job)| job.stop()) {
+                    self.ai_link = None;
+                    if let Some(st) = &mut self.settings {
+                        st.ai.linking = None;
+                    }
+                } else {
+                    self.toast(texts::ai::LINK_FINISHING, false);
+                }
+            }
+            AiIntent::SaveKey { config, key } => {
+                self.save_ai(account, texts::ai::SAVED, Command::ConfigureAi { account, config, api_key: key });
+            }
+            AiIntent::Clear => self.save_ai(account, texts::ai::CLEARED, Command::ClearAi { account }),
+        }
+    }
+
+    fn save_ai(&mut self, account: AccountId, note: &'static str, c: Command) {
+        if let Some(st) = &mut self.settings {
+            st.busy = true;
+        }
+        self.ai_saving = Some(account);
+        self.command(Tag::AiSaved { account, note }, c);
+    }
+
+    fn browser_attempt(&self) -> OAuthAttempt {
+        let ctx = self.oauth_window.clone();
+        OAuthAttempt::with_redirect_handler(move || {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            // Windows can restrict foreground activation. Keep the taskbar fallback.
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+        })
+    }
+
+    /// "Liên kết với Google": the host runs the PKCE sign-in on its own loopback port, on the
+    /// engine runtime; "Hủy" stops it unless the host is already storing the link.
+    fn link_gemini(&mut self, account: AccountId, model: String) {
+        if let Some((_, _, job)) = &self.ai_link
+            && !job.stop()
+        {
+            self.toast(texts::ai::LINK_FINISHING, false);
+            return;
+        }
+        self.ai_attempt = self.ai_attempt.wrapping_add(1);
+        let attempt = self.ai_attempt;
+        let oauth = self.browser_attempt();
+        let host_attempt = oauth.clone();
+        let task = self.bridge.run_abortable(Tag::AiLink { account, attempt }, move |host| async move {
+            let browser = system_browser()?;
+            host.link_gemini(account, model, browser, &host_attempt).await?;
+            Ok(Done::Command(CommandResult::Done))
+        });
+        self.ai_link = Some((account, attempt, BrowserJob { task, attempt: oauth }));
+        if let Some(st) = self.settings.as_mut().filter(|s| s.account == account) {
+            st.ai.linking = Some(Instant::now());
+            st.ai.error = None;
+        }
+    }
+
+    /// The Gemini link of try `attempt` ended (`error`: why not). A cancelled or replaced try
+    /// changes nothing on screen; the set-up is read again either way.
+    fn ai_linked(&mut self, account: AccountId, attempt: u64, error: Option<&ErrorCode>) {
+        let current = matches!(&self.ai_link, Some((a, n, _)) if *a == account && *n == attempt);
+        if current {
+            self.ai_link = None;
+            self.ai.remove(&account);
+            let text = error.map(crate::ai::link_error);
+            match self.settings.as_mut().filter(|s| s.account == account) {
+                Some(st) => {
+                    st.ai.linking = None;
+                    st.ai.finishing = false;
+                    match text {
+                        Some(text) => st.ai.error = Some(text),
+                        None => st.note = Some((texts::ai::LINKED.to_owned(), false)),
+                    }
+                }
+                None => match text {
+                    Some(text) => self.toast(text, true),
+                    None => self.toast(texts::ai::LINKED, false),
+                },
+            }
+        }
+        self.request_ai_settings(account);
+    }
+
+    /// The user picked an AI action on `message`: the confirmation names the provider and what
+    /// is sent; nothing runs before "Gửi".
+    fn ask_ai(&mut self, account: AccountId, message: MessageId, action: AiAction) {
+        let Some(provider) = self.ai_ready() else {
+            self.toast(texts::ai::NOT_SET_UP, true);
+            return;
+        };
+        let messages = if action == AiAction::Summarize { self.open.len().max(1) } else { 1 };
+        let address = self.my_address().unwrap_or_default();
+        self.ai_panel.ask(AiRequest { account, address, message, action, provider, messages });
+    }
+
+    /// The confirmation window; "Gửi" runs the action when the account and provider are still
+    /// those confirmed.
+    fn ai_confirm(&mut self, ctx: &egui::Context) {
+        let Some(send) = self.ai_panel.confirm_window(ctx) else { return };
+        let current = self.ai_ready();
+        let Some((request, confirmed)) = self.ai_panel.answer(send, self.account, current.as_ref()) else { return };
+        let command = confirmed.action.command(confirmed.account, confirmed.message);
+        let task = self.bridge.run_abortable(Tag::AiRun { request }, move |host| async move {
+            host.engine().execute(command).await.map(Done::Command)
+        });
+        self.ai_panel.started(request, task);
+    }
+
+    /// The provider answered request `request`: shown when it is still the one waited for.
+    fn ai_answered(&mut self, request: u64, result: Result<CommandResult, &ErrorCode>) {
+        let current = self.ai_ready();
+        let Some(confirmed) = self.ai_panel.settle(request, self.account, current.as_ref()) else { return };
+        let outcome = match result {
+            Ok(CommandResult::AiSummary { summary, messages }) => AiOutcome::Summary { summary, messages },
+            Ok(CommandResult::AiTranslation { translation }) => AiOutcome::Translation(translation.text),
+            Ok(CommandResult::SmartReplies { suggestions }) => AiOutcome::Replies(suggestions),
+            Ok(_) => return self.ai_panel.fail(texts::ai::ANSWER_INVALID.to_owned()),
+            Err(e) => return self.ai_panel.fail(texts::error(e)),
+        };
+        self.ai_panel.finish(confirmed, outcome);
+    }
+
+    fn on_ai_panel(&mut self, action: PanelAction) {
+        match action {
+            PanelAction::Cancel => self.ai_panel.stop(),
+            PanelAction::Close => self.ai_panel.dismiss(),
+            // Only a draft, left for the user to edit and send.
+            PanelAction::Draft { account, message, text } if self.account == Some(account) => {
+                self.open_draft(move |host| async move {
+                    host.engine()
+                        .execute(Command::CreateSmartReplyDraft { account, message, text })
+                        .await
+                        .map(Done::Command)
+                });
+            }
+            PanelAction::Draft { .. } => self.ai_panel.reset(),
+        }
     }
 
     fn select_mailbox(&mut self, mailbox: MailboxId) {
         self.mailbox = Some(mailbox);
         self.label = None;
-        self.open.clear();
+        self.close_reader();
         self.selected_thread = None;
         self.clear_search_results();
         self.search.clear();
@@ -440,7 +937,7 @@ impl DesktopApp {
     fn select_label(&mut self, label: Option<(String, String)>) {
         self.label = label;
         self.threads.clear();
-        self.open.clear();
+        self.close_reader();
         self.selected_thread = None;
         self.clear_search_results();
         self.search.clear();
@@ -462,7 +959,31 @@ impl DesktopApp {
         let text = text.into();
         if !text.is_empty() {
             let secs = if error { 8 } else { 4 };
-            self.toasts.push(Toast { text, error, until: Instant::now() + Duration::from_secs(secs), undo: None });
+            self.toasts.push(Toast {
+                text,
+                error,
+                until: Instant::now() + Duration::from_secs(secs),
+                undo: None,
+                sending: None,
+                detail: None,
+                show_detail: false,
+            });
+        }
+    }
+
+    /// Plain Vietnamese error toast; the engine's technical code stays hidden behind "Chi tiết".
+    fn error_toast(&mut self, text: impl Into<String>, error: &ErrorCode) {
+        let text = text.into();
+        if !text.is_empty() {
+            self.toasts.push(Toast {
+                text,
+                error: true,
+                until: Instant::now() + Duration::from_secs(8),
+                undo: None,
+                sending: None,
+                detail: Some(texts::error_detail(error)),
+                show_detail: false,
+            });
         }
     }
 
@@ -471,39 +992,87 @@ impl DesktopApp {
     fn handle(&mut self, ctx: &egui::Context) {
         for update in self.bridge.drain() {
             match update {
-                Update::Event(event) => {
-                    match &event {
-                        vietmail_engine::DomainEvent::SyncFailed { error, .. } => {
-                            self.toast(format!("Đồng bộ thất bại: {}", texts::error(error)), true);
-                        }
-                        vietmail_engine::DomainEvent::ExternalForwardingDetected { target_address, .. } => {
-                            self.toast(
-                                format!("Cảnh báo: thư đang được tự động chuyển tiếp tới {target_address}"),
-                                true,
-                            );
-                        }
-                        _ => {}
-                    }
-                    self.dirty = true;
-                }
+                Update::Event(event) => self.on_event(&event),
                 Update::Reply { tag, result } => match result {
                     Ok(done) => self.on_done(tag, done),
                     Err(e) => self.on_error(tag, &e),
                 },
             }
         }
-        if self.dirty {
+        if self.dirty || self.dirty_quiet {
             if self.last_refresh.elapsed() >= REFRESH_DEBOUNCE {
-                self.refresh();
+                self.reload(self.dirty);
             } else {
                 ctx.request_repaint_after(REFRESH_DEBOUNCE);
             }
         }
     }
 
+    fn on_event(&mut self, event: &DomainEvent) {
+        match event {
+            DomainEvent::SyncFailed { account, error } => {
+                // A dropped connection or a busy server is retried in the background
+                // within seconds: tell the user only when it keeps failing.
+                let failures = self.sync_failures.entry(*account).or_insert(0);
+                *failures = failures.saturating_add(1);
+                if !outbox::is_transient(error) || *failures == TRANSIENT_SYNC_FAILURES_SHOWN {
+                    self.error_toast(format!("Đồng bộ thất bại: {}", texts::error(error)), error);
+                }
+            }
+            DomainEvent::SyncCompleted { account, .. } => {
+                // The refresh below re-reads the open messages and the active search.
+                self.sync_failures.remove(account);
+            }
+            DomainEvent::ExternalForwardingDetected { target_address, .. } => {
+                self.toast(format!("Cảnh báo: thư đang được tự động chuyển tiếp tới {target_address}"), true);
+            }
+            DomainEvent::OutboxStateChanged { account, item, state } => {
+                let subject = self.outbox_tracker.subject(*item).map(str::to_owned);
+                self.uncertain_sends.on_state_changed(*account, *item, state.as_ref(), subject);
+                for notice in self.outbox_tracker.on_state_changed(*account, *item, state.as_ref()) {
+                    match notice {
+                        OutboxNotice::ClearUndo { item, .. } => {
+                            self.toasts
+                                .retain(|t| !matches!(&t.undo, Some(UndoAction::Send(u)) if u.item == item));
+                        }
+                        OutboxNotice::SentDelayed { text } => self.toast(text, false),
+                        OutboxNotice::ActionableError { text, error } => self.error_toast(text, &error),
+                    }
+                }
+            }
+            DomainEvent::OutboxNeedsReview { account, item } => {
+                let subject = self.outbox_tracker.subject(*item).map(str::to_owned);
+                self.uncertain_sends.note_needs_review(*account, *item, subject);
+            }
+            _ => {}
+        }
+        if changes_messages(event, self.account) {
+            self.dirty = true;
+        } else {
+            self.dirty_quiet = true;
+        }
+    }
+
     #[allow(clippy::too_many_lines)] // one arm per kind of answer
     fn on_done(&mut self, tag: Tag, done: Done) {
+        if matches!(tag, Tag::OpenDraft) {
+            self.opening_draft = false;
+        }
         match (tag, done) {
+            (Tag::AiSettings { account, revision }, Done::AiSettings { result, gemini_available }) => {
+                self.ai_settings_arrived(account, revision, Ok((result, gemini_available)));
+            }
+            (Tag::AiLink { account, attempt }, _) => self.ai_linked(account, attempt, None),
+            (Tag::AiSaved { account, note }, _) => {
+                self.ai_saving = None;
+                self.ai.remove(&account);
+                if let Some(st) = self.settings.as_mut().filter(|s| s.account == account) {
+                    st.busy = false;
+                    st.note = Some((note.to_owned(), false));
+                }
+                self.request_ai_settings(account);
+            }
+            (Tag::AiRun { request }, Done::Command(result)) => self.ai_answered(request, Ok(result)),
             (Tag::ImmersiveReader(account, message), Done::Query(QueryResult::ImmersiveReader { document })) => {
                 self.open_immersive_reader(account, message, document);
             }
@@ -514,9 +1083,17 @@ impl DesktopApp {
             (Tag::DictationPoll(draft), Done::Command(CommandResult::DictationEvents { events })) => {
                 self.dictation_events(draft, events);
             }
-            (Tag::Accounts, Done::Query(QueryResult::Accounts { accounts })) => {
+            (tag @ (Tag::Accounts | Tag::DemoSeeded), Done::Query(QueryResult::Accounts { accounts })) => {
+                if tag == Tag::DemoSeeded {
+                    self.toast(format!("Đã tạo hộp thư mẫu {} (ngoại tuyến).", crate::sample::SAMPLE_ADDRESS), false);
+                }
+                self.accounts_loaded = true;
                 self.accounts = accounts;
-                let known = self.account.is_some_and(|a| self.accounts.iter().any(|v| v.record.id == a));
+                // An account just signed in stays open even when an older list (asked before it
+                // was added) arrives first.
+                let known = self.account.is_some_and(|a| {
+                    self.accounts.iter().any(|v| v.record.id == a) || self.syncing.iter().any(|(s, _)| *s == a)
+                });
                 if !known && let Some(first) = self.accounts.first().map(|v| v.record.id) {
                     self.select_account(first);
                 }
@@ -526,15 +1103,28 @@ impl DesktopApp {
             {
                 mailboxes.sort_by_key(|m| (role_order(m.record.role), m.record.name.to_lowercase()));
                 self.mailboxes = mailboxes;
-                let known = self.mailbox.is_some_and(|id| self.mailboxes.iter().any(|m| m.record.id == id));
-                if !known {
-                    let inbox = self
+                if self.open_sent_for == Some(account) {
+                    self.open_sent_for = None;
+                    let sent = self
                         .mailboxes
                         .iter()
-                        .find(|m| m.record.role == Some(MailboxRole::Inbox))
+                        .find(|m| m.record.role == Some(MailboxRole::Sent))
+                        .or_else(|| self.mailboxes.iter().find(|m| m.record.role == Some(MailboxRole::Inbox)))
                         .or(self.mailboxes.first());
-                    if let Some(id) = inbox.map(|m| m.record.id) {
+                    if let Some(id) = sent.map(|m| m.record.id) {
                         self.select_mailbox(id);
+                    }
+                } else {
+                    let known = self.mailbox.is_some_and(|id| self.mailboxes.iter().any(|m| m.record.id == id));
+                    if !known {
+                        let inbox = self
+                            .mailboxes
+                            .iter()
+                            .find(|m| m.record.role == Some(MailboxRole::Inbox))
+                            .or(self.mailboxes.first());
+                        if let Some(id) = inbox.map(|m| m.record.id) {
+                            self.select_mailbox(id);
+                        }
                     }
                 }
             }
@@ -548,29 +1138,44 @@ impl DesktopApp {
             {
                 self.threads = threads;
             }
-            (Tag::Record(account), Done::Query(QueryResult::Message { message: Some(record) }))
+            (Tag::Record(account, fetch), Done::Query(QueryResult::Message { message: Some(record) }))
                 if Some(account) == self.account =>
             {
-                let unseen = !record.keywords.iter().any(|k| k.as_str() == Keyword::SEEN);
-                if unseen && self.open.contains(&record.id) && let Ok(seen) = Keyword::new(Keyword::SEEN) {
+                let id = record.id;
+                self.store_records(fetch, [record]);
+                // Judged on the newest record held, which a late answer did not replace.
+                let opened = self.mark_read_on_arrival.remove(&id);
+                let unseen =
+                    self.records.get(&id).is_some_and(|r| !r.keywords.iter().any(|k| k.as_str() == Keyword::SEEN));
+                if opened
+                    && unseen
+                    && self.open.contains(&id)
+                    && let Ok(seen) = Keyword::new(Keyword::SEEN)
+                {
                     self.command(
                         Tag::Changed { toast: String::new(), reread: None },
-                        Command::SetKeyword { account, message: record.id, keyword: seen, set: true },
+                        Command::SetKeyword { account, message: id, keyword: seen, set: true },
                     );
                 }
-                self.records.insert(record.id, record);
             }
             (Tag::Veco, Done::Veco(status)) => self.set_veco(VecoState::from_status(&status)),
-            (Tag::Records(account, mailbox), Done::Query(QueryResult::Messages { messages }))
+            (Tag::Records(account, mailbox, fetch), Done::Query(QueryResult::Messages { messages }))
                 if Some(account) == self.account && Some(mailbox) == self.mailbox =>
             {
-                self.records.extend(messages.into_iter().map(|m| (m.id, m)));
+                self.store_records(fetch, messages);
             }
-            (Tag::Search(revision), Done::Query(QueryResult::Messages { messages }))
-                if revision == self.search_revision =>
+            // An answer newer than the one shown is shown even while a newer request is on its
+            // way, so that searches asked faster than they answer still show results; its rows
+            // take the newest records held.
+            (Tag::Search { revision, request }, Done::Query(QueryResult::Messages { messages }))
+                if revision == self.search_revision && request > self.search_shown =>
             {
-                self.records.extend(messages.iter().map(|m| (m.id, m.clone())));
-                self.hits = Some(messages);
+                self.search_shown = request;
+                let ids: Vec<MessageId> = messages.iter().map(|m| m.id).collect();
+                // The rows are rebuilt below: storing need not update the old ones one by one.
+                self.hits = None;
+                self.store_records(request, messages);
+                self.hits = Some(ids.iter().filter_map(|id| self.records.get(id).cloned()).collect());
             }
             (Tag::Read(id), Done::Command(CommandResult::Reading { view })) => {
                 self.views.insert(id, Ok(*view));
@@ -621,38 +1226,59 @@ impl DesktopApp {
             }
             (Tag::Outbox(account), Done::Query(QueryResult::Outbox { items })) if Some(account) == self.account => {
                 self.outbox = items;
+                self.outbox_tracker.sync_outbox(account, &self.outbox, &self.draft_subjects, self.clock.now_utc());
+                self.uncertain_sends.sync_outbox(account, &self.outbox, &self.draft_subjects);
                 self.query(Tag::Drafts(account), Query::Drafts { account });
             }
-            (Tag::Drafts(_), Done::Query(QueryResult::Drafts { drafts })) => {
+            (Tag::Drafts(account), Done::Query(QueryResult::Drafts { drafts })) if self.account == Some(account) => {
                 self.draft_subjects = drafts.into_iter().map(|d| (d.id, d.content.subject)).collect();
+                self.outbox_tracker.sync_outbox(account, &self.outbox, &self.draft_subjects, self.clock.now_utc());
+                self.uncertain_sends.update_subjects(account, &self.outbox, &self.draft_subjects);
             }
             (Tag::Templates, Done::Query(QueryResult::StudentTemplates { templates })) => self.templates = templates,
-            (Tag::OpenDraft, Done::Command(CommandResult::Draft { draft })) => {
-                self.compose = Some(Compose::from_draft(&draft))
-            }
-            (Tag::OpenDraft, Done::Query(QueryResult::Draft { draft: Some(draft) })) => {
-                self.compose = Some(Compose::from_draft(&draft));
+            (Tag::OpenDraft, Done::Command(CommandResult::Draft { draft })) => self.show_draft(&draft),
+            (Tag::OpenDraft, Done::Query(QueryResult::Draft { draft: Some(draft) })) => self.show_draft(&draft),
+            (Tag::OpenDraft, Done::Query(QueryResult::Draft { draft: None })) => {
+                if let Some(c) = &mut self.compose {
+                    c.failed();
+                }
+                self.toast(texts::compose::NOT_FOUND, true);
             }
             (Tag::Saved, _) => {
                 if let Some(c) = &mut self.compose {
-                    c.busy = false;
+                    c.stored();
                 }
-                self.toast("Đã lưu bản nháp.", false);
+                self.toast(texts::compose::SAVED, false);
+                self.dirty = true;
+                self.compose_settled();
+            }
+            (Tag::Sent { account, draft }, Done::Command(CommandResult::Outbox { item })) => {
+                let subject = self.sending_drafts.remove(&draft).map(|c| c.subject);
+                if let Some(s) = subject.as_ref().filter(|s| !s.trim().is_empty()) {
+                    self.draft_subjects.insert(draft, s.clone());
+                }
+                self.toasts.retain(|t| t.sending != Some(draft));
+                self.outbox_tracker.note_queued(account, item.id, item.state.clone(), subject);
+                self.toasts.push(Toast {
+                    text: outbox::TOAST_SENT.to_owned(),
+                    error: false,
+                    until: Instant::now() + Duration::from_secs(u64::from(UNDO_SEND_SECONDS)),
+                    undo: Some(UndoAction::Send(UndoTarget { account, item: item.id, draft: item.draft })),
+                    sending: None,
+                    detail: None,
+                    show_detail: false,
+                });
                 self.dirty = true;
             }
-            (Tag::Sent, Done::Command(CommandResult::Outbox { item })) => {
-                self.compose = None;
-                self.toasts.push(Toast {
-                    text: format!("Đã chuyển vào hộp thư đi: gửi sau {} giây.", self.undo_seconds),
-                    error: false,
-                    until: Instant::now() + Duration::from_secs(u64::from(self.undo_seconds)),
-                    undo: self.account.map(|a| (a, item.id)),
-                });
+            (Tag::ResolveReview { toast, .. }, _) => {
+                self.toast(toast, false);
                 self.dirty = true;
             }
             (Tag::Undone { account, draft }, _) => {
                 self.toast("Đã hoàn tác: thư trở lại bản nháp.", false);
-                self.query(Tag::OpenDraft, Query::Draft { account, draft });
+                self.open_draft(move |host| async move {
+                    host.engine().query(Query::Draft { account, draft }).await.map(Done::Query)
+                });
                 self.dirty = true;
             }
             (Tag::Discarded, _) => {
@@ -674,27 +1300,6 @@ impl DesktopApp {
                 if let Some(st) = &mut self.settings {
                     st.set_policy(&policy);
                 }
-            }
-            (Tag::Settings, Done::Query(QueryResult::AiSettings { config, has_api_key })) => {
-                if let Some(st) = &mut self.settings {
-                    st.set_ai(config.as_ref(), has_api_key);
-                }
-            }
-            (Tag::SettingsSaved { note }, Done::Query(QueryResult::AiSettings { config, has_api_key })) => {
-                if let Some(st) = &mut self.settings {
-                    st.set_ai(config.as_ref(), has_api_key);
-                    st.busy = false;
-                    st.note = Some((note, false));
-                }
-            }
-            (Tag::Ai(id), Done::Command(CommandResult::AiSummary { summary, messages })) => {
-                self.ai.insert(id, AiPanel::Summary { summary, messages });
-            }
-            (Tag::Ai(id), Done::Command(CommandResult::AiTranslation { translation })) => {
-                self.ai.insert(id, AiPanel::Translation(translation.text));
-            }
-            (Tag::Ai(id), Done::Command(CommandResult::SmartReplies { suggestions })) => {
-                self.ai.insert(id, AiPanel::Suggestions(suggestions));
             }
             (Tag::SettingsSaved { note }, done) => {
                 let note = match done {
@@ -727,13 +1332,32 @@ impl DesktopApp {
                 }
                 self.dirty = true;
             }
-            (Tag::AccountRemoved, _) => {
-                self.settings = None;
-                self.account = None;
-                self.mailboxes.clear();
-                self.threads.clear();
-                self.open.clear();
-                self.toast("Đã gỡ tài khoản.", false);
+            (Tag::AccountRemoved { account, address, purge }, _) => {
+                // Its shared mailboxes went with it (always removed from this machine).
+                let gone: std::collections::HashSet<AccountId> = std::iter::once(account)
+                    .chain(self.accounts.iter().map(|a| a.record.id).filter(|id| self.shared_under(*id, account)))
+                    .collect();
+                self.ai.retain(|id, _| !gone.contains(id));
+                for &id in &gone {
+                    self.outbox_tracker.clear_account(id);
+                    self.uncertain_sends.clear_account(id);
+                }
+                if self.open_sent_for.is_some_and(|id| gone.contains(&id)) {
+                    self.open_sent_for = None;
+                }
+                if self.settings.as_ref().is_some_and(|st| gone.contains(&st.account)) {
+                    self.settings = None;
+                }
+                if self.account.is_some_and(|id| gone.contains(&id)) {
+                    self.ai_panel.reset();
+                    self.account = None;
+                    self.outbox.clear();
+                    self.draft_subjects.clear();
+                    self.mailboxes.clear();
+                    self.threads.clear();
+                    self.close_reader();
+                }
+                self.toast(crate::settings::removal_done(&address, purge), false);
                 self.dirty = true;
             }
             (Tag::QuickSteps(account), Done::Query(QueryResult::QuickSteps { steps }))
@@ -812,15 +1436,18 @@ impl DesktopApp {
                 }
                 self.toast("Đã lưu thư mẫu vào thư mục Mẫu.", false);
                 self.dirty = true;
+                self.compose_settled();
             }
             (Tag::Reopened { toast }, Done::Command(CommandResult::Draft { draft })) => {
-                self.compose = Some(Compose::from_draft(&draft));
+                // Stored by the engine: a window closed meanwhile stays closed.
+                let closing = self.compose.as_ref().is_some_and(|c| c.closing);
+                self.compose = (!closing).then(|| Compose::from_draft(&draft));
                 self.toast(toast, false);
                 self.dirty = true;
             }
             (Tag::Spelling, Done::Query(QueryResult::SpellCheck { subject, body })) => {
                 if let Some(c) = &mut self.compose {
-                    c.busy = false;
+                    c.stored();
                     let found: Vec<String> = [(&c.subject, &subject), (&c.text, &body)]
                         .into_iter()
                         .flat_map(|(text, list)| {
@@ -839,16 +1466,22 @@ impl DesktopApp {
                         format!("Chính tả ({}): {}", found.len(), found.join("; "))
                     });
                 }
+                self.compose_settled();
             }
-            (Tag::Attached { filename }, Done::Command(CommandResult::Attachment { blob })) => {
-                if let Some(c) = &mut self.compose {
-                    let content_type = content_type_for(&filename).to_owned();
-                    c.attachments.push(vietmail_engine::DraftAttachment { filename, content_type, blob });
+            (Tag::Attached { filename, draft }, Done::Command(CommandResult::Attachment { blob })) => {
+                match self.compose.as_mut().filter(|c| c.draft == draft) {
+                    Some(c) => {
+                        c.uploads = c.uploads.saturating_sub(1);
+                        let content_type = content_type_for(&filename).to_owned();
+                        c.attachments.push(vietmail_engine::DraftAttachment { filename, content_type, blob });
+                    }
+                    None => self.toast(texts::compose::attachment_dropped(&filename), true),
                 }
+                self.compose_settled();
             }
             (Tag::Salutation, Done::Query(QueryResult::Salutation { missing })) => {
                 if let Some(c) = &mut self.compose {
-                    c.busy = false;
+                    c.stored();
                     c.hint = Some(if missing.is_empty() {
                         "Lời chào, giới thiệu và lời kết đã đầy đủ.".into()
                     } else {
@@ -858,13 +1491,21 @@ impl DesktopApp {
                         )
                     });
                 }
+                self.compose_settled();
             }
             (Tag::AccountAdded, Done::Account(record)) => {
                 self.account_form = None;
                 self.oauth_job = None;
-                self.toast(format!("Đã thêm {}: đang đồng bộ…", record.address.addr), false);
-                self.select_account(record.id);
-                self.changed("", None, Command::SyncNow { account: record.id });
+                self.toast(format!("Đã thêm {}.", record.address.addr), false);
+                self.open_synced(&record);
+            }
+            (Tag::GoogleSignIn { attempt }, Done::Account(record)) => self.signed_in(attempt, &record),
+            (Tag::FirstSync(account), Done::Command(CommandResult::Synced { report })) => {
+                if let Some(i) = self.syncing.iter().position(|(a, _)| *a == account) {
+                    let (_, address) = self.syncing.remove(i);
+                    self.toast(texts::google::synced(&address, report.new_messages), false);
+                }
+                self.dirty = true;
             }
             (Tag::Print, Done::Command(CommandResult::Print { document, html })) => {
                 self.save_print(&document.subject, &html)
@@ -882,11 +1523,27 @@ impl DesktopApp {
     }
 
     fn on_error(&mut self, tag: Tag, e: &ErrorCode) {
+        if matches!(tag, Tag::OpenDraft) {
+            self.opening_draft = false;
+        }
         match tag {
-            Tag::OpenVietCalendar => self.toast(
-                "Không mở được VietCalendar. Vui lòng kiểm tra cài đặt VietCalendar trong mục Tích hợp.",
-                true,
-            ),
+            Tag::AiSettings { account, revision } => self.ai_settings_arrived(account, revision, Err(e.clone())),
+            Tag::AiLink { account, attempt } => self.ai_linked(account, attempt, Some(e)),
+            Tag::AiSaved { account, .. } => {
+                self.ai_saving = None;
+                self.ai.remove(&account);
+                match self.settings.as_mut().filter(|s| s.account == account) {
+                    Some(st) => {
+                        st.busy = false;
+                        st.note = Some((texts::error(e), true));
+                    }
+                    None => self.toast(texts::error(e), true),
+                }
+                self.request_ai_settings(account);
+            }
+            Tag::AiRun { request } => self.ai_answered(request, Err(e)),
+            Tag::OpenVietCalendar => self
+                .toast("Không mở được VietCalendar. Vui lòng kiểm tra cài đặt VietCalendar trong mục Tích hợp.", true),
             Tag::ReadAloud => self.read_aloud_error(e),
             Tag::DictationPaused(draft) | Tag::DictationPoll(draft) => {
                 if self.speech.dictation.as_ref().is_some_and(|s| s.draft == draft) {
@@ -900,20 +1557,37 @@ impl DesktopApp {
             Tag::Read(id) => {
                 self.views.insert(id, Err(texts::error(e)));
             }
-            Tag::Ai(id) => {
-                self.ai.insert(id, AiPanel::Error(texts::error(e)));
-            }
-            Tag::Sent => {
-                if let Some(c) = &mut self.compose {
-                    c.busy = false;
+            Tag::Sent { draft, .. } => {
+                self.toasts.retain(|t| t.sending != Some(draft));
+                if let Some(mut c) = self.sending_drafts.remove(&draft) {
+                    c.failed();
                     if matches!(e, ErrorCode::PossibleMissingAttachment { .. }) {
                         c.reminder = Some(texts::error(e));
+                        if self.compose.is_none() {
+                            self.compose = Some(c);
+                        }
                         return;
                     }
+                    if self.compose.is_none() {
+                        self.compose = Some(c);
+                    }
                 }
-                self.toast(texts::error(e), true);
+                self.error_toast(texts::send_error(e), e);
             }
-            Tag::SettingsSaved { .. } | Tag::Settings | Tag::AccountRemoved => {
+            Tag::Undone { .. } => {
+                let text = match e {
+                    ErrorCode::InvalidTransition { .. } | ErrorCode::NotFound { .. } => {
+                        outbox::TOAST_UNDO_TOO_LATE.to_owned()
+                    }
+                    other => texts::error(other),
+                };
+                self.error_toast(text, e);
+            }
+            Tag::ResolveReview { account, item, .. } => {
+                self.uncertain_sends.resolve_failed(account, item);
+                self.error_toast(texts::error(e), e);
+            }
+            Tag::SettingsSaved { .. } | Tag::Settings | Tag::AccountRemoved { .. } => {
                 if let Some(st) = &mut self.settings {
                     st.busy = false;
                     st.note = Some((texts::error(e), true));
@@ -932,28 +1606,161 @@ impl DesktopApp {
                         _ => texts::error(e),
                     };
                     f.stop_waiting(Some(text));
+                } else {
+                    // The dialog was closed while the sign-in was finishing.
+                    self.toast(texts::error(e), true);
                 }
             }
+            Tag::GoogleSignIn { attempt } => self.sign_in_failed(attempt, e),
+            // The engine reported it (`SyncFailed`), except a first transient failure, which the
+            // event leaves quiet for background passes: the user is waiting on this one.
+            Tag::FirstSync(account) => {
+                self.syncing.retain(|(a, _)| *a != account);
+                if outbox::is_transient(e)
+                    && self.sync_failures.get(&account).copied().unwrap_or(0) < TRANSIENT_SYNC_FAILURES_SHOWN
+                {
+                    self.error_toast(format!("Đồng bộ thất bại: {}", texts::error(e)), e);
+                }
+                self.dirty = true;
+            }
+            Tag::DemoSeeded => self.toast(format!("Không tạo được hộp thư mẫu: {}", texts::error(e)), true),
             Tag::Saved
             | Tag::Salutation
             | Tag::Spelling
             | Tag::Scheduled
             | Tag::TemplateSaved
-            | Tag::Reopened { .. } => {
+            | Tag::Reopened { .. }
+            | Tag::OpenDraft => {
                 if let Some(c) = &mut self.compose {
-                    c.busy = false;
+                    c.failed();
                 }
                 self.toast(texts::error(e), true);
             }
-            _ => self.toast(texts::error(e), true),
+            Tag::Attached { filename, draft } => {
+                if let Some(c) = self.compose.as_mut().filter(|c| c.draft == draft) {
+                    c.uploads = c.uploads.saturating_sub(1);
+                }
+                self.toast(format!("Không đính kèm được {filename}: {}", texts::error(e)), true);
+                self.compose_settled();
+            }
+            _ => self.error_toast(texts::error(e), e),
         }
     }
 
     // ---- user requests -----------------------------------------------------------------
 
-    fn new_draft(&self, kind: DraftKind) {
+    fn new_draft(&mut self, kind: DraftKind) {
         if let Some(account) = self.account {
-            self.command(Tag::OpenDraft, Command::CreateDraft { account, kind });
+            self.open_draft(move |host| async move {
+                host.engine().execute(Command::CreateDraft { account, kind }).await.map(Done::Command)
+            });
+        }
+    }
+
+    /// Opens another draft in the compose window (its answer comes as [`Tag::OpenDraft`]). The
+    /// open draft gives way only after its edits are stored: they are saved in the same job,
+    /// before `open` runs, and the window stays read-only until the answer. While the open draft
+    /// is still saving, sending or uploading a file, nothing else opens.
+    fn open_draft<F, Fut>(&mut self, open: F)
+    where
+        F: FnOnce(Arc<Host>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<Done, ErrorCode>> + Send + 'static,
+    {
+        if self.opening_draft {
+            self.toast(texts::compose::WAIT, true);
+            return;
+        }
+        let save = match &mut self.compose {
+            Some(c) if c.pending() => {
+                self.toast(texts::compose::WAIT, true);
+                return;
+            }
+            Some(c) => {
+                c.busy = true;
+                c.has_unsaved_changes().then(|| {
+                    let content = c.content();
+                    c.saving = Some(content.clone());
+                    (c.account, c.draft, content)
+                })
+            }
+            None => None,
+        };
+        self.opening_draft = true;
+        self.bridge.run(Tag::OpenDraft, move |host| async move {
+            if let Some((account, draft, content)) = save {
+                host.engine().execute(Command::UpdateDraft { account, draft, content }).await?;
+            }
+            open(host).await
+        });
+    }
+
+    /// A draft the engine gave back for the compose window (new, undone or reopened).
+    fn show_draft(&mut self, draft: &vietmail_engine::Draft) {
+        if draft.outbox.is_some() {
+            // Waiting to go out: editing it here would not change what is sent.
+            if let Some(c) = &mut self.compose {
+                c.failed();
+            }
+            self.toast(texts::compose::IN_OUTBOX, true);
+            return;
+        }
+        self.compose = Some(Compose::from_draft(draft));
+    }
+
+    /// Opens the saved draft whose copy in Thư nháp is `message` (also after a restart: the
+    /// draft is stored with the account, not kept by the window).
+    fn edit_saved_draft(&mut self, message: MessageId) {
+        let Some(account) = self.account else { return };
+        self.open_draft(move |host| async move {
+            let QueryResult::Drafts { drafts } = host.engine().query(Query::Drafts { account }).await? else {
+                return Ok(Done::Query(QueryResult::Draft { draft: None }));
+            };
+            let draft = drafts.into_iter().find(|d| d.message == Some(message));
+            Ok(Done::Query(QueryResult::Draft { draft }))
+        });
+    }
+
+    /// The user closed the compose window: unsaved edits are stored first, and pending work
+    /// (a save, a send, a file upload) finishes before it closes. A failure keeps it open.
+    fn close_compose(&mut self) {
+        let Some(c) = &mut self.compose else { return };
+        if c.pending() {
+            c.closing = true;
+        } else if c.has_unsaved_changes() {
+            c.closing = true;
+            self.on_compose_intent(ComposeIntent::Save);
+        } else {
+            self.compose = None;
+        }
+    }
+
+    /// Keep the desktop alive while the editor stores changes or an immediate-close send commits
+    /// to the outbox. A failed save clears `closing`, leaving the error and input on screen.
+    fn desktop_close(&mut self, requested: bool) -> Option<egui::ViewportCommand> {
+        let compose_work = self.compose.as_ref().is_some_and(|c| c.pending() || c.has_unsaved_changes());
+        if requested && (compose_work || !self.sending_drafts.is_empty()) {
+            if compose_work {
+                self.close_compose();
+            }
+            self.quit_after_save = true;
+            return Some(egui::ViewportCommand::CancelClose);
+        }
+        if self.quit_after_save
+            && !self.compose.as_ref().is_some_and(|c| c.closing)
+            && self.sending_drafts.is_empty()
+        {
+            self.quit_after_save = false;
+            if self.compose.is_none() {
+                return Some(egui::ViewportCommand::Close);
+            }
+        }
+        None
+    }
+
+    /// Pending compose work ended well: a window the user closed meanwhile closes now.
+    fn compose_settled(&mut self) {
+        if self.compose.as_ref().is_some_and(|c| c.closing && !c.pending()) {
+            self.close_compose();
         }
     }
 
@@ -962,6 +1769,7 @@ impl DesktopApp {
         let summary = self.records.get(&message).map(MessageSummary::of);
         let keyword = |k: &str| Keyword::new(k);
         match intent {
+            ReadIntent::Ai { action } => self.ask_ai(account, message, action),
             ReadIntent::Reply { all } => self.new_draft(DraftKind::Reply { message, all }),
             ReadIntent::Forward => self.new_draft(DraftKind::Forward { message, as_attachment: false }),
             ReadIntent::TogglePin => {
@@ -984,7 +1792,7 @@ impl DesktopApp {
             }
             ReadIntent::MarkUnread => {
                 if let Ok(k) = keyword(Keyword::SEEN) {
-                    self.open.clear();
+                    self.close_reader();
                     self.changed(
                         "Đã đánh dấu chưa đọc.",
                         None,
@@ -992,24 +1800,43 @@ impl DesktopApp {
                     );
                 }
             }
+            // The bar acts on the whole open conversation, like Gmail and Outlook.
             ReadIntent::Archive => {
-                self.open.retain(|m| *m != message);
-                self.changed("Đã lưu trữ.", None, Command::ArchiveMessage { account, message });
+                // Only what sits in the open folder: archiving takes mail out of Hộp thư đến,
+                // never the user's own replies out of Đã gửi.
+                let mut ids = self.conversation_of(message);
+                if let Some(open) = self.mailbox {
+                    ids.retain(|m| *m == message || self.records.get(m).is_none_or(|r| r.mailboxes.contains(&open)));
+                }
+                let n = ids.len();
+                let whole = self.open.contains(&message);
+                for message in ids {
+                    self.remove_from_reader(message);
+                    self.changed("", None, Command::ArchiveMessage { account, message });
+                }
+                if whole {
+                    self.close_reader();
+                }
+                self.toast(if n == 1 { "Đã lưu trữ.".to_owned() } else { format!("Đã lưu trữ {n} thư.") }, false);
             }
             ReadIntent::Delete => {
-                self.open.retain(|m| *m != message);
-                self.changed("Đã chuyển vào thùng rác.", None, Command::DeleteMessage { account, message });
+                let ids = self.conversation_of(message);
+                self.delete_messages(account, ids);
             }
             ReadIntent::ReportSpam => {
-                self.open.retain(|m| *m != message);
+                self.remove_from_reader(message);
                 self.changed(
                     "Đã báo cáo thư rác.",
                     None,
                     Command::ReportMessage { account, message, kind: ReportKind::Spam },
                 );
             }
+            ReadIntent::NotJunk => {
+                self.remove_from_reader(message);
+                self.changed("Đã chuyển vào Hộp thư đến.", None, Command::MarkNotJunk { account, message });
+            }
             ReadIntent::ReportPhishing => {
-                self.open.retain(|m| *m != message);
+                self.remove_from_reader(message);
                 self.changed(
                     "Đã báo cáo lừa đảo.",
                     None,
@@ -1020,23 +1847,31 @@ impl DesktopApp {
             ReadIntent::ImmersiveReader => {
                 self.query(Tag::ImmersiveReader(account, message), Query::ImmersiveReader { account, message })
             }
-            ReadIntent::AllowImages { sender } => {
-                self.changed(
-                    "Đã cho phép ảnh từ người gửi này.",
-                    Some(message),
-                    Command::AllowRemoteImages { account, sender, allow: true },
-                );
-            }
             ReadIntent::Unsubscribe => {
                 self.changed("Đã gửi yêu cầu hủy đăng ký.", None, Command::Unsubscribe { account, message })
             }
-            ReadIntent::OpenLink { href } => self.pending_link = Some(href),
+            ReadIntent::OpenLink { href } => {
+                let view = self.views.get(&message).and_then(|v| v.as_ref().ok());
+                let in_junk = summary.as_ref().is_some_and(|s| s.junk) || self.in_junk(message);
+                match reading::link_risk(&href, view, in_junk) {
+                    Some(risk) => self.pending_link = Some((href, risk)),
+                    None => {
+                        if let Err(e) = open_url(&href) {
+                            self.toast(texts::error(&e), true);
+                        }
+                    }
+                }
+            }
             ReadIntent::Rsvp { response } => {
                 self.command(Tag::Answered(message), Command::RespondToInvitation { account, message, response });
             }
             ReadIntent::OpenVietCalendar => {
-                if let Some(event) = self.views.get(&message).and_then(|view| view.as_ref().ok())
-                    .and_then(|view| view.invitation.as_ref()).map(|invitation| invitation.event.clone())
+                if let Some(event) = self
+                    .views
+                    .get(&message)
+                    .and_then(|view| view.as_ref().ok())
+                    .and_then(|view| view.invitation.as_ref())
+                    .map(|invitation| invitation.event.clone())
                 {
                     self.bridge.run(Tag::OpenVietCalendar, move |host| async move {
                         host.open_in_vietcalendar(account, &event)?;
@@ -1071,7 +1906,7 @@ impl DesktopApp {
                     .mailbox
                     .or_else(|| self.records.get(&message).and_then(|r| r.mailboxes.iter().next().copied()));
                 if let Some(from) = from {
-                    self.open.retain(|m| *m != message);
+                    self.remove_from_reader(message);
                     self.changed("Đã chuyển thư.", None, Command::MoveMessage { account, message, from, to: mailbox });
                 }
             }
@@ -1102,7 +1937,7 @@ impl DesktopApp {
                 let trash =
                     self.mailboxes.iter().find(|m| m.record.role == Some(MailboxRole::Trash)).map(|m| m.record.id);
                 if let (Some(sender), Some(to), Some(mailbox)) = (sender, trash, self.mailbox) {
-                    self.open.clear();
+                    self.close_reader();
                     self.command(Tag::Swept, Command::Sweep { account, mailbox, sender, mode, to });
                 }
             }
@@ -1114,27 +1949,6 @@ impl DesktopApp {
                     };
                     self.changed(toast, None, Command::SetFocusOverride { account, sender, focus: Some(focus) });
                 }
-            }
-            ReadIntent::AiSummarize => {
-                self.ai.insert(message, AiPanel::Busy);
-                let language = vietmail_core_types::AiLanguage::Vietnamese;
-                self.command(Tag::Ai(message), Command::SummarizeThread { account, message, language });
-            }
-            ReadIntent::AiTranslate { target } => {
-                self.ai.insert(message, AiPanel::Busy);
-                self.command(Tag::Ai(message), Command::TranslateMessage { account, message, target });
-            }
-            ReadIntent::AiSuggestReplies => {
-                self.ai.insert(message, AiPanel::Busy);
-                let language = vietmail_core_types::AiLanguage::Vietnamese;
-                self.command(Tag::Ai(message), Command::SuggestReplies { account, message, language });
-            }
-            ReadIntent::AiUseReply { text } => {
-                self.toast("Đã mở bản nháp trả lời: đọc lại rồi tự bấm Gửi.", false);
-                self.command(Tag::OpenDraft, Command::CreateSmartReplyDraft { account, message, text });
-            }
-            ReadIntent::AiDismiss => {
-                self.ai.remove(&message);
             }
             ReadIntent::ExportInvoices => {
                 let picked = rfd::FileDialog::new()
@@ -1172,7 +1986,7 @@ impl DesktopApp {
             }
             ReadIntent::Snooze { choice } => {
                 let wake_at = choice.wake_at(self.clock.now_utc());
-                self.open.retain(|m| *m != message);
+                self.remove_from_reader(message);
                 let toast = format!("Đã tạm ẩn đến {}.", texts::date_time(wake_at));
                 self.changed(&toast, None, Command::Snooze { account, message, wake_at });
             }
@@ -1181,7 +1995,29 @@ impl DesktopApp {
 
     fn on_compose_intent(&mut self, intent: ComposeIntent) {
         let Some(c) = &mut self.compose else { return };
+        // One job at a time: a second click (or the reminder's "Vẫn gửi") while a save or send
+        // runs would store or send twice; a file still uploading would be missing from it.
+        let blocked = match intent {
+            ComposeIntent::PauseDictation | ComposeIntent::StopDictation => false,
+            ComposeIntent::AttachFiles { .. } => c.busy,
+            _ => c.pending(),
+        };
+        if blocked {
+            return;
+        }
         let (account, draft, content) = (c.account, c.draft, c.content());
+        if matches!(
+            intent,
+            ComposeIntent::Save
+                | ComposeIntent::Send { .. }
+                | ComposeIntent::SendAt { .. }
+                | ComposeIntent::SpellCheck
+                | ComposeIntent::CheckSalutation
+                | ComposeIntent::ConvertToLinks
+                | ComposeIntent::ChangeFrom { .. }
+        ) {
+            c.saving = Some(content.clone());
+        }
         match intent {
             ComposeIntent::StartDictation => self.start_dictation(),
             ComposeIntent::PauseDictation => self.pause_dictation(),
@@ -1191,13 +2027,41 @@ impl DesktopApp {
                 self.command(Tag::Saved, Command::UpdateDraft { account, draft, content });
             }
             ComposeIntent::Send { acknowledge } => {
+                if content.to.is_empty() && content.cc.is_empty() && content.bcc.is_empty() {
+                    c.saving = None;
+                    c.hint = Some(texts::error(&ErrorCode::InvalidInput {
+                        field: vietmail_core_types::InputField::Draft,
+                    }));
+                    return;
+                }
+                let attached = !content.attachments.is_empty() || !content.cloud_links.is_empty() || c.forwarded;
+                if !attached
+                    && !acknowledge
+                    && let Some(matched_phrase) = vietmail_model::attachment_mention(&content.subject, &content.text)
+                {
+                    c.saving = None;
+                    c.reminder = Some(texts::error(&ErrorCode::PossibleMissingAttachment { matched_phrase }));
+                    return;
+                }
                 c.busy = true;
                 c.reminder = None;
-                let seconds = self.undo_seconds;
-                self.bridge.run(Tag::Sent, move |host| async move {
+                // Gmail-style: close the compose window right away and show "Đang gửi…".
+                if let Some(sent) = self.compose.take() {
+                    self.sending_drafts.insert(draft, sent);
+                }
+                self.toasts.push(Toast {
+                    text: outbox::TOAST_SENDING.to_owned(),
+                    error: false,
+                    until: Instant::now() + Duration::from_secs(30),
+                    undo: None,
+                    sending: Some(draft),
+                    detail: None,
+                    show_detail: false,
+                });
+                self.bridge.run(Tag::Sent { account, draft }, move |host| async move {
                     let engine = host.engine();
                     engine.execute(Command::UpdateDraft { account, draft, content }).await?;
-                    let schedule = SendSchedule::UndoWindow { seconds };
+                    let schedule = SendSchedule::UndoWindow { seconds: UNDO_SEND_SECONDS };
                     engine
                         .execute(Command::Send { account, draft, schedule, acknowledge_no_attachment: acknowledge })
                         .await
@@ -1246,21 +2110,6 @@ impl DesktopApp {
                     engine.execute(Command::ChangeDraftFrom { account, draft, to_account: to }).await.map(Done::Command)
                 });
             }
-            ComposeIntent::Rewrite { tone, audience } => {
-                c.busy = true;
-                let tag = Tag::Reopened {
-                    toast: "Trợ lý AI đã viết lại bản nháp: hãy đọc lại trước khi gửi.".into()
-                };
-                let language = vietmail_core_types::AiLanguage::Vietnamese;
-                self.bridge.run(tag, move |host| async move {
-                    let engine = host.engine();
-                    engine.execute(Command::UpdateDraft { account, draft, content }).await?;
-                    engine
-                        .execute(Command::RewriteDraft { account, draft, tone, audience, language })
-                        .await
-                        .map(Done::Command)
-                });
-            }
             ComposeIntent::Discard => self.command(Tag::Discarded, Command::DiscardDraft { account, draft }),
             ComposeIntent::AttachFiles { images } => {
                 let mut dialog =
@@ -1271,7 +2120,7 @@ impl DesktopApp {
                 for path in dialog.pick_files().unwrap_or_default() {
                     let filename = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     match std::fs::read(&path) {
-                        Ok(data) => self.command(Tag::Attached { filename }, Command::PutAttachment { account, data }),
+                        Ok(data) => self.attach(account, draft, filename, data),
                         Err(e) => self.toast(format!("Không đọc được {filename}: {e}"), true),
                     }
                 }
@@ -1287,6 +2136,35 @@ impl DesktopApp {
         }
     }
 
+    /// Stores a picked file for `draft`; it joins the draft's attachments when stored.
+    fn attach(&mut self, account: AccountId, draft: DraftId, filename: String, data: Vec<u8>) {
+        if let Some(c) = self.compose.as_mut().filter(|c| c.draft == draft) {
+            c.uploads += 1;
+        }
+        self.command(Tag::Attached { filename, draft }, Command::PutAttachment { account, data });
+    }
+
+    /// A copy of a draft: marked `$draft`, or kept in the account's Thư nháp.
+    fn is_draft(&self, record: &MessageRecord) -> bool {
+        record.keywords.iter().any(|k| k.as_str() == Keyword::DRAFT)
+            || self
+                .mailboxes
+                .iter()
+                .any(|m| m.record.role == Some(MailboxRole::Drafts) && record.mailboxes.contains(&m.record.id))
+    }
+
+    /// `child` is a shared mailbox mounted under `parent`.
+    fn shared_under(&self, child: AccountId, parent: AccountId) -> bool {
+        self.accounts
+            .iter()
+            .any(|a| a.record.id == child && a.record.shared.as_ref().is_some_and(|s| s.parent == parent))
+    }
+
+    /// Shared mailboxes mounted under `parent`.
+    fn shared_mailboxes(&self, parent: AccountId) -> usize {
+        self.accounts.iter().filter(|a| a.record.shared.as_ref().is_some_and(|s| s.parent == parent)).count()
+    }
+
     fn my_address(&self) -> Option<String> {
         let account = self.account?;
         self.accounts.iter().find(|a| a.record.id == account).map(|a| a.record.address.addr.clone())
@@ -1295,6 +2173,13 @@ impl DesktopApp {
     /// The account's folders as (id, shown name), in list order.
     fn folder_list(&self) -> Vec<(MailboxId, String)> {
         self.mailboxes.iter().map(|m| (m.record.id, folder_name(&m.record))).collect()
+    }
+
+    /// Whether the message sits in the account's Thư rác.
+    fn in_junk(&self, message: MessageId) -> bool {
+        self.records.get(&message).is_some_and(|r| {
+            self.mailboxes.iter().any(|m| m.record.role == Some(MailboxRole::Junk) && r.mailboxes.contains(&m.record.id))
+        })
     }
 
     fn read_context(&self, record: &MessageRecord, folders: &[(MailboxId, String)]) -> ReadContext {
@@ -1330,11 +2215,8 @@ impl DesktopApp {
             } else {
                 Vec::new()
             },
-            ai: self.ai.get(&record.id).cloned(),
-            in_junk: self
-                .mailboxes
-                .iter()
-                .any(|m| m.record.role == Some(MailboxRole::Junk) && record.mailboxes.contains(&m.record.id)),
+            in_junk: self.in_junk(record.id),
+            ai: self.ai_ready().map(|p| crate::ai::provider_name(p.kind)),
         }
     }
 
@@ -1342,26 +2224,28 @@ impl DesktopApp {
         let Some(account) = self.account else { return };
         let address = self.my_address().unwrap_or_default();
         let mut settings = Settings::new(account, address);
-        settings.undo_send_seconds = self.undo_seconds;
         settings.trust = Some(crate::settings::TrustSetup::detect(&self.data_dir));
         settings.veco = Some(self.veco.status());
         settings.integrations = Some(crate::integrations::detect(&self.data_dir));
+        if let Some((_, status)) = self.ai.get(&account) {
+            settings.ai.set_status(status.clone(), self.gemini_available);
+        }
+        if self.ai_link.as_ref().is_some_and(|(a, _, _)| *a == account) {
+            settings.ai.linking = Some(Instant::now());
+        }
         self.settings = Some(settings);
+        self.request_ai_settings(account);
         self.query(Tag::Settings, Query::Rules { account });
         self.query(Tag::Settings, Query::Signatures { account });
         self.query(Tag::Settings, Query::SecurityPolicy { account });
         self.query(Tag::Settings, Query::AutoReply { account });
-        self.query(Tag::Settings, Query::AiSettings { account });
         self.query(Tag::QuickSteps(account), Query::QuickSteps { account });
     }
 
     fn on_settings_intent(&mut self, intent: SettingsIntent) {
-        // A window preference: kept on this machine, nothing for the engine to do.
-        if let SettingsIntent::UndoSendSeconds(seconds) = intent {
-            self.undo_seconds = crate::prefs::clamp_undo(seconds);
-            if let Some(st) = &mut self.settings {
-                st.undo_send_seconds = self.undo_seconds;
-                st.note = Some((format!("Thư gửi đi sẽ chờ {} giây để bạn kịp hoàn tác.", self.undo_seconds), false));
+        if let SettingsIntent::Ai(intent) = intent {
+            if let Some(account) = self.settings.as_ref().map(|s| s.account) {
+                self.on_ai_intent(account, intent);
             }
             return;
         }
@@ -1421,32 +2305,19 @@ impl DesktopApp {
                     Command::ConfirmKeyFingerprint { account, fingerprint },
                 );
             }
-            SettingsIntent::SaveAi { config, api_key } => {
-                let api_key = api_key.map(vietmail_engine::AiApiKey::new);
-                let tag = saved("Đã lưu cấu hình Trợ lý AI.");
-                self.bridge.run(tag, move |host| async move {
-                    let engine = host.engine();
-                    engine.execute(Command::ConfigureAi { account, config, api_key }).await?;
-                    engine.query(Query::AiSettings { account }).await.map(Done::Query)
-                });
-            }
-            SettingsIntent::ClearAi => {
-                let tag = saved("Đã xóa cấu hình và API key.");
-                self.bridge.run(tag, move |host| async move {
-                    let engine = host.engine();
-                    engine.execute(Command::ClearAi { account }).await?;
-                    engine.query(Query::AiSettings { account }).await.map(Done::Query)
-                });
-            }
             SettingsIntent::RefreshShared => self.command(saved("Đã gắn"), Command::RefreshSharedMailboxes { account }),
             SettingsIntent::ResumeAccount => {
                 self.command(saved("Đã tiếp tục đồng bộ."), Command::ResumeAccount { account })
             }
             SettingsIntent::RemoveAccount { purge } => {
-                self.command(Tag::AccountRemoved, Command::RemoveAccount { account, purge_local_data: purge });
+                let address = st.address.clone();
+                self.command(
+                    Tag::AccountRemoved { account, address, purge },
+                    Command::RemoveAccount { account, purge_local_data: purge },
+                );
             }
-            // Answered at the top: a window preference never reaches the engine.
-            SettingsIntent::UndoSendSeconds(_) => {}
+            // Answered at the top: the AI tab has its own requests.
+            SettingsIntent::Ai(_) => {}
         }
     }
 
@@ -1489,48 +2360,174 @@ impl DesktopApp {
                     .run(Tag::AccountAdded, move |host| async move { host.add_account(new).await.map(Done::Account) });
             }
             Ok(NewRequest::OAuth(new)) => {
-                form.start_waiting(Instant::now());
+                // One browser sign-in at a time: this one replaces a Google try still waiting,
+                // unless that one is already finishing.
+                if !self.stop_browser_job() {
+                    return;
+                }
+                self.sign_in.cancel();
+                if let Some(form) = &mut self.account_form {
+                    form.start_waiting(Instant::now());
+                }
                 // The PKCE flow waits on a loopback port for up to five minutes: on the engine
                 // runtime, never on the UI thread, and abortable from the form.
-                self.oauth_job = Some(self.bridge.run_abortable(Tag::AccountAdded, move |host| async move {
+                let attempt = self.browser_attempt();
+                let host_attempt = attempt.clone();
+                let task = self.bridge.run_abortable(Tag::AccountAdded, move |host| async move {
                     let browser = system_browser()?;
-                    host.add_account_oauth(new, browser).await.map(Done::Account)
-                }));
+                    host.add_account_oauth_attempt(new, browser, &host_attempt).await.map(Done::Account)
+                });
+                self.oauth_job = Some(BrowserJob { task, attempt });
             }
             Err(e) => form.error = Some(e),
         }
     }
 
-    /// "Đăng nhập bằng Google": the host finds the address and sets up Gmail; abortable like
-    /// any browser sign-in.
-    fn sign_in_with_google(&mut self) {
-        let Some(form) = &mut self.account_form else { return };
-        form.start_waiting(Instant::now());
-        self.oauth_job = Some(self.bridge.run_abortable(Tag::AccountAdded, move |host| async move {
+    /// "Đăng nhập với Google" from the first-run screen, the add-account dialog or a reconnect
+    /// block. One browser sign-in runs at a time: a new try aborts the one waiting, whose reply
+    /// (should it still come) is stale. The host finds the address (adding the same Gmail again
+    /// reconnects it, no duplicate) and gives each try its own loopback port.
+    fn start_google(&mut self, purpose: Purpose) {
+        if !self.stop_browser_job() {
+            return;
+        }
+        let now = Instant::now();
+        let attempt = self.sign_in.start(purpose, now);
+        if let Some(form) = &mut self.account_form {
+            if purpose == Purpose::Add {
+                form.start_waiting(now);
+            } else if form.waiting() {
+                // The dialog's own browser sign-in was just replaced.
+                form.stop_waiting(None);
+            }
+        }
+        let oauth = self.browser_attempt();
+        let host_attempt = oauth.clone();
+        let reconnect = match purpose {
+            Purpose::Add => None,
+            Purpose::Reconnect(account) => Some(account),
+        };
+        let task = self.bridge.run_abortable(Tag::GoogleSignIn { attempt }, move |host| async move {
             let browser = system_browser()?;
-            host.add_google_account(browser).await.map(Done::Account)
-        }));
+            host.google_account_attempt(reconnect, browser, &host_attempt).await.map(Done::Account)
+        });
+        self.oauth_job = Some(BrowserJob { task, attempt: oauth });
+    }
+
+    /// Stops the browser sign-in running, if any, so another can start. `false` when it is
+    /// already finishing (the host is committing it): it stays, its reply will come, and the
+    /// user is told to wait.
+    fn stop_browser_job(&mut self) -> bool {
+        match &self.oauth_job {
+            Some(job) if !job.stop() => {
+                self.toast(texts::google::FINISHING_WAIT, false);
+                false
+            }
+            _ => {
+                self.oauth_job = None;
+                true
+            }
+        }
+    }
+
+    /// A Google sign-in finished: the window comes forward and opens the account (its Inbox
+    /// for a new one; a reconnected account stays where it was) while the first sync runs.
+    fn signed_in(&mut self, attempt: u64, record: &AccountRecord) {
+        let Some(purpose) = self.sign_in.settle(attempt) else {
+            // A cancelled or replaced try finished anyway: the account is stored (the list
+            // shows it) but the screen does not jump to it.
+            self.dirty = true;
+            return;
+        };
+        self.oauth_job = None;
+        let address = &record.address.addr;
+        let text = match purpose {
+            Purpose::Add => {
+                self.account_form = None;
+                format!("Đã đăng nhập {address}.")
+            }
+            Purpose::Reconnect(_) => format!("Đã đăng nhập lại {address}: thư và thư nháp vẫn giữ nguyên."),
+        };
+        self.toast(text, false);
+        self.open_synced(record);
+    }
+
+    /// A Google sign-in did not finish: the dialog (for a try it started) or the first-run
+    /// screen / reconnect block says why, with "Thử lại". Nothing was stored.
+    fn sign_in_failed(&mut self, attempt: u64, e: &ErrorCode) {
+        let Some(purpose) = self.sign_in.settle(attempt) else { return };
+        self.oauth_job = None;
+        let expected = match purpose {
+            Purpose::Add => None,
+            Purpose::Reconnect(account) => {
+                self.accounts.iter().find(|v| v.record.id == account).map(|v| v.record.address.addr.clone())
+            }
+        };
+        let text = sign_in::error_text(e, expected.as_deref());
+        match (purpose, &mut self.account_form) {
+            (Purpose::Add, Some(form)) => form.stop_waiting(Some(text)),
+            (Purpose::Reconnect(account), _) if self.account != Some(account) => {
+                // Its reconnect block is not on screen: say it in a toast as well.
+                self.toast(text.clone(), true);
+                self.sign_in.fail(purpose, text);
+            }
+            _ => self.sign_in.fail(purpose, text),
+        }
+    }
+
+    /// Opens `record`'s account and syncs it, with a progress line until the first sync answers.
+    fn open_synced(&mut self, record: &AccountRecord) {
+        let account = record.id;
+        if !self.syncing.iter().any(|(a, _)| *a == account) {
+            self.syncing.push((account, record.address.addr.clone()));
+        }
+        self.select_account(account);
+        self.command(Tag::FirstSync(account), Command::SyncNow { account });
+    }
+
+    /// "Xem thử hộp thư mẫu": seeds the offline sample mailbox (only into a store without
+    /// accounts) and lists the accounts again.
+    fn seed_demo(&self) {
+        let now = self.clock.now_utc();
+        self.bridge.run(Tag::DemoSeeded, move |host| async move {
+            crate::sample::seed_demo(&host, now)?;
+            host.engine().query(Query::Accounts).await.map(Done::Query)
+        });
+    }
+
+    /// The add-account dialog ("+ Tài khoản", "Tài khoản khác…").
+    fn open_account_form(&mut self) {
+        self.google_ready = account_form::google_configured_default(&self.data_dir);
+        self.account_form = Some(AccountForm::new(self.google_ready));
+    }
+
+    /// No account yet (and none being signed in): the first-run screen.
+    fn first_run(&self) -> bool {
+        self.accounts_loaded && self.accounts.is_empty() && self.syncing.is_empty()
     }
 
     /// "Nhập tệp Google OAuth JSON…": picks the downloaded client file and saves it beside the
     /// store (the host reads it from there).
     fn import_google_client(&mut self) {
         let Some(form) = &mut self.account_form else { return };
-        let picked = rfd::FileDialog::new()
-            .set_title(texts::google::PICK_TITLE)
-            .add_filter("JSON", &["json"])
-            .pick_file();
+        let picked =
+            rfd::FileDialog::new().set_title(texts::google::PICK_TITLE).add_filter("JSON", &["json"]).pick_file();
         if let Some(path) = picked {
             form.import_google_json(&self.data_dir, &path);
         }
     }
 
-    /// Stops a waiting browser sign-in (the form stays open for another try).
+    /// Stops the waiting browser sign-in, wherever it started (the dialog stays open for another
+    /// try); a reply that still comes is stale. A sign-in the host is already committing is not
+    /// stopped: its reply settles it as usual.
     fn cancel_sign_in(&mut self, note: Option<&str>) {
-        if let Some(job) = self.oauth_job.take() {
-            job.abort();
+        if !self.stop_browser_job() {
+            return;
         }
-        if let Some(form) = &mut self.account_form {
+        self.sign_in.cancel();
+        if let Some(form) = &mut self.account_form
+            && form.waiting()
+        {
             form.stop_waiting(note.map(str::to_owned));
         }
     }
@@ -1539,7 +2536,6 @@ impl DesktopApp {
     fn prefs(&self) -> Prefs {
         Prefs {
             theme: if self.dark { Theme::Dark } else { Theme::Light },
-            undo_send_seconds: self.undo_seconds,
             pane: self.pane,
             density: self.density,
         }
@@ -1613,8 +2609,7 @@ impl DesktopApp {
                     ui.add_space(6.0);
                 }
                 if widgets::header_button(ui, Icon::Plus, word("Tài khoản"), None, "Thêm tài khoản").clicked() {
-                    let google = account_form::google_configured_default(&self.data_dir);
-                    self.account_form = Some(AccountForm::new(google));
+                    self.open_account_form();
                 }
                 let settings = ui
                     .add_enabled_ui(self.account.is_some(), |ui| {
@@ -1706,9 +2701,9 @@ impl DesktopApp {
         if let Some(account) = self.account
             && !query.is_empty()
         {
-            self.open.clear();
+            self.close_reader();
             self.submitted_search.clone_from(&query);
-            self.query(Tag::Search(self.search_revision), Query::Search { account, query, mailbox: None });
+            self.ask_search(account, query);
         }
     }
 
@@ -1763,6 +2758,8 @@ impl DesktopApp {
         let mut pick_mailbox = None;
         let mut pick_label = None;
         let mut folder_action = None;
+        let mut reconnect = None;
+        let now = Instant::now();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             for a in &self.accounts {
@@ -1777,6 +2774,11 @@ impl DesktopApp {
                 }
                 if !selected {
                     continue;
+                }
+                if sign_in::can_reconnect(a)
+                    && let Some(action) = sign_in::reconnect_block(ui, a, self.google_ready, &self.sign_in, now)
+                {
+                    reconnect = Some((a.record.id, action));
                 }
                 ui.add_space(4.0);
                 for m in &self.mailboxes {
@@ -1798,7 +2800,7 @@ impl DesktopApp {
                             if widgets::menu_item(ui, Icon::Pen, "Đổi tên…").clicked() {
                                 folder_action = Some(FolderAction::Rename(m.record.id, m.record.name.clone()));
                             }
-                            if widgets::menu_item(ui, Icon::Trash, "Xoá thư mục").clicked() {
+                            if widgets::menu_item(ui, Icon::Trash, "Xóa thư mục").clicked() {
                                 folder_action = Some(FolderAction::Delete(m.record.id));
                             }
                         }
@@ -1821,8 +2823,11 @@ impl DesktopApp {
                     widgets::section_label(ui, "Nhãn");
                     for (keyword, name) in &self.label_names {
                         let on = self.label.as_ref().is_some_and(|(k, _)| k == keyword);
-                        let tip =
-                            if on { "Quay lại thư mục đang mở" } else { "Thư có nhãn này trong mọi thư mục" };
+                        let tip = if on {
+                            "Quay lại thư mục đang mở"
+                        } else {
+                            "Thư có nhãn này trong mọi thư mục"
+                        };
                         if widgets::label_row(ui, name, on).on_hover_text(tip).clicked() {
                             pick_label = Some((!on).then(|| (keyword.clone(), name.clone())));
                         }
@@ -1831,6 +2836,11 @@ impl DesktopApp {
                 ui.add_space(10.0);
             }
         });
+        match reconnect {
+            Some((account, ReconnectAction::Start)) => self.start_google(Purpose::Reconnect(account)),
+            Some((_, ReconnectAction::Cancel)) => self.cancel_sign_in(None),
+            None => {}
+        }
         if let Some(a) = pick_account {
             self.select_account(a);
         }
@@ -1875,6 +2885,16 @@ impl DesktopApp {
             submit = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             field.on_hover_text("Gõ không dấu cũng được; Enter để tìm");
             cleared = clear;
+            let syncing = self.account.and_then(|open| self.syncing.iter().find(|(a, _)| *a == open));
+            if let Some((_, address)) = syncing {
+                ui.add_space(8.0);
+                widgets::banner(ui, Tone::Info, Some(Icon::Refresh), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(texts::google::syncing(address));
+                    });
+                });
+            }
         });
         if submit {
             self.run_search();
@@ -1943,6 +2963,8 @@ impl DesktopApp {
                         unread: !s.seen,
                         pinned: s.pinned,
                         flagged: s.flagged,
+                        important: s.important,
+                        junk: s.junk,
                         count: 1,
                         selected: self.open == [m.id],
                         compact,
@@ -1990,11 +3012,8 @@ impl DesktopApp {
                 ui.add_space(40.0);
                 ui.vertical_centered(|ui| {
                     icons::show(ui, Icon::Inbox, 32.0, p.muted_fg);
-                    let text = if self.label.is_some() {
-                        "Không có thư mang nhãn này."
-                    } else {
-                        "Không có thư."
-                    };
+                    let text =
+                        if self.label.is_some() { "Không có thư mang nhãn này." } else { "Không có thư." };
                     ui.label(RichText::new(text).color(p.muted_fg));
                 });
             }
@@ -2014,6 +3033,8 @@ impl DesktopApp {
                     unread: t.unread > 0,
                     pinned: t.pinned,
                     flagged: t.flagged,
+                    important: t.important,
+                    junk: t.junk,
                     count: usize::try_from(t.total).unwrap_or(usize::MAX),
                     selected: self.selected_thread == Some(t.id),
                     compact,
@@ -2074,17 +3095,35 @@ impl DesktopApp {
             }
         });
         if back {
-            self.open.clear();
+            self.close_reader();
             return;
+        }
+        // A saved draft (also one saved before a restart) opens again in the compose window.
+        let draft =
+            self.open.iter().rev().filter_map(|id| self.records.get(id)).find(|r| self.is_draft(r)).map(|r| r.id);
+        if let Some(message) = draft {
+            ui.add_space(8.0);
+            let edit = widgets::banner(ui, Tone::Info, Some(Icon::Drafts), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(texts::compose::DRAFT_NOTE);
+                    widgets::button(ui, Kind::Primary, Some(Icon::Pen), texts::compose::EDIT, 30.0).clicked()
+                })
+                .inner
+            });
+            if edit {
+                self.edit_saved_draft(message);
+            }
         }
         ui.add_space(8.0);
         let width = ui.available_width();
         let room = (ui.available_height() - 62.0).max(80.0);
+        let mut ai_action = None;
         egui::ScrollArea::vertical().max_height(room).auto_shrink([false, false]).show(ui, |ui| {
             // Long words (addresses, links) must wrap, never widen the pane past the window.
             ui.set_max_width(width);
             ui.add(egui::Label::new(theme::bold(&head.subject, theme::SIZE_SUBJECT).color(p.heading)).wrap());
             ui.add_space(12.0);
+            ai_action = self.ai_panel.card(ui);
             let several = self.open.len() > 1;
             for id in &self.open {
                 let Some(record) = self.records.get(id) else { continue };
@@ -2100,6 +3139,9 @@ impl DesktopApp {
         });
         ui.add_space(8.0);
         self.quick_reply_box(ui, &head);
+        if let Some(action) = ai_action {
+            self.on_ai_panel(action);
+        }
         if let Some((message, i)) = intent {
             self.on_read_intent(message, i);
         }
@@ -2145,13 +3187,22 @@ impl DesktopApp {
             );
         }
         let Some(account) = self.account else { return };
-        if open {
+        if open && self.compose.as_ref().is_some_and(Compose::pending) {
+            // The typed reply stays in the box until the open draft is done.
+            self.toast(texts::compose::WAIT, true);
+        } else if open {
             let text = std::mem::take(&mut self.quick_reply).trim().to_owned();
             if text.is_empty() {
                 self.new_draft(DraftKind::Reply { message: to.id, all: false });
             } else {
                 self.toast("Đã mở bản nháp trả lời: đọc lại rồi bấm Gửi.", false);
-                self.command(Tag::OpenDraft, Command::CreateSmartReplyDraft { account, message: to.id, text });
+                let message = to.id;
+                self.open_draft(move |host| async move {
+                    host.engine()
+                        .execute(Command::CreateSmartReplyDraft { account, message, text })
+                        .await
+                        .map(Done::Command)
+                });
             }
         }
     }
@@ -2221,9 +3272,150 @@ impl DesktopApp {
         }
     }
 
+    /// "Xóa" from the reading pane: into Thùng rác with "Hoàn tác", or for good after one
+    /// confirmation ([`delete_plan`]).
+    fn delete_messages(&mut self, account: AccountId, ids: Vec<MessageId>) {
+        let trash = self.mailboxes.iter().find(|m| m.record.role == Some(MailboxRole::Trash)).map(|m| m.record.id);
+        match delete_plan(self.mailbox, trash) {
+            DeletePlan::MoveToTrash(trash) => self.trash_messages(account, ids, trash),
+            DeletePlan::Permanent => self.pending_purge = Some((account, ids)),
+        }
+    }
+
+    /// Moves each message from the folder it is seen in (the open one, else its first) into
+    /// `trash`, then offers "Hoàn tác" for a few seconds.
+    fn trash_messages(&mut self, account: AccountId, ids: Vec<MessageId>, trash: MailboxId) {
+        let mut moves = Vec::new();
+        for message in ids {
+            let from = self.records.get(&message).and_then(|r| {
+                self.mailbox.filter(|m| r.mailboxes.contains(m)).or_else(|| r.mailboxes.first().copied())
+            });
+            self.remove_from_reader(message);
+            let Some(from) = from.or(self.mailbox).filter(|from| *from != trash) else { continue };
+            self.changed("", None, Command::MoveMessage { account, message, from, to: trash });
+            moves.push(TrashMove { message, from, trash });
+        }
+        if moves.is_empty() {
+            return;
+        }
+        let text = match moves.len() {
+            1 => "Đã chuyển thư vào Thùng rác.".to_owned(),
+            n => format!("Đã chuyển {n} thư vào Thùng rác."),
+        };
+        self.toasts.push(Toast {
+            text,
+            error: false,
+            until: Instant::now() + Duration::from_secs(u64::from(UNDO_SEND_SECONDS)),
+            undo: Some(UndoAction::Trash { account, moves }),
+            sending: None,
+            detail: None,
+            show_detail: false,
+        });
+    }
+
+    /// Puts trashed messages back where they were.
+    fn undo_trash(&mut self, action: &UndoAction) {
+        let UndoAction::Trash { account, moves } = action else { return };
+        self.toasts.retain(|t| t.undo.as_ref() != Some(action));
+        for m in moves {
+            self.changed("", None, Command::MoveMessage { account: *account, message: m.message, from: m.trash, to: m.from });
+        }
+        self.toast("Đã hoàn tác.", false);
+    }
+
+    /// "Xóa vĩnh viễn?": asked once, since Thùng rác has nothing to restore from afterwards.
+    fn purge_dialog(&mut self, ctx: &egui::Context) {
+        let Some((account, ids)) = self.pending_purge.clone() else { return };
+        let mut decision = None;
+        egui::Window::new("Xóa vĩnh viễn?").collapsible(false).resizable(false).show(ctx, |ui| {
+            ui.label(if ids.len() == 1 {
+                "Thư sẽ bị xóa vĩnh viễn và không thể khôi phục.".to_owned()
+            } else {
+                format!("{} thư sẽ bị xóa vĩnh viễn và không thể khôi phục.", ids.len())
+            });
+            ui.horizontal(|ui| {
+                if widgets::button(ui, Kind::Danger, Some(Icon::Trash), "Xóa vĩnh viễn", 32.0).clicked() {
+                    decision = Some(true);
+                }
+                if widgets::button(ui, Kind::Secondary, None, "Hủy", 32.0).clicked() {
+                    decision = Some(false);
+                }
+            });
+        });
+        match decision {
+            Some(true) => {
+                self.pending_purge = None;
+                let n = ids.len();
+                for message in ids {
+                    self.remove_from_reader(message);
+                    self.changed("", None, Command::DeleteMessage { account, message });
+                }
+                self.toast(if n == 1 { "Đã xóa vĩnh viễn thư.".to_owned() } else { format!("Đã xóa vĩnh viễn {n} thư.") }, false);
+            }
+            Some(false) => self.pending_purge = None,
+            None => {}
+        }
+    }
+
+    fn undo_send(&mut self, target: UndoTarget) {
+        self.toasts.retain(|t| t.undo != Some(UndoAction::Send(target)));
+        self.outbox_tracker.note_user_removed(target.item);
+        self.command(
+            Tag::Undone { account: target.account, draft: target.draft },
+            Command::UndoSend { account: target.account, item: target.item },
+        );
+    }
+
+    fn open_sent_folder(&mut self, account: AccountId) {
+        self.show_outbox = false;
+        if self.account == Some(account)
+            && let Some(sent) =
+                self.mailboxes.iter().find(|m| m.record.role == Some(MailboxRole::Sent)).map(|m| m.record.id)
+        {
+            self.open_sent_for = None;
+            self.select_mailbox(sent);
+        } else {
+            self.open_sent_for = Some(account);
+            if self.account == Some(account) {
+                self.query(Tag::Mailboxes(account), Query::Mailboxes { account });
+            } else {
+                self.select_account(account);
+            }
+        }
+    }
+
+    fn on_uncertain_action(&mut self, action: UncertainAction) {
+        let Some(effect) = self.uncertain_sends.apply_action(action) else { return };
+        match effect {
+            UncertainEffect::OpenSent { account } => self.open_sent_folder(account),
+            UncertainEffect::Resolve { account, item, resolution } => {
+                let toast = match resolution {
+                    ReviewResolution::SendAgain => {
+                        let subject = self.outbox_tracker.subject(item).map(str::to_owned);
+                        self.outbox_tracker.note_manual_retry(account, item, subject);
+                        "Đang gửi lại…".to_owned()
+                    }
+                    ReviewResolution::Discard => {
+                        self.outbox_tracker.note_user_removed(item);
+                        "Đã bỏ thư khỏi hộp thư đi.".to_owned()
+                    }
+                    ReviewResolution::Delivered => {
+                        self.outbox_tracker.note_user_removed(item);
+                        "Đã ghi nhận.".to_owned()
+                    }
+                };
+                self.command(
+                    Tag::ResolveReview { account, item, toast },
+                    Command::ResolveReview { account, item, resolution },
+                );
+            }
+        }
+    }
+
     fn outbox_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_outbox;
         let mut act = None;
+        let mut uncertain_act = None;
         let now = self.clock.now_utc();
         egui::Window::new("Hộp thư đi").open(&mut open).default_size([520.0, 260.0]).show(ctx, |ui| {
             if self.outbox.is_empty() {
@@ -2257,11 +3449,18 @@ impl DesktopApp {
                             }
                         }
                         OutboxState::UncertainNeedsReview { .. } => {
-                            if ui.small_button("Đã tới nơi").clicked() {
-                                act = Some((item.id, item.draft, 2));
-                            }
-                            if ui.small_button("Gửi lại").clicked() {
-                                act = Some((item.id, item.draft, 3));
+                            let Some(account) = self.account else { return };
+                            let resolving = self.uncertain_sends.is_resolving(account, item.id);
+                            ui.add_enabled_ui(!resolving, |ui| {
+                                if ui.small_button(outbox::BTN_RESEND).clicked() {
+                                    uncertain_act = Some(UncertainAction::Resend { account, item: item.id });
+                                }
+                                if ui.small_button(outbox::BTN_DISCARD).clicked() {
+                                    uncertain_act = Some(UncertainAction::Discard { account, item: item.id });
+                                }
+                            });
+                            if ui.small_button(outbox::BTN_OPEN_SENT).clicked() {
+                                uncertain_act = Some(UncertainAction::OpenSent { account, item: item.id });
                             }
                         }
                         _ => {}
@@ -2271,38 +3470,51 @@ impl DesktopApp {
             }
         });
         self.show_outbox = open;
+        if let Some(action) = uncertain_act {
+            self.on_uncertain_action(action);
+        }
         if let (Some((item, draft, what)), Some(account)) = (act, self.account) {
             match what {
-                0 => self.command(Tag::Undone { account, draft }, Command::UndoSend { account, item }),
-                1 => self.changed("Đang gửi lại.", None, Command::RetrySend { account, item }),
-                2 => self.changed(
-                    "Đã ghi nhận.",
-                    None,
-                    Command::ResolveReview { account, item, resolution: ReviewResolution::Delivered },
-                ),
-                4 => self.command(Tag::Undone { account, draft }, Command::CancelScheduled { account, item }),
-                _ => self.changed(
-                    "Đang gửi lại.",
-                    None,
-                    Command::ResolveReview { account, item, resolution: ReviewResolution::SendAgain },
-                ),
+                0 => {
+                    self.outbox_tracker.note_user_removed(item);
+                    self.command(Tag::Undone { account, draft }, Command::UndoSend { account, item });
+                }
+                1 => {
+                    let subject = self.draft_subjects.get(&draft).cloned();
+                    self.outbox_tracker.note_manual_retry(account, item, subject);
+                    self.changed("Đang gửi lại…", None, Command::RetrySend { account, item });
+                }
+                4 => {
+                    self.outbox_tracker.note_user_removed(item);
+                    self.command(Tag::Undone { account, draft }, Command::CancelScheduled { account, item });
+                }
+                _ => {}
             }
         }
     }
 
+    /// Asked only for a suspicious link: names where it really goes; "Không mở" comes first.
     fn link_dialog(&mut self, ctx: &egui::Context) {
-        let Some(href) = self.pending_link.clone() else { return };
+        let Some((href, risk)) = self.pending_link.clone() else { return };
         let mut decision = None;
-        egui::Window::new("Mở liên kết?").collapsible(false).resizable(false).show(ctx, |ui| {
-            ui.label("Liên kết dẫn tới:");
-            ui.label(RichText::new(&href).monospace().strong());
+        egui::Window::new("Liên kết đáng ngờ").collapsible(false).resizable(false).show(ctx, |ui| {
+            ui.set_max_width(420.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Liên kết này mở tới");
+                ui.label(RichText::new(&risk.actual).strong());
+                match &risk.shown {
+                    Some(shown) => ui.label(format!(", không phải {shown} như chữ hiển thị trong thư.")),
+                    None => ui.label("."),
+                };
+            });
             ui.label("Chỉ mở khi bạn tin tưởng người gửi và địa chỉ trên.");
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.button("Mở trong trình duyệt").clicked() {
-                    decision = Some(true);
-                }
-                if ui.button("Không mở").clicked() {
+                if widgets::button(ui, Kind::Primary, None, "Không mở", 32.0).clicked() {
                     decision = Some(false);
+                }
+                if widgets::button(ui, Kind::Secondary, None, "Vẫn mở", 32.0).clicked() {
+                    decision = Some(true);
                 }
             });
         });
@@ -2326,6 +3538,7 @@ impl DesktopApp {
         }
         ctx.request_repaint_after(Duration::from_millis(500));
         let mut undo = None;
+        let mut toggle_detail = None;
         // Inside the window whatever its size: wrapped to a bounded width, the newest few only.
         let screen = ctx.content_rect();
         let width = toast_width(screen.width());
@@ -2337,7 +3550,8 @@ impl DesktopApp {
             .show(ctx, |ui| {
                 ui.set_max_width(width);
                 let p = Palette::get(ui);
-                for t in shown.iter().filter_map(|&i| self.toasts.get(i)) {
+                for &idx in &shown {
+                    let Some(t) = self.toasts.get(idx) else { continue };
                     // Errors: the `vs-bad` message; others: an inverse surface (dark on light).
                     let (fill, fg, line, icon) = if t.error {
                         (p.bad_bg, p.bad_fg, p.danger, Icon::Alert)
@@ -2356,28 +3570,43 @@ impl DesktopApp {
                         ui.horizontal(|ui| {
                             icons::show(ui, icon, 16.0, line);
                             ui.add(egui::Label::new(RichText::new(&t.text).color(fg)).wrap());
-                            if let Some(u) = t.undo {
-                                let label =
-                                    format!("Hoàn tác ({}s)", t.until.saturating_duration_since(now).as_secs() + 1);
+                            if let Some(u) = &t.undo {
+                                let ms = t.until.saturating_duration_since(now).as_millis();
+                                let secs = ms.div_ceil(1000).clamp(1, u128::from(UNDO_SEND_SECONDS));
+                                let label = format!("Hoàn tác ({secs}s)");
                                 if widgets::button(ui, Kind::Secondary, Some(Icon::Undo), &label, 28.0).clicked() {
-                                    undo = Some(u);
+                                    undo = Some(u.clone());
                                 }
+                            } else if t.detail.is_some()
+                                && ui
+                                    .small_button(RichText::new(if t.show_detail { "Ẩn chi tiết" } else { "Chi tiết" }).color(fg))
+                                    .clicked()
+                            {
+                                toggle_detail = Some(idx);
                             }
                         });
+                        if t.show_detail
+                            && let Some(detail) = &t.detail
+                        {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(detail).monospace().small().color(fg));
+                        }
                     });
                     ui.add_space(6.0);
                 }
             });
-        if let Some((account, item)) = undo {
-            self.toasts.retain(|t| t.undo != Some((account, item)));
-            let draft = self.outbox.iter().find(|i| i.id == item).map(|i| i.draft);
-            match draft {
-                Some(draft) => self.command(Tag::Undone { account, draft }, Command::UndoSend { account, item }),
-                // The outbox list may lag behind the toast: undo, then reopen from the drafts.
-                None => {
-                    self.changed("Đã hoàn tác: thư nằm lại trong Thư nháp.", None, Command::UndoSend { account, item })
-                }
+        if let Some(idx) = toggle_detail
+            && let Some(t) = self.toasts.get_mut(idx)
+        {
+            t.show_detail = !t.show_detail;
+            if t.show_detail {
+                t.until = Instant::now() + Duration::from_secs(12);
             }
+        }
+        match undo {
+            Some(UndoAction::Send(target)) => self.undo_send(target),
+            Some(action @ UndoAction::Trash { .. }) => self.undo_trash(&action),
+            None => {}
         }
     }
 }
@@ -2386,7 +3615,41 @@ impl eframe::App for DesktopApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.handle(&ctx);
+        if let Some(command) = self.desktop_close(ctx.input(|i| i.viewport().close_requested())) {
+            ctx.send_viewport_cmd(command);
+        }
+        // A sign-in the host is committing can no longer be cancelled: "Hủy" gives way to
+        // "Đang hoàn tất…".
+        let finishing = self.oauth_job.as_ref().is_some_and(BrowserJob::committing);
+        self.sign_in.finishing = finishing && self.sign_in.waiting().is_some();
+        if let Some(form) = &mut self.account_form {
+            form.finishing = finishing && form.waiting();
+        }
 
+        if self.first_run() {
+            match sign_in::welcome(ui, self.google_ready, &self.sign_in, Instant::now()) {
+                Some(WelcomeAction::Google) => self.start_google(Purpose::Add),
+                Some(WelcomeAction::Cancel) => self.cancel_sign_in(None),
+                Some(WelcomeAction::Demo) => self.seed_demo(),
+                Some(WelcomeAction::OtherAccount) => self.open_account_form(),
+                None => {}
+            }
+        } else if self.accounts_loaded {
+            self.mailbox_ui(ui, &ctx);
+        } else {
+            // The first account list is on its way (a moment): neither the first-run screen nor
+            // an empty mailbox flashes meanwhile.
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(Palette::of(self.dark).bg)).show(ui, |ui| {
+                ui.centered_and_justified(|ui| ui.spinner());
+            });
+        }
+        self.windows(&ctx);
+    }
+}
+
+impl DesktopApp {
+    /// The header, the sidebar, the conversation list and the reading pane.
+    fn mailbox_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let p = Palette::of(self.dark);
         egui::Panel::top("header")
             .exact_size(44.0)
@@ -2396,6 +3659,17 @@ impl eframe::App for DesktopApp {
             egui::Panel::top("forwarding")
                 .frame(egui::Frame::new().fill(p.card).inner_margin(egui::Margin::symmetric(12, 8)))
                 .show(ui, |ui| self.forwarding_banner(ui));
+        }
+        if !self.uncertain_sends.is_empty() {
+            let mut action = None;
+            egui::Panel::top("uncertain-send")
+                .frame(egui::Frame::new().fill(p.card).inner_margin(egui::Margin::symmetric(12, 8)))
+                .show(ui, |ui| {
+                    action = self.uncertain_sends.banner(ui);
+                });
+            if let Some(action) = action {
+                self.on_uncertain_action(action);
+            }
         }
         let sidebar =
             egui::Frame::new().fill(p.card).inner_margin(egui::Margin { left: 12, right: 12, top: 16, bottom: 12 });
@@ -2444,7 +3718,11 @@ impl eframe::App for DesktopApp {
                 }
             }
         }
+    }
 
+    /// The windows over the main screen (compose, add account, outbox, settings…) and toasts.
+    fn windows(&mut self, ctx: &egui::Context) {
+        let ctx = ctx.clone();
         if let Some(compose) = &mut self.compose {
             let mut open = true;
             let senders: Vec<(AccountId, String)> =
@@ -2452,8 +3730,8 @@ impl eframe::App for DesktopApp {
             let dictation = self.speech.dictation.as_ref().filter(|s| s.draft == compose.draft);
             let intent = compose.show_with_dictation(&ctx, &mut open, &senders, dictation);
             if !open {
-                // Closing the window keeps the draft (it is in Thư nháp after the last save).
-                self.compose = None;
+                // Closing keeps the draft in Thư nháp, edits included (saved first if needed).
+                self.close_compose();
             } else if let Some(intent) = intent {
                 self.on_compose_intent(intent);
             }
@@ -2462,13 +3740,16 @@ impl eframe::App for DesktopApp {
             let mut open = true;
             let action = form.show(&ctx, &mut open);
             if !open {
-                self.cancel_sign_in(None);
+                // Closing the dialog stops only its own browser sign-in, not a reconnect.
+                if form.waiting() {
+                    self.cancel_sign_in(None);
+                }
                 self.account_form = None;
             } else {
                 match action {
                     Some(FormAction::Submit) => self.add_account(),
                     Some(FormAction::CancelSignIn) => self.cancel_sign_in(Some("Đã hủy đăng nhập qua trình duyệt.")),
-                    Some(FormAction::GoogleSignIn) => self.sign_in_with_google(),
+                    Some(FormAction::GoogleSignIn) => self.start_google(Purpose::Add),
                     Some(FormAction::ImportGoogleJson) => self.import_google_client(),
                     None => {}
                 }
@@ -2482,7 +3763,11 @@ impl eframe::App for DesktopApp {
         }
         let folders = self.folder_list();
         let now = self.clock.now_utc();
+        let ai_finishing = self.ai_link.as_ref().is_some_and(|(_, _, job)| job.committing());
+        let shared = self.settings.as_ref().map_or(0, |st| self.shared_mailboxes(st.account));
         if let Some(st) = &mut self.settings {
+            st.ai.finishing = ai_finishing;
+            st.shared_mailboxes = shared;
             let mut open = true;
             let intent = st.show(&ctx, &mut open, &folders, now);
             if !open {
@@ -2491,8 +3776,10 @@ impl eframe::App for DesktopApp {
                 self.on_settings_intent(intent);
             }
         }
+        self.ai_confirm(&ctx);
         self.folder_window(&ctx);
         self.link_dialog(&ctx);
+        self.purge_dialog(&ctx);
         self.show_speech(&ctx);
         self.toasts(&ctx);
         self.persist_prefs();
@@ -2555,8 +3842,11 @@ fn outbox_state(s: &OutboxState) -> String {
         OutboxState::Pending { send_at } => format!("chờ gửi lúc {}", texts::date_time(*send_at)),
         OutboxState::Dispatching { .. } => "đang gửi…".into(),
         OutboxState::Sent { at } => format!("đã gửi {}", texts::date_time(*at)),
-        OutboxState::FailedRetryable { reason, attempts } => format!("lỗi (lần {attempts}): {}", texts::error(reason)),
-        OutboxState::UncertainNeedsReview { .. } => "không rõ đã tới nơi chưa — cần bạn xác nhận".into(),
+        OutboxState::FailedRetryable { reason, .. } if outbox::is_transient(reason) => {
+            "đang chờ kết nối để tự gửi lại".into()
+        }
+        OutboxState::FailedRetryable { reason, .. } => format!("chưa gửi được: {}", texts::error(reason)),
+        OutboxState::UncertainNeedsReview { .. } => outbox::UNCERTAIN_PROMPT.into(),
     }
 }
 
@@ -2621,7 +3911,765 @@ pub fn now() -> UtcTimestamp {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
     use super::*;
+    use vietmail_engine::{Draft, DraftContent};
+    use vietmail_host::HostOptions;
+    use vietmail_host::seed::MemorySecrets;
+
+    /// The desktop app over the sample mailbox in `dir`, on its own engine runtime, with the
+    /// first account open.
+    struct Rig {
+        app: DesktopApp,
+        ctx: egui::Context,
+        runtime: Arc<tokio::runtime::Runtime>,
+        host: Arc<Host>,
+        account: AccountId,
+    }
+
+    impl Rig {
+        fn open(dir: &std::path::Path) -> Self {
+            crate::sample::seed_if_empty(dir, now()).unwrap();
+            let runtime =
+                Arc::new(tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap());
+            let options = HostOptions {
+                data_dir: dir.to_owned(),
+                secrets: Arc::new(MemorySecrets::default()),
+                crypto: None,
+                trust: vietmail_net::tls::TrustAnchors::Platform,
+                background: false,
+            };
+            let host = Arc::new(runtime.block_on(Host::open(options)).unwrap());
+            let ctx = egui::Context::default();
+            let veco = VecoState::at_launch(|_| None);
+            let app = DesktopApp::new(&ctx, Arc::clone(&runtime), Arc::clone(&host), dir.to_owned(), Vec::new(), veco);
+            let mut rig = Self { app, ctx, runtime, host, account: AccountId::new() };
+            rig.until(|app| app.account.is_some());
+            rig.account = rig.app.account.unwrap();
+            rig
+        }
+
+        /// Delivers the engine's answers until `done` holds.
+        fn until(&mut self, done: impl Fn(&DesktopApp) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !done(&self.app) {
+                assert!(Instant::now() < deadline, "the engine did not answer in time");
+                self.app.handle(&self.ctx);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn compose(&mut self) -> &mut Compose {
+            self.app.compose.as_mut().expect("a compose window")
+        }
+
+        fn new_draft(&mut self) -> DraftId {
+            let before = self.app.compose.as_ref().map(|c| c.draft);
+            self.app.new_draft(DraftKind::New);
+            self.until(|app| app.compose.as_ref().is_some_and(|c| Some(c.draft) != before));
+            self.compose().draft
+        }
+
+        /// Vietnamese recipients, Cc, Bcc and body, and a file with an accented name.
+        fn fill(&mut self) {
+            let draft = self.compose().draft;
+            let c = self.compose();
+            c.to = "Trần Thị Bình <binh.tran@vietsoft.vn>".into();
+            c.cc = "le.minh@vietsoft.vn".into();
+            c.bcc = "kiem.toan@vietsoft.vn".into();
+            c.subject = "Báo cáo quý IV".into();
+            c.text = "Chào chị Bình,\nEm gửi báo cáo đính kèm.".into();
+            let account = self.account;
+            self.app.attach(account, draft, "Báo cáo tháng 12.pdf".into(), b"%PDF-1.4 bao cao".to_vec());
+        }
+
+        fn stored(&self, draft: DraftId) -> Draft {
+            let query = Query::Draft { account: self.account, draft };
+            match self.runtime.block_on(self.host.engine().query(query)).unwrap() {
+                QueryResult::Draft { draft: Some(d) } => d,
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    fn assert_filled(content: &DraftContent) {
+        assert_eq!(content.to.first().map(|a| a.addr.as_str()), Some("binh.tran@vietsoft.vn"));
+        assert_eq!(content.cc.first().map(|a| a.addr.as_str()), Some("le.minh@vietsoft.vn"));
+        assert_eq!(content.bcc.first().map(|a| a.addr.as_str()), Some("kiem.toan@vietsoft.vn"));
+        assert_eq!(content.subject, "Báo cáo quý IV");
+        assert!(content.text.starts_with("Chào chị Bình,"));
+        let files: Vec<&str> = content.attachments.iter().map(|a| a.filename.as_str()).collect();
+        assert_eq!(files, ["Báo cáo tháng 12.pdf"]);
+    }
+
+    #[test]
+    fn desktop_exit_waits_for_attachments_and_stays_open_on_save_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let draft = rig.new_draft();
+        rig.fill();
+        assert!(matches!(rig.app.desktop_close(true), Some(egui::ViewportCommand::CancelClose)));
+        assert!(rig.app.desktop_close(false).is_none());
+        rig.until(|app| app.compose.is_none());
+        assert_filled(&rig.stored(draft).content);
+        assert!(matches!(rig.app.desktop_close(false), Some(egui::ViewportCommand::Close)));
+
+        rig.new_draft();
+        rig.compose().draft = DraftId::new();
+        rig.compose().text = "Giữ lại nội dung".into();
+        assert!(matches!(rig.app.desktop_close(true), Some(egui::ViewportCommand::CancelClose)));
+        rig.until(|app| app.compose.as_ref().is_some_and(|c| !c.busy));
+        assert!(rig.app.desktop_close(false).is_none());
+        assert!(!rig.app.quit_after_save);
+        assert_eq!(rig.compose().text, "Giữ lại nội dung");
+    }
+
+    #[test]
+    fn closing_the_window_stores_cc_bcc_and_a_file_still_uploading() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let draft = rig.new_draft();
+        rig.fill();
+        // X right away, while the file is still being stored.
+        rig.app.close_compose();
+        assert!(rig.app.compose.as_ref().is_some_and(|c| c.closing), "stays open until the edits are stored");
+        rig.until(|app| app.compose.is_none());
+        assert_filled(&rig.stored(draft).content);
+
+        // An untouched window closes at once and stores nothing new.
+        let clean = rig.new_draft();
+        let at = rig.stored(clean).updated_at;
+        rig.app.close_compose();
+        assert!(rig.app.compose.is_none());
+        assert_eq!(rig.stored(clean).updated_at, at);
+    }
+
+    #[test]
+    fn a_failed_save_on_close_keeps_the_window_and_its_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        rig.new_draft();
+        let c = rig.compose();
+        c.cc = "le.minh@vietsoft.vn".into();
+        // A draft the engine does not know: the save fails.
+        c.draft = DraftId::new();
+        rig.app.close_compose();
+        rig.until(|app| app.compose.as_ref().is_some_and(|c| !c.busy));
+        let c = rig.compose();
+        assert!(!c.closing && c.has_unsaved_changes());
+        assert_eq!(c.cc, "le.minh@vietsoft.vn");
+    }
+
+    #[test]
+    fn closing_the_reader_discards_unconfirmed_ai_consent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let account = rig.app.account.unwrap();
+        let provider =
+            ActiveProvider { kind: vietmail_core_types::AiProviderKind::GeminiOAuth, model: "gemini-4-neon".into() };
+        let message = MessageId::new();
+        rig.app.open = vec![message];
+        rig.app.ai_panel.ask(AiRequest {
+            account,
+            message,
+            address: String::new(),
+            action: AiAction::Summarize,
+            provider: provider.clone(),
+            messages: 1,
+        });
+        rig.app.close_reader();
+        assert!(rig.app.ai_panel.answer(true, Some(account), Some(&provider)).is_none());
+    }
+
+    #[test]
+    fn pending_draft_open_blocks_a_second_request_before_the_composer_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        rig.app.new_draft(DraftKind::New);
+        assert!(rig.app.opening_draft);
+        rig.app.new_draft(DraftKind::New);
+        assert!(rig.app.toasts.iter().any(|t| t.text == texts::compose::WAIT));
+        rig.until(|app| app.compose.is_some());
+        assert!(!rig.app.opening_draft);
+    }
+
+    #[test]
+    fn opening_another_draft_stores_the_open_one_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let first = rig.new_draft();
+        rig.fill();
+        rig.until(|app| app.compose.as_ref().is_some_and(|c| c.uploads == 0));
+        rig.app.new_draft(DraftKind::New);
+        assert!(rig.compose().busy, "read-only until the other draft arrives");
+        rig.until(|app| app.compose.as_ref().is_some_and(|c| c.draft != first));
+        assert_filled(&rig.stored(first).content);
+
+        // While the open draft is still busy, nothing replaces it.
+        let second = rig.compose().draft;
+        rig.compose().busy = true;
+        rig.app.new_draft(DraftKind::New);
+        std::thread::sleep(Duration::from_millis(200));
+        rig.app.handle(&rig.ctx);
+        assert_eq!(rig.compose().draft, second);
+    }
+
+    #[test]
+    fn undo_stays_with_the_sender_when_the_selected_account_changes_before_the_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        rig.new_draft();
+        rig.fill();
+        rig.until(|app| app.compose.as_ref().is_some_and(|c| c.uploads == 0));
+        rig.app.on_compose_intent(ComposeIntent::Send { acknowledge: false });
+        assert!(rig.app.compose.is_none(), "compose closes immediately on Gửi");
+        assert!(rig.app.toasts.iter().any(|t| t.text == outbox::TOAST_SENDING));
+        rig.app.select_account(AccountId::new());
+        rig.until(|app| app.sending_drafts.is_empty());
+        let Some(UndoAction::Send(undo)) = rig.app.toasts.iter().find_map(|toast| toast.undo.clone()) else {
+            panic!("an undo-send toast")
+        };
+        assert_eq!(undo.account, rig.account);
+    }
+
+    #[test]
+    fn a_second_send_while_the_first_is_pending_sends_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let draft = rig.new_draft();
+        rig.fill();
+        rig.until(|app| app.compose.as_ref().is_some_and(|c| c.uploads == 0));
+        rig.app.on_compose_intent(ComposeIntent::Send { acknowledge: false });
+        rig.app.on_compose_intent(ComposeIntent::Send { acknowledge: true });
+        rig.app.on_compose_intent(ComposeIntent::Save);
+        rig.until(|app| app.sending_drafts.is_empty());
+        let query = Query::Outbox { account: rig.account };
+        let QueryResult::Outbox { items } = rig.runtime.block_on(rig.host.engine().query(query)).unwrap() else {
+            panic!()
+        };
+        assert_eq!(items.iter().filter(|i| i.draft == draft).count(), 1);
+    }
+
+    #[test]
+    fn gmail_style_send_closes_immediately_and_undo_restores_full_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let draft = rig.new_draft();
+        rig.fill();
+        rig.until(|app| app.compose.as_ref().is_some_and(|c| c.uploads == 0));
+
+        // Pressing Gửi closes compose immediately and shows "Đang gửi…".
+        rig.app.on_compose_intent(ComposeIntent::Send { acknowledge: false });
+        assert!(rig.app.compose.is_none());
+        assert!(rig.app.toasts.iter().any(|t| t.text == outbox::TOAST_SENDING));
+
+        // Once queued in the fixed 5-second undo window, toast switches to "Đã gửi" + Hoàn tác.
+        rig.until(|app| app.sending_drafts.is_empty());
+        assert!(!rig.app.toasts.iter().any(|t| t.text == outbox::TOAST_SENDING));
+        let undo_toast = rig.app.toasts.iter().find(|t| t.undo.is_some()).expect("undo toast");
+        assert_eq!(undo_toast.text, outbox::TOAST_SENT);
+        let Some(UndoAction::Send(target)) = undo_toast.undo.clone() else { panic!("an undo-send toast") };
+        assert_eq!((target.account, target.draft), (rig.account, draft));
+
+        // Even if the UI's cached outbox list hasn't refreshed yet, Hoàn tác reopens the full draft.
+        rig.app.outbox.clear();
+        rig.app.undo_send(target);
+        rig.until(|app| app.compose.is_some());
+        let c = rig.compose();
+        assert_eq!(c.draft, draft);
+        assert_filled(&c.content());
+
+        let QueryResult::Outbox { items } =
+            rig.runtime.block_on(rig.host.engine().query(Query::Outbox { account: rig.account })).unwrap()
+        else {
+            panic!()
+        };
+        assert!(items.is_empty(), "undone message is withdrawn from the outbox");
+    }
+
+    #[test]
+    fn uncertain_send_open_sent_navigates_to_sent_folder_and_keeps_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        rig.until(|app| app.mailboxes.iter().any(|m| m.record.role == Some(MailboxRole::Sent)));
+        let sent_id = rig.app.mailboxes.iter().find(|m| m.record.role == Some(MailboxRole::Sent)).unwrap().record.id;
+        assert_ne!(rig.app.mailbox, Some(sent_id));
+
+        let item = OutboxItemId::new();
+        rig.app.on_event(&DomainEvent::OutboxNeedsReview { account: rig.account, item });
+        assert_eq!(rig.app.uncertain_sends.items().len(), 1);
+
+        rig.app.on_uncertain_action(UncertainAction::OpenSent { account: rig.account, item });
+        assert_eq!(rig.app.mailbox, Some(sent_id), "Mở Đã gửi opens the Sent folder");
+        assert_eq!(rig.app.uncertain_sends.items().len(), 1, "prompt stays until the user chooses Gửi lại or Bỏ thư");
+    }
+
+    #[test]
+    fn a_saved_draft_opens_again_from_thu_nhap_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (draft, message) = {
+            let mut rig = Rig::open(dir.path());
+            let draft = rig.new_draft();
+            rig.fill();
+            rig.app.close_compose();
+            rig.until(|app| app.compose.is_none());
+            let message = rig.stored(draft).message.expect("a copy in Thư nháp");
+            let Rig { app, runtime, host, .. } = rig;
+            drop(app);
+            drop(host);
+            Arc::try_unwrap(runtime).expect("the app let go of the runtime").shutdown_timeout(Duration::from_secs(5));
+            (draft, message)
+        };
+
+        let mut rig = Rig::open(dir.path());
+        let query = Query::Message { account: rig.account, message };
+        let QueryResult::Message { message: Some(record) } =
+            rig.runtime.block_on(rig.host.engine().query(query)).unwrap()
+        else {
+            panic!("the Thư nháp copy is still there")
+        };
+        assert!(rig.app.is_draft(&record), "the reading pane offers Sửa bản nháp");
+        rig.app.edit_saved_draft(message);
+        rig.until(|app| app.compose.is_some());
+        let c = rig.compose();
+        assert_eq!(c.draft, draft);
+        assert!(!c.has_unsaved_changes());
+        assert_filled(&c.content());
+    }
+
+    /// A search hit open in the reader, filed outside the folder on screen (so outside its
+    /// page), changes on another device: the hit row and the reader follow, and "chưa đọc"
+    /// set there is not undone by the refresh.
+    #[test]
+    fn open_search_hit_outside_the_folder_page_follows_flag_changes_made_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let account = rig.account;
+        rig.until(|app| app.mailbox.is_some());
+        let shown = rig.app.mailbox.unwrap();
+        let (runtime, host) = (Arc::clone(&rig.runtime), Arc::clone(&rig.host));
+        let engine = |q: Query| runtime.block_on(host.engine().query(q)).unwrap();
+        let QueryResult::Mailboxes { mailboxes } = engine(Query::Mailboxes { account }) else { panic!() };
+        let target = mailboxes
+            .iter()
+            .filter(|m| m.record.id != shown)
+            .find_map(|m| {
+                let page = Page { offset: 0, limit: 50 };
+                let QueryResult::Messages { messages } =
+                    engine(Query::Messages { account, mailbox: m.record.id, page })
+                else {
+                    panic!()
+                };
+                messages.into_iter().find(|r| !r.mailboxes.contains(&shown) && r.subject.split_whitespace().count() > 1)
+            })
+            .expect("a sample message outside the open folder");
+        let word = target.subject.split_whitespace().max_by_key(|w| w.chars().count()).unwrap().to_owned();
+        let has = |r: &MessageRecord, k: &str| r.keywords.iter().any(|x| x.as_str() == k);
+
+        rig.app.search = word;
+        rig.app.run_search();
+        rig.until(|app| app.hits.as_ref().is_some_and(|h| h.iter().any(|m| m.id == target.id)));
+        rig.app.read(account, vec![target.id]);
+        rig.until(|app| app.records.get(&target.id).is_some_and(|r| has(r, Keyword::SEEN)));
+
+        // Another device: unread and starred.
+        let set = |keyword: &str, on: bool| {
+            let c =
+                Command::SetKeyword { account, message: target.id, keyword: Keyword::new(keyword).unwrap(), set: on };
+            runtime.block_on(host.engine().execute(c)).unwrap();
+        };
+        set(Keyword::SEEN, false);
+        set(Keyword::FLAGGED, true);
+        // What a completed sync's event does (the sample account has no server to sync with).
+        rig.app.dirty = true;
+        let fresh = |app: &DesktopApp| {
+            let hit = app.hits.as_ref().and_then(|h| h.iter().find(|m| m.id == target.id));
+            let open = app.records.get(&target.id);
+            [hit, open].into_iter().all(|r| r.is_some_and(|r| has(r, Keyword::FLAGGED) && !has(r, Keyword::SEEN)))
+        };
+        rig.until(fresh);
+        // Later refreshes keep it unread, on screen and in the store.
+        let settle = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < settle {
+            rig.app.dirty = true;
+            rig.app.handle(&rig.ctx);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        rig.until(fresh);
+        let QueryResult::Message { message: Some(stored) } = engine(Query::Message { account, message: target.id })
+        else {
+            panic!()
+        };
+        assert!(!has(&stored, Keyword::SEEN), "the refresh did not mark it read again");
+    }
+
+    impl Rig {
+        /// Searches the longest word of a sample message's subject in the open folder: that
+        /// message is among the hits.
+        fn search_a_message(&mut self) -> MessageRecord {
+            self.until(|app| app.mailbox.is_some());
+            let (account, mailbox) = (self.account, self.app.mailbox.unwrap());
+            let page = Page { offset: 0, limit: 50 };
+            let QueryResult::Messages { messages } =
+                self.runtime.block_on(self.host.engine().query(Query::Messages { account, mailbox, page })).unwrap()
+            else {
+                panic!()
+            };
+            let target = messages.into_iter().find(|r| r.subject.split_whitespace().count() > 1).unwrap();
+            self.app.search = target.subject.split_whitespace().max_by_key(|w| w.chars().count()).unwrap().to_owned();
+            self.app.run_search();
+            self.until(|app| app.hits.as_ref().is_some_and(|h| h.iter().any(|m| m.id == target.id)));
+            target
+        }
+    }
+
+    /// Engine jobs run side by side, so the answer to a search asked before a flag changed can
+    /// arrive after the newer one: it must not bring the old flag back, in the hit row or in
+    /// the reader.
+    #[test]
+    fn a_late_answer_to_an_older_search_request_does_not_revert_newer_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let account = rig.account;
+        let target = rig.search_a_message();
+        let flagged = |r: &MessageRecord| r.keywords.iter().any(|k| k.as_str() == Keyword::FLAGGED);
+        assert!(!flagged(&target), "the sample message starts without a star");
+        rig.app.open = vec![target.id];
+        let older = (rig.app.search_revision, rig.app.search_request, rig.app.hits.clone().unwrap());
+
+        let star = Command::SetKeyword {
+            account,
+            message: target.id,
+            keyword: Keyword::new(Keyword::FLAGGED).unwrap(),
+            set: true,
+        };
+        rig.runtime.block_on(rig.host.engine().execute(star)).unwrap();
+        rig.app.refresh();
+        let fresh = |app: &DesktopApp| {
+            let hit = app.hits.as_ref().and_then(|h| h.iter().find(|m| m.id == target.id));
+            [hit, app.records.get(&target.id)].into_iter().all(|r| r.is_some_and(flagged))
+        };
+        rig.until(fresh);
+
+        let (revision, request, messages) = older;
+        rig.app.on_done(Tag::Search { revision, request }, Done::Query(QueryResult::Messages { messages }));
+        assert!(fresh(&rig.app), "the older answer was dropped");
+    }
+
+    /// A sync pass that changed nothing, another account's mail or outbox progress refreshes
+    /// the screen without asking the active search again; a change to the open account's mail
+    /// asks it again.
+    #[test]
+    fn only_events_that_change_the_open_accounts_mail_ask_the_active_search_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let account = rig.account;
+        rig.search_a_message();
+        let updated = vietmail_engine::SyncReport { updated_messages: 1, ..Default::default() };
+        let other = AccountId::new();
+        let deliver = |rig: &mut Rig, event: DomainEvent| {
+            let asked = rig.app.search_request;
+            rig.app.on_event(&event);
+            rig.app.last_refresh = Instant::now().checked_sub(REFRESH_DEBOUNCE).unwrap();
+            rig.app.handle(&rig.ctx);
+            assert!(!rig.app.dirty && !rig.app.dirty_quiet, "{event:?}: the screen was refreshed");
+            rig.app.search_request != asked
+        };
+        let quiet = [
+            DomainEvent::SyncCompleted { account, report: vietmail_engine::SyncReport::default() },
+            DomainEvent::SyncCompleted { account: other, report: updated },
+            DomainEvent::MessageArrived { account: other, message: MessageId::new() },
+            DomainEvent::AuthRequired { account },
+            DomainEvent::OutboxStateChanged {
+                account,
+                item: OutboxItemId::new(),
+                state: Some(OutboxState::Dispatching { started_at: UtcTimestamp::from_millis(0) }),
+            },
+        ];
+        for event in quiet {
+            assert!(!deliver(&mut rig, event));
+        }
+        let changed = [
+            DomainEvent::SyncCompleted { account, report: updated },
+            DomainEvent::MessageArrived { account, message: MessageId::new() },
+            DomainEvent::OutboxStateChanged { account: other, item: OutboxItemId::new(), state: None },
+        ];
+        for event in changed {
+            assert!(deliver(&mut rig, event));
+        }
+        assert!(rig.app.hits.is_some(), "the hits stay on screen meanwhile");
+    }
+
+    fn starred(record: &MessageRecord) -> MessageRecord {
+        let mut r = record.clone();
+        r.keywords.insert(Keyword::new(Keyword::FLAGGED).unwrap());
+        r
+    }
+
+    fn is_starred(record: Option<&MessageRecord>) -> bool {
+        record.is_some_and(|r| r.keywords.iter().any(|k| k.as_str() == Keyword::FLAGGED))
+    }
+
+    /// A folder page, one message and a search, asked by refreshes before and after a change,
+    /// can answer in any order: the record from the newest request stays, in the reader and the
+    /// hit row, and a newer answer still replaces it.
+    #[test]
+    fn late_answers_from_any_source_do_not_replace_a_newer_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let account = rig.account;
+        let target = rig.search_a_message();
+        assert!(!is_starred(Some(&target)), "the sample message starts without a star");
+        let (mailbox, revision) = (rig.app.mailbox.unwrap(), rig.app.search_revision);
+        rig.app.open = vec![target.id];
+        let shown = |app: &DesktopApp| {
+            let hit = app.hits.as_ref().and_then(|h| h.iter().find(|m| m.id == target.id));
+            (is_starred(app.records.get(&target.id)), is_starred(hit))
+        };
+
+        // Asked in this order; the one message, asked after the star, answers first.
+        let (page, search, single) = (rig.app.next_fetch(), rig.app.next_fetch(), rig.app.next_fetch());
+        rig.app.search_request = search;
+        let one = |m: &MessageRecord| Done::Query(QueryResult::Message { message: Some(m.clone()) });
+        let many = |m: &MessageRecord| Done::Query(QueryResult::Messages { messages: vec![m.clone()] });
+        rig.app.on_done(Tag::Record(account, single), one(&starred(&target)));
+        assert_eq!(shown(&rig.app), (true, true));
+        rig.app.on_done(Tag::Records(account, mailbox, page), many(&target));
+        assert_eq!(shown(&rig.app), (true, true), "the older folder page");
+        rig.app.on_done(Tag::Search { revision, request: search }, many(&target));
+        assert_eq!(shown(&rig.app), (true, true), "the older search");
+        rig.app.on_done(Tag::Record(account, page), one(&target));
+        assert_eq!(shown(&rig.app), (true, true), "an older single read");
+
+        // The star removed elsewhere, read by a newer request: shown.
+        let newer = rig.app.next_fetch();
+        rig.app.on_done(Tag::Records(account, mailbox, newer), many(&target));
+        assert_eq!(shown(&rig.app), (false, false));
+    }
+
+    /// Events keep asking the search again before it answers: the answer to an earlier request
+    /// is still shown rather than waiting for one that is never the newest.
+    #[test]
+    fn a_search_asked_again_before_it_answers_still_shows_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let target = rig.search_a_message();
+        let revision = rig.app.search_revision;
+        rig.app.search_again();
+        let first = rig.app.search_request;
+        rig.app.search_again();
+        let answer = Done::Query(QueryResult::Messages { messages: vec![starred(&target)] });
+        rig.app.on_done(Tag::Search { revision, request: first }, answer);
+        let hits = rig.app.hits.as_ref().unwrap();
+        assert!(hits.len() == 1 && is_starred(hits.first()), "the earlier answer is shown");
+    }
+
+    /// A message opened before its record was loaded is marked read once, even when a newer
+    /// record from the folder page arrives before the answer to its own request.
+    #[test]
+    fn a_message_opened_before_its_record_is_marked_read_once_whatever_answers_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let account = rig.account;
+        rig.until(|app| app.mailbox.is_some() && !app.records.is_empty());
+        let mailbox = rig.app.mailbox.unwrap();
+        let seen = |r: &MessageRecord| r.keywords.iter().any(|k| k.as_str() == Keyword::SEEN);
+        let target = rig.app.records.values().find(|r| !seen(r)).cloned().expect("an unread sample message");
+        rig.app.records.remove(&target.id);
+        rig.app.record_fetch.remove(&target.id);
+
+        rig.app.read(account, vec![target.id]);
+        assert!(rig.app.mark_read_on_arrival.contains(&target.id));
+        let newer = rig.app.next_fetch();
+        rig.app.on_done(
+            Tag::Records(account, mailbox, newer),
+            Done::Query(QueryResult::Messages { messages: vec![target.clone()] }),
+        );
+        let (runtime, host) = (Arc::clone(&rig.runtime), Arc::clone(&rig.host));
+        let stored = move || {
+            let q = Query::Message { account, message: target.id };
+            let QueryResult::Message { message: Some(r) } = runtime.block_on(host.engine().query(q)).unwrap() else {
+                panic!()
+            };
+            r
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !seen(&stored()) {
+            assert!(Instant::now() < deadline, "marked read");
+            rig.app.handle(&rig.ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(rig.app.mark_read_on_arrival.is_empty());
+
+        // "Chưa đọc" set on another device stays through later refreshes.
+        let unseen = Command::SetKeyword {
+            account,
+            message: target.id,
+            keyword: Keyword::new(Keyword::SEEN).unwrap(),
+            set: false,
+        };
+        rig.runtime.block_on(rig.host.engine().execute(unseen)).unwrap();
+        let settle = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < settle {
+            rig.app.dirty = true;
+            rig.app.handle(&rig.ctx);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        rig.until(|app| app.records.get(&target.id).is_some_and(|r| !seen(r)));
+        assert!(!seen(&stored()), "not marked read again");
+    }
+
+    #[test]
+    fn delete_goes_to_trash_unless_trash_is_open_or_missing() {
+        let (inbox, trash) = (MailboxId::new(), MailboxId::new());
+        assert_eq!(delete_plan(Some(inbox), Some(trash)), DeletePlan::MoveToTrash(trash));
+        assert_eq!(delete_plan(None, Some(trash)), DeletePlan::MoveToTrash(trash));
+        assert_eq!(delete_plan(Some(trash), Some(trash)), DeletePlan::Permanent);
+        assert_eq!(delete_plan(Some(inbox), None), DeletePlan::Permanent);
+    }
+
+    /// "Xóa" moves the open conversation into Thùng rác, never deleting it for good, and
+    /// "Hoàn tác" puts it back; inside Thùng rác it asks before deleting for good.
+    #[test]
+    fn delete_moves_the_conversation_into_trash_and_undo_brings_it_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let account = rig.account;
+        rig.until(|app| {
+            app.mailbox.is_some()
+                && !app.records.is_empty()
+                && app.mailboxes.iter().any(|m| m.record.role == Some(MailboxRole::Trash))
+        });
+        let open = rig.app.mailbox.unwrap();
+        let trash =
+            rig.app.mailboxes.iter().find(|m| m.record.role == Some(MailboxRole::Trash)).map(|m| m.record.id).unwrap();
+        let target = rig.app.records.values().find(|r| r.mailboxes.contains(&open)).map(|r| r.id).expect("a message");
+        let (runtime, host) = (Arc::clone(&rig.runtime), Arc::clone(&rig.host));
+        let folders = move || {
+            let q = Query::Message { account, message: target };
+            let QueryResult::Message { message: Some(r) } = runtime.block_on(host.engine().query(q)).unwrap() else {
+                panic!("the message is still stored")
+            };
+            r.mailboxes
+        };
+        let wait = |rig: &mut Rig, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !done() {
+                assert!(Instant::now() < deadline, "the engine did not apply the move");
+                rig.app.handle(&rig.ctx);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        rig.app.open = vec![target];
+        rig.app.on_read_intent(target, ReadIntent::Delete);
+        assert!(rig.app.open.is_empty() && rig.app.pending_purge.is_none());
+        let undo = rig.app.toasts.iter().find_map(|t| t.undo.clone()).expect("Hoàn tác");
+        assert_eq!(undo, UndoAction::Trash { account, moves: vec![TrashMove { message: target, from: open, trash }] });
+        wait(&mut rig, &|| {
+            let f = folders();
+            f.contains(&trash) && !f.contains(&open)
+        });
+
+        rig.app.undo_trash(&undo);
+        assert!(rig.app.toasts.iter().all(|t| t.undo.is_none()));
+        wait(&mut rig, &|| {
+            let f = folders();
+            f.contains(&open) && !f.contains(&trash)
+        });
+
+        rig.app.mailbox = Some(trash);
+        rig.app.on_read_intent(target, ReadIntent::Delete);
+        assert_eq!(rig.app.pending_purge, Some((account, vec![target])));
+    }
+
+    fn accounts(rig: &Rig) -> Vec<vietmail_engine::AccountView> {
+        let QueryResult::Accounts { accounts } =
+            rig.runtime.block_on(rig.host.engine().query(Query::Accounts)).unwrap()
+        else {
+            panic!()
+        };
+        accounts
+    }
+
+    /// Ngắt kết nối through the confirmation: nothing happens before "Xác nhận"; then the
+    /// account stays, offline, with its mail on this machine, and the toast says so.
+    #[test]
+    fn a_confirmed_disconnect_keeps_local_mail_and_says_the_server_is_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let account = rig.account;
+        rig.until(|app| app.my_address().is_some());
+        let address = rig.app.my_address().unwrap();
+        rig.app.open_settings();
+        let st = rig.app.settings.as_mut().unwrap();
+        assert_eq!(st.removal_step(crate::settings::RemovalStep::Ask), None);
+        std::thread::sleep(Duration::from_millis(100));
+        rig.app.handle(&rig.ctx);
+        assert!(accounts(&rig).iter().any(|a| a.record.id == account), "nothing removed before the confirmation");
+
+        let intent = rig.app.settings.as_mut().unwrap().removal_step(crate::settings::RemovalStep::Confirm).unwrap();
+        assert_eq!(intent, SettingsIntent::RemoveAccount { purge: false });
+        rig.app.on_settings_intent(intent);
+        let done = crate::settings::removal_done(&address, false);
+        rig.until(|app| app.toasts.iter().any(|t| t.text == done));
+        assert!(rig.app.settings.is_none());
+        let view = accounts(&rig).into_iter().find(|a| a.record.id == account).expect("kept on this machine");
+        assert_eq!(view.status, vietmail_engine::AccountStatus::Offline);
+        let page = Page { offset: 0, limit: 5 };
+        let QueryResult::Mailboxes { mailboxes } =
+            rig.runtime.block_on(rig.host.engine().query(Query::Mailboxes { account })).unwrap()
+        else {
+            panic!()
+        };
+        let kept = mailboxes.iter().any(|m| {
+            let q = Query::Messages { account, mailbox: m.record.id, page };
+            matches!(rig.runtime.block_on(rig.host.engine().query(q)), Ok(QueryResult::Messages { messages }) if !messages.is_empty())
+        });
+        assert!(kept, "the mail stays on this machine");
+    }
+
+    #[test]
+    fn a_confirmed_purge_deletes_the_account_from_this_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let account = rig.account;
+        rig.until(|app| app.my_address().is_some());
+        let address = rig.app.my_address().unwrap();
+        rig.app.open_settings();
+        let st = rig.app.settings.as_mut().unwrap();
+        st.purge = true;
+        st.removal_step(crate::settings::RemovalStep::Ask);
+        let intent = st.removal_step(crate::settings::RemovalStep::Confirm).unwrap();
+        rig.app.on_settings_intent(intent);
+        let done = crate::settings::removal_done(&address, true);
+        rig.until(|app| app.toasts.iter().any(|t| t.text == done));
+        assert!(accounts(&rig).iter().all(|a| a.record.id != account));
+    }
+
+    /// The answer names the account it removed: a window or account the user moved to in the
+    /// meantime is left as it is.
+    #[test]
+    fn a_removal_answer_only_closes_what_belonged_to_the_removed_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let removed = rig.account;
+        let other = AccountId::new();
+        rig.app.account = Some(other);
+        rig.app.settings = Some(Settings::new(other, "khac@gmail.com".into()));
+        let tag = Tag::AccountRemoved { account: removed, address: "an@gmail.com".into(), purge: false };
+        rig.app.on_done(tag.clone(), Done::Command(CommandResult::Done));
+        assert_eq!(rig.app.account, Some(other));
+        assert!(rig.app.settings.as_ref().is_some_and(|st| st.account == other));
+        assert!(rig.app.toasts.iter().any(|t| t.text == crate::settings::removal_done("an@gmail.com", false)));
+
+        rig.app.account = Some(removed);
+        rig.app.settings = Some(Settings::new(removed, "an@gmail.com".into()));
+        rig.app.open = vec![MessageId::new()];
+        rig.app.on_done(tag, Done::Command(CommandResult::Done));
+        assert!(rig.app.account.is_none() && rig.app.settings.is_none() && rig.app.open.is_empty());
+    }
 
     #[test]
     fn narrow_windows_keep_header_icons_and_drop_their_words() {

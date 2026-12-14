@@ -11,9 +11,7 @@
 //! after the `-- ` separator when the message is built. Leaving it untouched lets the engine
 //! swap it for the new account's one when the sending account changes.
 
-use vietmail_core_types::{
-    AccountId, AiAudience, AiTone, DictationChunk, DictationTarget, DraftId, EmailAddress, ErrorCode, UtcTimestamp,
-};
+use vietmail_core_types::{AccountId, DictationChunk, DictationTarget, DraftId, EmailAddress, ErrorCode, UtcTimestamp};
 use vietmail_engine::{
     Draft, DraftAttachment, DraftContent, SecureProtocol, SecurityOptions, SignatureBlock, insert_dictation,
 };
@@ -48,11 +46,6 @@ pub enum ComposeIntent {
     /// Send from another account.
     ChangeFrom {
         to: AccountId,
-    },
-    /// Let the AI assistant rewrite the new text (saved as the draft, never sent).
-    Rewrite {
-        tone: AiTone,
-        audience: AiAudience,
     },
     StartDictation,
     PauseDictation,
@@ -130,16 +123,24 @@ pub struct Compose {
     /// "Trả lời trực tiếp tới" (`Reply-To`), comma separated.
     pub reply_to: String,
     pub read_receipt: bool,
-    /// The AI rewrite choices.
-    pub ai_tone: AiTone,
-    pub ai_audience: AiAudience,
+    /// The content the engine last stored: anything else is unsaved work to keep.
+    saved: DraftContent,
+    /// The content a pending job is storing; it becomes `saved` when the job succeeds.
+    pub(crate) saving: Option<DraftContent>,
+    /// The user closed the window while work was pending: it closes once that work is done
+    /// and the edits are stored.
+    pub(crate) closing: bool,
+    /// Picked files still being stored by the engine ([`ComposeIntent::AttachFiles`]).
+    pub(crate) uploads: usize,
+    /// Forwarded original message attached on send (`draft.forwarded_message.is_some()`).
+    pub(crate) forwarded: bool,
 }
 
 impl Compose {
     #[must_use]
     pub fn from_draft(draft: &Draft) -> Self {
         let c = &draft.content;
-        Self {
+        let mut compose = Self {
             account: draft.account,
             draft: draft.id,
             from: draft.from.addr.clone(),
@@ -163,9 +164,43 @@ impl Compose {
             link_url: "https://".into(),
             security: c.security,
             send_at: String::new(),
-            ai_tone: AiTone::default(),
-            ai_audience: AiAudience::default(),
+            saved: DraftContent::default(),
+            saving: None,
+            closing: false,
+            uploads: 0,
+            forwarded: draft.forwarded_message.is_some(),
+        };
+        // As shown: the fields round-trip the stored content, so an untouched window is clean.
+        compose.saved = compose.content();
+        compose
+    }
+
+    /// The fields differ from what the engine last stored.
+    #[must_use]
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.content() != self.saved
+    }
+
+    /// A save, send or file upload is still running: the window may not close or give way to
+    /// another draft yet.
+    #[must_use]
+    pub fn pending(&self) -> bool {
+        self.busy || self.uploads > 0
+    }
+
+    /// The pending job stored `saving`.
+    pub(crate) fn stored(&mut self) {
+        if let Some(content) = self.saving.take() {
+            self.saved = content;
         }
+        self.busy = false;
+    }
+
+    /// The pending job failed: the edits stay in the window, which stays open.
+    pub(crate) fn failed(&mut self) {
+        self.saving = None;
+        self.busy = false;
+        self.closing = false;
     }
 
     /// The content to save: the fields edited here over what the engine gave.
@@ -200,41 +235,6 @@ impl Compose {
         }
         let text = self.signature.trim_end();
         (!text.trim().is_empty()).then(|| SignatureBlock { text: text.to_owned(), html: String::new() })
-    }
-
-    /// "Viết lại bằng AI": tone and recipient, then a rewrite of the new text into this draft.
-    fn ai_menu(&mut self, ui: &mut eframe::egui::Ui, intent: &mut Option<ComposeIntent>) {
-        sticky_menu(ui, (icons::atom(Icon::Sparkles, 16.0), "Viết lại bằng AI"), |ui| {
-            ui.label("Giọng điệu");
-            for (tone, label) in [
-                (AiTone::Formal, "Trang trọng"),
-                (AiTone::Polite, "Lịch sự"),
-                (AiTone::Friendly, "Thân thiện"),
-                (AiTone::Concise, "Ngắn gọn"),
-            ] {
-                ui.radio_value(&mut self.ai_tone, tone, label);
-            }
-            ui.separator();
-            ui.label("Gửi tới");
-            for (audience, label) in [
-                (AiAudience::Lecturer, "Giảng viên"),
-                (AiAudience::Customer, "Khách hàng / đối tác"),
-                (AiAudience::Manager, "Cấp trên"),
-                (AiAudience::Colleague, "Đồng nghiệp"),
-                (AiAudience::Internal, "Nội bộ nhóm"),
-            ] {
-                ui.radio_value(&mut self.ai_audience, audience, label);
-            }
-            ui.separator();
-            if ui
-                .button("Viết lại phần thư mới")
-                .on_hover_text("Chỉ cập nhật bản nháp; bạn tự đọc lại và bấm Gửi")
-                .clicked()
-            {
-                *intent = Some(ComposeIntent::Rewrite { tone: self.ai_tone, audience: self.ai_audience });
-                ui.close();
-            }
-        });
     }
 
     fn wrap(&mut self, before: &str, after: &str) {
@@ -358,7 +358,9 @@ impl Compose {
                     intent = Some(ComposeIntent::StartDictation);
                 }
             });
-            if dictation.is_some() {
+            // Read-only while a save or send is running, so nothing typed meanwhile is lost
+            // when the window closes or the engine's copy replaces it.
+            if dictation.is_some() || self.busy {
                 ui.disable();
             }
             egui::Grid::new("compose-fields").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
@@ -411,7 +413,6 @@ impl Compose {
             }
             ui.separator();
             self.toolbar(ui, &mut intent);
-            self.ai_menu(ui, &mut intent);
             ui.horizontal_wrapped(|ui| {
                 if ui.button((icons::atom(Icon::Paperclip, 16.0), "Đính kèm tệp")).clicked() {
                     intent = Some(ComposeIntent::AttachFiles { images: false });
@@ -530,8 +531,11 @@ impl Compose {
                         intent = Some(ComposeIntent::Discard);
                     }
                 });
-                if self.busy {
+                if self.pending() {
                     ui.spinner();
+                }
+                if self.closing {
+                    ui.label(RichText::new(texts::compose::SAVING_BEFORE_CLOSE).weak());
                 }
             });
         });
@@ -666,6 +670,41 @@ mod tests {
         assert_eq!(none.content().signature, None);
         none.signature = "Thân,".into();
         assert_eq!(none.content().signature.map(|s| s.text), Some("Thân,".into()));
+    }
+
+    #[test]
+    fn only_edits_the_engine_has_not_stored_count_as_unsaved() {
+        let mut draft = draft_with(None);
+        draft.content.to = vec![EmailAddress::new("binh.tran@vietsoft.vn")];
+        draft.content.cc = vec![EmailAddress::new("le.minh@vietsoft.vn")];
+        let mut c = Compose::from_draft(&draft);
+        assert!(!c.has_unsaved_changes(), "as opened");
+
+        c.bcc = "kiem.toan@vietsoft.vn".into();
+        assert!(c.has_unsaved_changes(), "Bcc");
+        c.saving = Some(c.content());
+        c.busy = true;
+        assert!(c.pending());
+        // A file stored while the save ran is not part of what was saved.
+        c.attachments.push(DraftAttachment {
+            filename: "Báo cáo.pdf".into(),
+            content_type: "application/pdf".into(),
+            blob: vietmail_ports::BlobRef::Inline { bytes: b"%PDF".to_vec() },
+        });
+        c.stored();
+        assert!(!c.busy && c.has_unsaved_changes(), "the file is still to be saved");
+        c.saving = Some(c.content());
+        c.stored();
+        assert!(!c.has_unsaved_changes());
+
+        c.attachments.clear();
+        assert!(c.has_unsaved_changes(), "a removed file");
+        c.closing = true;
+        c.busy = true;
+        c.failed();
+        assert!(!c.busy && !c.closing && c.has_unsaved_changes(), "a failure keeps the edits");
+        c.uploads = 1;
+        assert!(c.pending(), "a file still uploading");
     }
 
     #[test]

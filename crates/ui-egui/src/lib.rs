@@ -7,16 +7,19 @@
 #![forbid(unsafe_code)]
 
 pub mod account_form;
+pub mod ai;
 pub mod app;
 pub mod bridge;
 pub mod compose;
 pub mod icons;
 pub mod integrations;
+pub mod outbox;
 pub mod prefs;
 pub mod reading;
 pub mod rich;
 pub mod sample;
 pub mod settings;
+pub mod sign_in;
 pub mod startup;
 pub mod texts;
 pub mod theme;

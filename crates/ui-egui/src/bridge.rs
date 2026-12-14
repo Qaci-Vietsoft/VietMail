@@ -23,6 +23,9 @@ pub enum Done {
     Account(AccountRecord),
     /// The settled V-Launcher sign-in (`Host::connect_feco`).
     Veco(FecoSessionStatus),
+    /// An account's AI set-up (`Query::AiSettings`) and whether the build can link Gemini
+    /// (`Host::gemini_available`).
+    AiSettings { result: QueryResult, gemini_available: bool },
 }
 
 /// Delivered to the UI.

@@ -7,10 +7,10 @@
 //!   fill in their endpoints and scopes; Stalwart and other servers take them by hand. The
 //!   Client ID is the user's (or the organisation's) own desktop app registration.
 //!
-//! With Gmail chosen, a **Đăng nhập bằng Google** block sits above both: one click when a Google
-//! desktop OAuth client is set up (`google-oauth.json` in the data directory, or the
-//! environment), the address and servers being found by the host; otherwise a button imports the
-//! `client_secret_….json` downloaded from Google Cloud Console.
+//! With Gmail chosen, a **Đăng nhập với Google** block sits above both: one click, the address
+//! and servers being found by the host. The Google desktop OAuth client ships with VietMail
+//! (environment, data directory, beside the executable or the build); a build without one shows
+//! a packaging error, never a set-up step (no JSON file, no Client ID) for the user.
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -99,9 +99,10 @@ pub enum FormAction {
     Submit,
     /// Stop waiting for the browser sign-in.
     CancelSignIn,
-    /// "Đăng nhập bằng Google" (the configured Google client).
+    /// "Đăng nhập với Google" (the configured Google client).
     GoogleSignIn,
-    /// "Nhập tệp Google OAuth JSON…": pick a `client_secret_….json`.
+    /// "Nhập tệp Google OAuth JSON…": pick a `client_secret_….json`. No longer offered by the
+    /// dialog (the Google client ships with VietMail); kept for embedders.
     ImportGoogleJson,
 }
 
@@ -155,6 +156,9 @@ pub struct AccountForm {
     google_ready: bool,
     /// Expand manual/other-provider fields (collapsed by default when 1-click Google is ready).
     show_manual: bool,
+    /// The browser sign-in is past the provider and the host is committing it: "Hủy" no longer
+    /// applies (set by the window each frame).
+    pub finishing: bool,
 }
 
 impl Default for AccountForm {
@@ -192,6 +196,7 @@ impl AccountForm {
             waiting_since: None,
             google_ready,
             show_manual: !google_ready,
+            finishing: false,
         };
         form.apply_preset();
         form
@@ -283,6 +288,7 @@ impl AccountForm {
     pub fn stop_waiting(&mut self, error: Option<String>) {
         self.busy = false;
         self.waiting_since = None;
+        self.finishing = false;
         self.error = error;
     }
 
@@ -417,7 +423,8 @@ impl AccountForm {
         action
     }
 
-    /// The 1-click Google block: the sign-in button, or how to set up the Google client.
+    /// The 1-click Google block: the sign-in button, or the packaging error when this build
+    /// carries no Google client (never a set-up step for the user).
     fn google_block(&self, ui: &mut eframe::egui::Ui) -> Option<FormAction> {
         use eframe::egui::RichText;
         let mut action = None;
@@ -426,17 +433,14 @@ impl AccountForm {
                 ui.label(RichText::new("Đăng nhập nhanh bằng tài khoản Google").strong());
                 ui.label(RichText::new(google::READY).small());
                 ui.add_space(6.0);
-                if widgets::button(ui, Kind::Primary, Some(Icon::ExternalLink), google::SIGN_IN, 36.0).clicked() {
+                let label = if self.error.is_some() { google::RETRY } else { google::SIGN_IN };
+                if widgets::button(ui, Kind::Primary, Some(Icon::ExternalLink), label, 36.0).clicked() {
                     action = Some(FormAction::GoogleSignIn);
                 }
             });
         } else {
-            widgets::banner(ui, Tone::Wait, Some(Icon::Info), |ui| {
-                ui.label(RichText::new(google::MISSING).small());
-                ui.add_space(4.0);
-                if widgets::button(ui, Kind::Secondary, Some(Icon::File), google::IMPORT, 30.0).clicked() {
-                    action = Some(FormAction::ImportGoogleJson);
-                }
+            widgets::banner(ui, Tone::Bad, Some(Icon::Alert), |ui| {
+                ui.label(RichText::new(google::NOT_PACKAGED).small());
             });
         }
         action
@@ -583,7 +587,9 @@ impl AccountForm {
         if let Some(note) = &self.notice {
             widgets::banner(ui, Tone::Ok, Some(Icon::Check), |ui| ui.label(note));
         }
-        if let Some(left) = self.seconds_left(Instant::now()) {
+        if self.finishing {
+            widgets::banner(ui, Tone::Info, Some(Icon::Globe), |ui| ui.label(google::FINISHING));
+        } else if let Some(left) = self.seconds_left(Instant::now()) {
             widgets::banner(ui, Tone::Info, Some(Icon::Globe), |ui| {
                 ui.label("Đang chờ bạn đăng nhập trên trình duyệt…");
                 ui.label(
@@ -610,7 +616,7 @@ impl AccountForm {
             }
             if self.busy {
                 ui.spinner();
-                if self.waiting() {
+                if self.waiting() && !self.finishing {
                     if widgets::button(ui, Kind::Secondary, Some(Icon::Close), "Hủy", 34.0).clicked() {
                         action = Some(FormAction::CancelSignIn);
                     }
@@ -772,8 +778,9 @@ mod tests {
         assert_eq!(form.seconds_left(start), Some(300));
         assert_eq!(form.seconds_left(start + Duration::from_secs(61)), Some(239));
         assert_eq!(form.seconds_left(start + Duration::from_secs(900)), Some(0));
+        form.finishing = true;
         form.stop_waiting(Some("Đã hủy.".into()));
-        assert!(!form.busy && !form.waiting());
+        assert!(!form.busy && !form.waiting() && !form.finishing, "a settled sign-in is not finishing");
         assert_eq!(form.seconds_left(start), None);
         assert_eq!(form.error.as_deref(), Some("Đã hủy."));
     }

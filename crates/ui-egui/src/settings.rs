@@ -1,9 +1,9 @@
-//! The settings window of one account: the window's own preferences (undo-send delay), filter
+//! The settings window of one account: general appearance info, filter
 //! rules, automatic replies, signatures, security (organisation domains, then S/MIME and OpenPGP
 //! as two independent cards: S/MIME runs on Windows CNG with the local `trust-anchors` folder for
-//! domestic root CAs, OpenPGP on Gpg4win's `gpg-agent`), the AI assistant (BYOK API key or a
-//! model on this machine; no AI account sign-in) and the account itself (shared mailboxes, sign-in
-//! again, removal).
+//! domestic root CAs, OpenPGP on Gpg4win's `gpg-agent`), the AI assistant ([`crate::ai`]: Gemini
+//! linked first, an official API key as the fallback, one provider per account) and the account
+//! itself (shared mailboxes, sign-in again, removal).
 //!
 //! Like the compose window it edits copies and hands whole values back to the engine
 //! ([`Command::SaveRules`], [`Command::SetSignatures`], [`Command::SetSecurityPolicy`]), which
@@ -11,13 +11,13 @@
 
 use std::path::{Path, PathBuf};
 
-use vietmail_core_types::{AccountId, AiProviderConfig, AiProviderKind, EmailAddress, MailboxId, RuleId, UtcTimestamp};
+use vietmail_core_types::{AccountId, EmailAddress, MailboxId, RuleId, UtcTimestamp};
 use vietmail_engine::{SecurityPolicy, SignatureBlock, Signatures};
 use vietmail_model::{Action, AutoReply, Condition, MatchMode, QuickAction, QuickStep, Rule, RuleField, TextOp};
 
+use crate::ai::{AiIntent, AiSetup};
 use crate::icons::Icon;
 use crate::integrations::Integration;
-use crate::prefs::{self, UNDO_CHOICES};
 use crate::texts;
 use crate::theme::{self, Palette, Tone};
 use crate::widgets;
@@ -32,6 +32,7 @@ pub enum Tab {
     AutoReply,
     Signatures,
     Security,
+    /// The AI assistant of the account: link, API key, disconnect.
     Ai,
     /// VietCalendar, vs-proof-vi and the VietSoft Suite (read-only status).
     Integrations,
@@ -41,8 +42,6 @@ pub enum Tab {
 /// What the user asked of the settings window this frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingsIntent {
-    /// Keep sent mail this many seconds in Hộp thư đi before it leaves (5–30).
-    UndoSendSeconds(u32),
     SaveRules(Vec<Rule>),
     SaveAutoReply(AutoReply),
     SaveQuickSteps(Vec<QuickStep>),
@@ -55,17 +54,13 @@ pub enum SettingsIntent {
     /// Pick an armoured OpenPGP public key file.
     ImportPublicKey,
     ConfirmFingerprint(String),
-    /// Save the AI provider; `api_key`: a new key to store (`None` keeps the stored one).
-    SaveAi {
-        config: AiProviderConfig,
-        api_key: Option<String>,
-    },
-    ClearAi,
     RefreshShared,
     ResumeAccount,
     RemoveAccount {
         purge: bool,
     },
+    /// Cài đặt › Trợ lý AI.
+    Ai(AiIntent),
 }
 
 /// The open settings window.
@@ -79,20 +74,25 @@ pub struct Settings {
     pub quick_steps: Option<Vec<QuickStep>>,
     pub signatures: Option<(String, String)>,
     pub policy: Option<(String, String)>,
-    pub ai: Option<AiForm>,
     pfx_password: String,
     fingerprint: String,
-    purge: bool,
+    /// "Xóa cả dữ liệu trên máy" ticked (off by default: local mail is kept).
+    pub purge: bool,
+    /// The removal waiting for "Xác nhận": the `purge` choice it was asked with. Cleared by
+    /// "Hủy", by leaving the tab, by confirming, and never carried to another window.
+    confirm_removal: Option<bool>,
+    /// Shared mailboxes mounted under this account: removed from this machine with it.
+    pub shared_mailboxes: usize,
     pub note: Option<(String, bool)>,
     pub busy: bool,
-    /// The undo-send delay in force.
-    pub undo_send_seconds: u32,
     /// What this machine offers S/MIME and OpenPGP (`None`: not looked at).
     pub trust: Option<TrustSetup>,
     /// The V-Launcher (V-Eco) status: tone, badge and sentence (`None`: not shown).
     pub veco: Option<(Tone, &'static str, String)>,
     /// The VietSoft integrations configured beside the store (`None`: not looked at).
     pub integrations: Option<Vec<Integration>>,
+    /// Cài đặt › Trợ lý AI.
+    pub ai: AiSetup,
 }
 
 /// The local side of secure mail: where domestic root certificates go, how many are there, and
@@ -132,9 +132,10 @@ pub fn count_anchors(dir: &Path) -> usize {
             .filter_map(Result::ok)
             .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
             .filter(|e| {
-                e.path().extension().and_then(std::ffi::OsStr::to_str).is_some_and(|ext| {
-                    ANCHOR_EXTENSIONS.iter().any(|candidate| ext.eq_ignore_ascii_case(candidate))
-                })
+                e.path()
+                    .extension()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .is_some_and(|ext| ANCHOR_EXTENSIONS.iter().any(|candidate| ext.eq_ignore_ascii_case(candidate)))
             })
             .count()
     })
@@ -152,16 +153,17 @@ impl Settings {
             quick_steps: None,
             signatures: None,
             policy: None,
-            ai: None,
             pfx_password: String::new(),
             fingerprint: String::new(),
             purge: false,
+            confirm_removal: None,
+            shared_mailboxes: 0,
             note: None,
             busy: false,
-            undo_send_seconds: prefs::DEFAULT_UNDO_SECONDS,
             trust: None,
             veco: None,
             integrations: None,
+            ai: AiSetup::default(),
         }
     }
 
@@ -176,10 +178,6 @@ impl Settings {
 
     pub fn set_auto_reply(&mut self, reply: Option<&AutoReply>, available: bool) {
         self.auto_reply = Some(AutoReplyForm::new(reply, available));
-    }
-
-    pub fn set_ai(&mut self, config: Option<&AiProviderConfig>, has_api_key: bool) {
-        self.ai = Some(AiForm::new(config, has_api_key));
     }
 
     pub fn set_policy(&mut self, p: &SecurityPolicy) {
@@ -199,9 +197,10 @@ impl Settings {
         let tab_before = self.tab;
         // Tall enough for the security cards at 1280×800; never taller than the window.
         let height = (ctx.content_rect().height() - 120.0).clamp(320.0, 620.0);
-        egui::Window::new(format!("Cài đặt — {}", self.address)).open(open).default_size([(ctx.content_rect().width() - 48.0).clamp(360.0, 680.0), height]).show(
-            ctx,
-            |ui| {
+        egui::Window::new(format!("Cài đặt — {}", self.address))
+            .open(open)
+            .default_size([(ctx.content_rect().width() - 48.0).clamp(360.0, 680.0), height])
+            .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(&mut self.tab, Tab::General, "Chung");
                     ui.selectable_value(&mut self.tab, Tab::Rules, "Bộ lọc");
@@ -215,13 +214,13 @@ impl Settings {
                 });
                 ui.separator();
                 egui::ScrollArea::vertical().max_height(ui.available_height() - 40.0).show(ui, |ui| match self.tab {
-                    Tab::General => intent = self.general_tab(ui),
+                    Tab::General => self.general_tab(ui),
                     Tab::Rules => intent = self.rules_tab(ui, folders, now),
                     Tab::QuickSteps => intent = self.quick_steps_tab(ui, folders),
                     Tab::AutoReply => intent = self.auto_reply_tab(ui),
                     Tab::Signatures => intent = self.signatures_tab(ui),
                     Tab::Security => intent = self.security_tab(ui),
-                    Tab::Ai => intent = self.ai_tab(ui),
+                    Tab::Ai => intent = self.ai.tab(ui).map(SettingsIntent::Ai),
                     Tab::Integrations => self.integrations_tab(ui),
                     Tab::Account => intent = self.account_tab(ui),
                 });
@@ -237,11 +236,14 @@ impl Settings {
                 if self.busy {
                     ui.spinner();
                 }
-            },
-        );
-        // A note belongs to the tab it was given on.
+            });
+        // A note belongs to the tab it was given on; an unconfirmed removal does not follow the
+        // user to another tab.
         if intent.is_some() || self.tab != tab_before {
             self.note = None;
+        }
+        if self.tab != tab_before {
+            self.confirm_removal = None;
         }
         intent
     }
@@ -334,24 +336,10 @@ impl Settings {
         None
     }
 
-    /// "Chung": how long sent mail waits for "Hoàn tác"; the theme, reading pane and density
-    /// chosen in the header are remembered on their own.
-    fn general_tab(&mut self, ui: &mut eframe::egui::Ui) -> Option<SettingsIntent> {
+    /// "Chung": the theme, reading pane and density chosen in the header are remembered on
+    /// their own, plus V-Launcher status when present.
+    fn general_tab(&self, ui: &mut eframe::egui::Ui) {
         use eframe::egui::RichText;
-        let mut intent = None;
-        section(ui, Icon::Undo, "Hoàn tác gửi", None, |ui| {
-            ui.label("Sau khi bấm Gửi, thư chờ trong Hộp thư đi để bạn kịp bấm \"Hoàn tác\":");
-            ui.add_space(4.0);
-            let mut seconds = self.undo_send_seconds;
-            let labels: Vec<(u32, String)> = UNDO_CHOICES.iter().map(|s| (*s, format!("{s} giây"))).collect();
-            let options: Vec<(u32, &str)> = labels.iter().map(|(s, l)| (*s, l.as_str())).collect();
-            if widgets::segmented(ui, &mut seconds, &options) {
-                intent = Some(SettingsIntent::UndoSendSeconds(seconds));
-            }
-            if !UNDO_CHOICES.contains(&self.undo_send_seconds) {
-                ui.label(RichText::new(format!("Đang dùng: {} giây.", self.undo_send_seconds)).weak());
-            }
-        });
         section(ui, Icon::Sliders, "Giao diện", None, |ui| {
             ui.label(
                 RichText::new(
@@ -368,7 +356,6 @@ impl Settings {
                 );
             });
         }
-        intent
     }
 
     /// One read-only card per VietSoft integration: its state and its configuration file.
@@ -422,7 +409,8 @@ impl Settings {
                     }
                 });
                 ui.label(
-                    RichText::new("Khóa riêng được đưa vào kho chứng thư của Windows, không lưu trong VietMail.").weak(),
+                    RichText::new("Khóa riêng được đưa vào kho chứng thư của Windows, không lưu trong VietMail.")
+                        .weak(),
                 );
                 if let Some(trust) = &trust {
                     ui.add_space(8.0);
@@ -468,12 +456,18 @@ impl Settings {
             Some((domains, authserv)) => {
                 ui.label("Tên miền nội bộ (thư từ ngoài các miền này được gắn nhãn \"bên ngoài\"):");
                 ui.add(
-                    TextEdit::singleline(domains)
-                        .hint_text("vietsoft.vn, chinhanh.vietsoft.vn")
-                        .desired_width(f32::INFINITY),
+                    TextEdit::singleline(domains).hint_text("Nhập tên miền của tổ chức").desired_width(f32::INFINITY),
+                );
+                ui.label("Phân cách các tên miền bằng dấu phẩy. Cùng tên miền không xác thực danh tính người gửi.");
+                ui.label(
+                    "Nếu để trống, Gmail cá nhân không gắn nhãn bên ngoài. Tài khoản khác dùng tên miền của tài khoản.",
                 );
                 ui.label("Máy chủ xác thực tin cậy (authserv-id trong Authentication-Results):");
-                ui.add(TextEdit::singleline(authserv).hint_text("mx.vietsoft.vn").desired_width(f32::INFINITY));
+                ui.add(
+                    TextEdit::singleline(authserv)
+                        .hint_text("Để trống nếu chưa biết máy chủ tin cậy")
+                        .desired_width(f32::INFINITY),
+                );
                 if ui.button("Lưu chính sách").clicked() {
                     let organization_domains = domains
                         .split([',', ';', ' '])
@@ -632,74 +626,6 @@ impl Settings {
         None
     }
 
-    fn ai_tab(&mut self, ui: &mut eframe::egui::Ui) -> Option<SettingsIntent> {
-        use eframe::egui::{self, RichText};
-        let Some(form) = &mut self.ai else {
-            ui.spinner();
-            return None;
-        };
-        ui.label(
-            RichText::new(
-                "Không đăng nhập bằng tài khoản AI: dùng API key của riêng bạn (lưu trong Windows Credential Manager, không ghi ra tệp) \
-                 hoặc mô hình chạy ngay trên máy này. Thư đã mã hóa không bao giờ được gửi tới AI đám mây; AI không bao giờ tự gửi thư.",
-            )
-            .weak(),
-        );
-        ui.checkbox(&mut form.enabled, "Bật Trợ lý AI");
-        egui::Grid::new("ai_settings").num_columns(2).show(ui, |ui| {
-            ui.label("Nhà cung cấp");
-            let before = form.kind;
-            egui::ComboBox::from_id_salt("ai_kind").selected_text(kind_name(form.kind)).show_ui(ui, |ui| {
-                for kind in AiProviderKind::ALL {
-                    ui.selectable_value(&mut form.kind, kind, kind_name(kind));
-                }
-            });
-            if form.kind != before {
-                form.endpoint = form.kind.default_endpoint().to_owned();
-            }
-            ui.end_row();
-            ui.label("Địa chỉ API");
-            ui.text_edit_singleline(&mut form.endpoint);
-            ui.end_row();
-            ui.label("Mô hình");
-            ui.add(egui::TextEdit::singleline(&mut form.model).hint_text("ví dụ: llama3.1:8b"));
-            ui.end_row();
-            if form.kind.is_cloud() {
-                ui.label("API key");
-                let hint = if form.has_api_key {
-                    "đã lưu — để trống để giữ nguyên"
-                } else {
-                    "dán API key của bạn"
-                };
-                ui.add(egui::TextEdit::singleline(&mut form.api_key).password(true).hint_text(hint));
-                ui.end_row();
-            }
-        });
-        if !form.kind.is_cloud() {
-            ui.label(
-                RichText::new("Mô hình cục bộ chỉ được dùng địa chỉ loopback (127.0.0.1, ::1, localhost).").weak(),
-            );
-        }
-        let mut intent = None;
-        ui.horizontal(|ui| {
-            if ui.button("Lưu cấu hình AI").clicked() {
-                let config = AiProviderConfig {
-                    kind: form.kind,
-                    endpoint: form.endpoint.trim().to_owned(),
-                    model: form.model.trim().to_owned(),
-                    enabled: form.enabled,
-                };
-                let key = std::mem::take(&mut form.api_key);
-                let api_key = (form.kind.is_cloud() && !key.trim().is_empty()).then_some(key);
-                intent = Some(SettingsIntent::SaveAi { config, api_key });
-            }
-            if ui.button("Xóa cấu hình và API key").clicked() {
-                intent = Some(SettingsIntent::ClearAi);
-            }
-        });
-        intent
-    }
-
     fn account_tab(&mut self, ui: &mut eframe::egui::Ui) -> Option<SettingsIntent> {
         let mut intent = None;
         if ui
@@ -713,22 +639,133 @@ impl Settings {
             intent = Some(SettingsIntent::ResumeAccount);
         }
         ui.separator();
-        ui.label(
-            crate::theme::bold("Gỡ tài khoản", crate::theme::SIZE_BODY).color(crate::theme::Palette::get(ui).danger_fg),
-        );
-        ui.checkbox(&mut self.purge, "Xóa cả thư đã lưu trên máy này");
-        if crate::widgets::button(
-            ui,
-            crate::widgets::Kind::Danger,
-            Some(crate::icons::Icon::Trash),
-            "Gỡ tài khoản khỏi VietMail",
-            32.0,
-        )
-        .clicked()
-        {
-            intent = Some(SettingsIntent::RemoveAccount { purge: self.purge });
+        if let Some(asked) = self.removal_section(ui) {
+            intent = Some(asked);
         }
         intent
+    }
+}
+
+/// A step of "Ngắt kết nối hoặc gỡ tài khoản".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemovalStep {
+    /// The first button: show what will happen, nothing changes yet.
+    Ask,
+    Cancel,
+    Confirm,
+}
+
+impl Settings {
+    /// Moves the removal on by one step; only "Xác nhận" after "Ask", while nothing else is
+    /// saving, asks the engine, once, with the choice that was shown.
+    pub fn removal_step(&mut self, step: RemovalStep) -> Option<SettingsIntent> {
+        match step {
+            RemovalStep::Ask if !self.busy => self.confirm_removal = Some(self.purge),
+            RemovalStep::Cancel => self.confirm_removal = None,
+            RemovalStep::Confirm if !self.busy => {
+                return self.confirm_removal.take().map(|purge| SettingsIntent::RemoveAccount { purge });
+            }
+            RemovalStep::Ask | RemovalStep::Confirm => {}
+        }
+        None
+    }
+
+    /// The removal waiting for confirmation, if any: its `purge` choice.
+    #[must_use]
+    pub fn pending_removal(&self) -> Option<bool> {
+        self.confirm_removal
+    }
+
+    fn removal_section(&mut self, ui: &mut eframe::egui::Ui) -> Option<SettingsIntent> {
+        use crate::widgets::{Kind, button};
+        use eframe::egui::RichText;
+        let p = Palette::get(ui);
+        ui.label(crate::theme::bold("Ngắt kết nối hoặc gỡ tài khoản", crate::theme::SIZE_BODY).color(p.danger_fg));
+        ui.label(RichText::new(REMOVAL_SERVER_SAFE).weak());
+        let mut step = None;
+        let idle = !self.busy;
+        match self.confirm_removal {
+            None => {
+                ui.add_enabled_ui(idle, |ui| {
+                    ui.checkbox(
+                        &mut self.purge,
+                        "Xóa cả dữ liệu của tài khoản này trên máy (thư, bản nháp, Hộp thư đi)",
+                    );
+                    let (label, icon) = if self.purge {
+                        ("Gỡ và xóa dữ liệu trên máy…", Icon::Trash)
+                    } else {
+                        ("Ngắt kết nối (giữ thư trên máy)…", Icon::Close)
+                    };
+                    if button(ui, Kind::Danger, Some(icon), label, 32.0).clicked() {
+                        step = Some(RemovalStep::Ask);
+                    }
+                });
+            }
+            Some(purge) => {
+                crate::widgets::banner(ui, Tone::Bad, Some(Icon::Alert), |ui| {
+                    for line in removal_summary(&self.address, purge, self.shared_mailboxes) {
+                        ui.label(line);
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if button(ui, Kind::Secondary, Some(Icon::Close), "Hủy", 30.0).clicked() {
+                            step = Some(RemovalStep::Cancel);
+                        }
+                        let confirm = if purge { "Gỡ và xóa trên máy" } else { "Ngắt kết nối" };
+                        let icon = if purge { Icon::Trash } else { Icon::Check };
+                        let clicked = ui.add_enabled_ui(idle, |ui| button(ui, Kind::Danger, Some(icon), confirm, 30.0));
+                        if clicked.inner.clicked() {
+                            step = Some(RemovalStep::Confirm);
+                        }
+                    });
+                });
+            }
+        }
+        step.and_then(|s| self.removal_step(s))
+    }
+}
+
+/// Said with every removal: mail on the server is never touched by it.
+const REMOVAL_SERVER_SAFE: &str = "Thư trên máy chủ không bị xóa. Quyền đã cấp cho VietMail ở phía nhà cung cấp \
+     (ví dụ Google) chỉ thu hồi được trên trang tài khoản của họ.";
+
+/// What the confirmation says before `address` is disconnected (`purge`: its data on this
+/// machine is deleted too) with `shared` shared mailboxes mounted under it.
+#[must_use]
+pub fn removal_summary(address: &str, purge: bool, shared: usize) -> Vec<String> {
+    let mut lines = if purge {
+        vec![
+            format!("Gỡ {address} và xóa dữ liệu của tài khoản này trên máy?"),
+            "VietMail xóa thông tin đăng nhập của tài khoản khỏi máy, ngừng đồng bộ và xóa trên máy này: thư đã \
+             tải, bản nháp chưa gửi và thư đang chờ trong Hộp thư đi (sẽ không được gửi). Không hoàn tác được."
+                .to_owned(),
+        ]
+    } else {
+        vec![
+            format!("Ngắt kết nối {address}?"),
+            "VietMail xóa thông tin đăng nhập của tài khoản khỏi máy và ngừng đồng bộ. Thư, bản nháp và Hộp thư \
+             đi vẫn ở trên máy; tài khoản hiện ở trạng thái Ngoại tuyến. Thư trong Hộp thư đi không được gửi cho \
+             đến khi bạn đăng nhập lại."
+                .to_owned(),
+        ]
+    };
+    if shared > 0 {
+        lines.push(format!(
+            "{shared} hộp thư dùng chung gắn dưới tài khoản này cũng bị gỡ và xóa khỏi máy này, kể cả khi giữ thư \
+             của tài khoản chính."
+        ));
+    }
+    lines.push(REMOVAL_SERVER_SAFE.to_owned());
+    lines
+}
+
+/// The toast once `address` was disconnected (`purge`: and its data deleted here).
+#[must_use]
+pub fn removal_done(address: &str, purge: bool) -> String {
+    if purge {
+        format!("Đã gỡ {address} và xóa dữ liệu trên máy. Thư trên máy chủ không bị xóa.")
+    } else {
+        format!("Đã ngắt kết nối {address}. Thư vẫn ở trên máy; thư trên máy chủ không bị xóa.")
     }
 }
 
@@ -785,52 +822,6 @@ fn anchors_note(ui: &mut eframe::egui::Ui, trust: &TrustSetup) {
         n => format!("Đang tin cậy thêm {n} chứng thư gốc từ thư mục này."),
     };
     ui.label(RichText::new(found).weak());
-}
-
-/// The AI provider being edited. The API key typed here is handed to the engine once and
-/// cleared; the stored key is never shown.
-#[derive(Clone, PartialEq, Eq)]
-pub struct AiForm {
-    pub kind: AiProviderKind,
-    pub endpoint: String,
-    pub model: String,
-    pub enabled: bool,
-    pub api_key: String,
-    pub has_api_key: bool,
-}
-
-impl std::fmt::Debug for AiForm {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AiForm")
-            .field("kind", &self.kind)
-            .field("endpoint", &self.endpoint)
-            .field("model", &self.model)
-            .finish_non_exhaustive()
-    }
-}
-
-impl AiForm {
-    fn new(config: Option<&AiProviderConfig>, has_api_key: bool) -> Self {
-        let c = config.cloned().unwrap_or_else(|| AiProviderConfig::new(AiProviderKind::Ollama, ""));
-        Self {
-            kind: c.kind,
-            endpoint: c.endpoint,
-            model: c.model,
-            enabled: c.enabled,
-            api_key: String::new(),
-            has_api_key,
-        }
-    }
-}
-
-fn kind_name(kind: AiProviderKind) -> &'static str {
-    match kind {
-        AiProviderKind::Claude => "Claude (Anthropic) — API key",
-        AiProviderKind::OpenAi => "OpenAI — API key",
-        AiProviderKind::Gemini => "Gemini (Google) — API key",
-        AiProviderKind::Ollama => "Ollama — trên máy này",
-        AiProviderKind::LmStudio => "LM Studio — trên máy này",
-    }
 }
 
 /// The automatic reply being edited: dates and days as typed.
@@ -1037,6 +1028,49 @@ fn action_rows(ui: &mut eframe::egui::Ui, rule: usize, actions: &mut Vec<Action>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removal_needs_a_confirmation_with_the_choice_shown_and_cancel_changes_nothing() {
+        let mut st = Settings::new(AccountId::new(), "an@gmail.com".into());
+        assert_eq!(st.removal_step(RemovalStep::Confirm), None, "nothing to confirm yet");
+        st.removal_step(RemovalStep::Ask);
+        assert_eq!(st.pending_removal(), Some(false), "local mail is kept by default");
+        assert_eq!(st.removal_step(RemovalStep::Cancel), None);
+        assert_eq!((st.pending_removal(), st.removal_step(RemovalStep::Confirm)), (None, None));
+
+        // The choice confirmed is the one shown, even if the box changes behind the dialog.
+        st.purge = true;
+        st.removal_step(RemovalStep::Ask);
+        st.purge = false;
+        assert_eq!(st.removal_step(RemovalStep::Confirm), Some(SettingsIntent::RemoveAccount { purge: true }));
+        assert_eq!(st.removal_step(RemovalStep::Confirm), None, "asked once");
+    }
+
+    #[test]
+    fn removal_is_not_asked_or_confirmed_while_the_window_is_saving() {
+        let mut st = Settings::new(AccountId::new(), "an@gmail.com".into());
+        st.busy = true;
+        st.removal_step(RemovalStep::Ask);
+        assert_eq!(st.pending_removal(), None);
+        st.busy = false;
+        st.removal_step(RemovalStep::Ask);
+        st.busy = true;
+        assert_eq!(st.removal_step(RemovalStep::Confirm), None);
+        assert_eq!(st.pending_removal(), Some(false), "still waiting once the save is done");
+    }
+
+    #[test]
+    fn the_confirmation_names_the_account_and_what_stays_or_goes() {
+        let keep = removal_summary("an@gmail.com", false, 0).join(" ");
+        assert!(keep.contains("Ngắt kết nối an@gmail.com?") && keep.contains("vẫn ở trên máy"));
+        assert!(keep.contains("Thư trên máy chủ không bị xóa") && !keep.contains("hộp thư dùng chung"));
+        let purge = removal_summary("an@gmail.com", true, 2).join(" ");
+        assert!(purge.contains("Gỡ an@gmail.com") && purge.contains("bản nháp chưa gửi"));
+        assert!(purge.contains("Hộp thư đi") && purge.contains("Không hoàn tác được"));
+        assert!(purge.contains("2 hộp thư dùng chung") && purge.contains("Thư trên máy chủ không bị xóa"));
+        assert!(removal_done("an@gmail.com", false).contains("Thư vẫn ở trên máy"));
+        assert!(removal_done("an@gmail.com", true).contains("xóa dữ liệu trên máy"));
+    }
 
     #[test]
     fn the_auto_reply_form_round_trips_and_checks_its_fields() {

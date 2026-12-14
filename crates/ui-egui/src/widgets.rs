@@ -437,7 +437,7 @@ pub fn search_field(ui: &mut Ui, text: &mut String, hint: &str) -> (Response, bo
                 .desired_width(ui.available_width() - clear_room)
                 .font(FontId::new(theme::SIZE_BODY, FontFamily::Proportional));
             let response = ui.add(field);
-            if !text.is_empty() && icon_button(ui, Icon::Close, "Xoá nội dung tìm", 26.0).clicked() {
+            if !text.is_empty() && icon_button(ui, Icon::Close, "Xóa nội dung tìm", 26.0).clicked() {
                 cleared = true;
             }
             response
@@ -575,6 +575,8 @@ pub struct MailRow<'a> {
     pub unread: bool,
     pub pinned: bool,
     pub flagged: bool,
+    pub important: bool,
+    pub junk: bool,
     /// Messages in the conversation.
     pub count: usize,
     pub selected: bool,
@@ -622,6 +624,12 @@ impl MailRow<'_> {
         let mut x = right - date.size().x;
         painter.galley(egui::pos2(x, y + (line - date.size().y) / 2.0), date, p.muted_fg);
         let mut marks: Vec<(Icon, Color32)> = Vec::new();
+        if self.junk {
+            marks.push((Icon::Junk, p.danger));
+        }
+        if self.important {
+            marks.push((Icon::Tag, p.wait_fg));
+        }
         if self.flagged {
             marks.push((Icon::Flag, p.danger));
         }
@@ -629,6 +637,9 @@ impl MailRow<'_> {
             marks.push((Icon::Pin, p.muted_fg));
         }
         for (icon, color) in marks {
+            if x < left + 20.0 {
+                break;
+            }
             x -= 20.0;
             icons::paint(painter, Rect::from_min_size(egui::pos2(x, y + 3.0), Vec2::splat(14.0)), icon, color);
         }
@@ -658,8 +669,22 @@ impl MailRow<'_> {
         if response.has_focus() {
             painter.rect_stroke(rect, 0.0, Stroke::new(2.0, p.ring), egui::StrokeKind::Inside);
         }
-        let state = if self.unread { "Chưa đọc. " } else { "" };
-        let label = format!("{state}{} — {} ({})", self.who, self.subject, self.date);
+        let states = [
+            (self.unread, "Chưa đọc"),
+            (self.junk, "Thư rác"),
+            (self.important, "Quan trọng"),
+            (self.flagged, "Đã gắn cờ"),
+            (self.pinned, "Đã ghim"),
+        ];
+        let state = states.iter().filter_map(|(on, name)| on.then_some(*name)).collect::<Vec<_>>().join(" · ");
+        let mut label = format!("{} — {} ({})", self.who, self.subject, self.date);
+        let response = if state.is_empty() {
+            response
+        } else {
+            label.push_str(". ");
+            label.push_str(&state);
+            response.on_hover_text(state)
+        };
         named(response, ui, &label, Some(self.selected))
     }
 }

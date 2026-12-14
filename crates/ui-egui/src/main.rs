@@ -1,5 +1,7 @@
-//! `vietmail-desktop`: opens the data directory (seeding the sample mailbox on first run) and
-//! shows the window at once, while the engine starts with background sync on another thread;
+//! `vietmail-desktop`: opens the data directory and shows the window at once, while the engine
+//! starts with background sync on another thread. A data directory without accounts opens on the
+//! first-run screen (**Đăng nhập với Google**; the sample mailbox only when the user picks
+//! **Xem thử**); an existing mailbox opens as it was;
 //! when V-Launcher started it, the launch code is exchanged for a V-Eco session afterwards, in
 //! the background, so the mailbox never waits on the network.
 //!
@@ -8,17 +10,26 @@
 //! window preferences (`ui-prefs.json`) and the S/MIME root certificates (`trust-anchors\`).
 //! The renderer can also be set with `VIETMAIL_RENDERER`.
 //!
+//! Built with the `preview-profile` feature (internal tester builds only), the default is instead
+//! `%LOCALAPPDATA%\VietMail-Preview-20261214-R2`, whatever `FECO_APP_DATA_DIR` says, so a
+//! double-clicked EXE never touches the main profile; an explicit `--data-dir` still wins. With
+//! no usable `%LOCALAPPDATA%` such a build refuses to start rather than guess a folder.
+//!
+//! A start that fails before the window shows (data folder, background runtime, renderer) is
+//! reported in a Windows message box: release builds have no console for `eprintln!`.
+//!
 //! Renderer: `wgpu` (when built with the `wgpu` feature) if a GPU adapter is found and the session
 //! is not Remote Desktop; otherwise `glow` (OpenGL), which also runs on VMs and over RDP.
 #![forbid(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use vietmail_host::{Host, HostOptions, default_data_dir};
-use vietmail_ui_egui::{app, sample, startup, texts, veco};
+use vietmail_ui_egui::{startup, veco};
 
 /// The value after `--<name>` on the command line.
 fn arg(name: &str) -> Option<String> {
@@ -31,8 +42,128 @@ fn arg(name: &str) -> Option<String> {
     None
 }
 
-fn data_dir() -> PathBuf {
-    arg("--data-dir").map_or_else(default_data_dir, PathBuf::from)
+/// Built for internal testers: the default data directory is [`PREVIEW_DIR`], never the main one.
+const PREVIEW_PROFILE: bool = cfg!(feature = "preview-profile");
+
+/// The tester profile under `%LOCALAPPDATA%`, apart from `VietMail` and the 14/12 Alpha's
+/// `VietMail-Preview-20261214`.
+const PREVIEW_DIR: &str = "VietMail-Preview-20261214-R2";
+
+/// Why VietMail could not start; each says what the user can do about it.
+#[derive(Debug)]
+enum StartupError {
+    /// A tester build found no `%LOCALAPPDATA%` to put its own profile in.
+    NoSafeProfile,
+    /// A tester build was given `--data-dir` without a folder after it.
+    EmptyDataDir,
+    CreateDataDir(PathBuf, std::io::Error),
+    Runtime(std::io::Error),
+    Window(eframe::Renderer, String),
+}
+
+impl StartupError {
+    /// The message box text (Vietnamese, no secrets: a folder path and the system's error).
+    fn message(&self) -> String {
+        let profile = if PREVIEW_PROFILE {
+            format!("Bỏ --data-dir để dùng thư mục thử mặc định %LOCALAPPDATA%\\{PREVIEW_DIR}.")
+        } else {
+            "Bỏ --data-dir để dùng thư mục mặc định.".to_owned()
+        };
+        match self {
+            Self::NoSafeProfile => {
+                "Bản thử nghiệm không tìm thấy thư mục %LOCALAPPDATA% nên không mở, để không ghi vào hồ \
+                 sơ VietMail chính.\n\nMở PowerShell trong thư mục chứa vietmail-desktop.exe và chạy:\n\
+                 .\\vietmail-desktop.exe --data-dir \"<thư mục thử riêng>\"\n\nNếu vẫn lỗi, báo người phụ \
+                 trách. Chưa có dữ liệu nào được ghi."
+                    .to_owned()
+            }
+            Self::EmptyDataDir => format!(
+                "Thiếu thư mục sau --data-dir nên VietMail không mở.\n\nGhi đường dẫn đầy đủ trong dấu \
+                 ngoặc kép, ví dụ:\n.\\vietmail-desktop.exe --data-dir \"D:\\VietMail-Thu\"\n{profile}"
+            ),
+            Self::CreateDataDir(dir, e) => format!(
+                "Không tạo được thư mục dữ liệu:\n{}\n\nLỗi hệ thống: {e}\n\nKiểm tra ổ đĩa còn chỗ trống và \
+                 bạn có quyền ghi vào thư mục này, hoặc mở bằng --data-dir \"<thư mục khác>\". {profile}",
+                dir.display()
+            ),
+            Self::Runtime(e) => format!(
+                "Không khởi tạo được phần chạy nền của VietMail.\n\nLỗi hệ thống: {e}\n\nĐóng bớt ứng dụng \
+                 hoặc khởi động lại Windows rồi mở lại. Nếu vẫn lỗi, báo người phụ trách kèm nội dung này."
+            ),
+            Self::Window(renderer, e) => {
+                let glow = matches!(renderer, eframe::Renderer::Glow);
+                let used = if glow { "glow (OpenGL)" } else { "wgpu" };
+                // The other renderer, when this build has one (a build without `wgpu` has only glow).
+                let other = if !glow {
+                    Some("glow")
+                } else if cfg!(feature = "wgpu") {
+                    Some("wgpu")
+                } else {
+                    None
+                };
+                let retry = other.map_or_else(String::new, |other| {
+                    format!(
+                        "Mở PowerShell trong thư mục chứa vietmail-desktop.exe và thử:\n.\\vietmail-desktop.exe \
+                         --renderer {other}\n\n"
+                    )
+                });
+                format!(
+                    "Không mở được cửa sổ VietMail với bộ vẽ {used}.\n\nLỗi: {e}\n\n{retry}Trên máy ảo hoặc \
+                     Remote Desktop, VietMail cần OpenGL 2 trở lên: cập nhật trình điều khiển đồ họa hoặc mở trên \
+                     máy thật. Báo người phụ trách kèm nội dung này nếu vẫn lỗi."
+                )
+            }
+        }
+    }
+
+    /// Shows the error where the user sees it: a message box (release builds have no console),
+    /// and stderr for a console launch.
+    fn report(&self) -> ExitCode {
+        let text = self.message();
+        eprintln!("vietmail-desktop: {text}");
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("VietMail không khởi động được")
+            .set_description(text)
+            .set_buttons(rfd::MessageButtons::Ok)
+            .show();
+        ExitCode::FAILURE
+    }
+}
+
+/// `Some(value)` when `--<name>` is on the command line (`Some(None)`: nothing after it).
+fn flag(args: &[String], name: &str) -> Option<Option<String>> {
+    let at = args.iter().position(|a| a == name)?;
+    Some(args.get(at + 1).cloned())
+}
+
+/// The data directory. Ordinary builds: `--data-dir`, else the host's default (Launcher's
+/// `FECO_APP_DATA_DIR`, else `%LOCALAPPDATA%\VietMail`), as before. Tester builds (`preview`):
+/// a non-empty `--data-dir`, else [`PREVIEW_DIR`] under an absolute `%LOCALAPPDATA%`, else an
+/// error, never the main profile.
+fn pick_data_dir(
+    dir_arg: Option<Option<String>>,
+    preview: bool,
+    local_app_data: Option<OsString>,
+    ordinary_default: impl FnOnce() -> PathBuf,
+) -> Result<PathBuf, StartupError> {
+    if !preview {
+        return Ok(dir_arg.flatten().map_or_else(ordinary_default, PathBuf::from));
+    }
+    match dir_arg {
+        Some(Some(dir)) if !dir.trim().is_empty() => Ok(PathBuf::from(dir)),
+        Some(_) => Err(StartupError::EmptyDataDir),
+        None => local_app_data
+            .map(PathBuf::from)
+            .filter(|base| base.is_absolute())
+            .map(|base| base.join(PREVIEW_DIR))
+            .ok_or(StartupError::NoSafeProfile),
+    }
+}
+
+fn data_dir() -> Result<PathBuf, StartupError> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    pick_data_dir(flag(&args, "--data-dir"), PREVIEW_PROFILE, std::env::var_os("LOCALAPPDATA"), default_data_dir)
 }
 
 /// A Remote Desktop session (`SESSIONNAME` is `RDP-Tcp#n` there, `Console` locally).
@@ -80,53 +211,105 @@ fn unimplemented_platform() -> ! {
 }
 
 fn main() -> ExitCode {
-    let dir = data_dir();
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        eprintln!("vietmail-desktop: cannot create {}: {e}", dir.display());
-        return ExitCode::FAILURE;
+    match start() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => e.report(),
     }
-    let mut notes = Vec::new();
-    match sample::seed_if_empty(&dir, app::now()) {
-        Ok(true) => notes.push(format!("Đã tạo hộp thư mẫu {} (ngoại tuyến).", sample::SAMPLE_ADDRESS)),
-        Ok(false) => {}
-        Err(e) => {
-            eprintln!("vietmail-desktop: {}", texts::error(&e));
-            return ExitCode::FAILURE;
-        }
-    }
-    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("vietmail-engine").build()
-    {
-        Ok(rt) => Arc::new(rt),
-        Err(e) => {
-            eprintln!("vietmail-desktop: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
+}
+
+fn start() -> Result<(), StartupError> {
+    let dir = data_dir()?;
+    std::fs::create_dir_all(&dir).map_err(|e| StartupError::CreateDataDir(dir.clone(), e))?;
+    // Nothing is seeded here: the first-run screen offers Google sign-in, and the sample mailbox
+    // only when asked for ("Xem thử").
+    let notes = Vec::new();
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("vietmail-engine")
+            .build()
+            .map_err(StartupError::Runtime)?,
+    );
     // The window opens at once; the host (store, engine, accounts) opens on another thread
     // behind "Đang mở hộp thư…". The V-Launcher sign-in follows once the mailbox shows.
     let veco = veco::VecoState::at_launch(|key| std::env::var_os(key));
     let open_rt = Arc::clone(&runtime);
     let open_dir = dir.clone();
-    let open = move || open_rt.block_on(Host::open_without_feco(options(open_dir)));
+    let open = move || open_rt.block_on(Host::open_preview(options(open_dir)));
+    let renderer = renderer(&runtime);
     let native = eframe::NativeOptions {
-        renderer: renderer(&runtime),
+        renderer,
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("VietMail")
+            .with_title(if PREVIEW_PROFILE { "VietMail Preview R2 (thử nghiệm)" } else { "VietMail" })
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([960.0, 640.0]),
         ..Default::default()
     };
     let rt = Arc::clone(&runtime);
-    let result = eframe::run_native(
+    eframe::run_native(
         "VietMail",
         native,
         Box::new(move |cc| Ok(Box::new(startup::Startup::new(cc, rt, dir, notes, veco, open)))),
-    );
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("vietmail-desktop: {e}");
-            ExitCode::FAILURE
+    )
+    .map_err(|e| StartupError::Window(renderer, e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|&a| a.to_owned()).collect()
+    }
+
+    fn local() -> Option<OsString> {
+        Some(std::env::temp_dir().join("LocalAppData").into_os_string())
+    }
+
+    /// Stands for the host's default (Launcher folder or `%LOCALAPPDATA%\VietMail`).
+    fn main_profile() -> PathBuf {
+        PathBuf::from("main-profile")
+    }
+
+    #[test]
+    fn ordinary_builds_pick_the_folder_as_before() {
+        let pick = |a: &[&str]| pick_data_dir(flag(&args(a), "--data-dir"), false, local(), main_profile).unwrap();
+        assert_eq!(pick(&[]), main_profile());
+        assert_eq!(pick(&["--renderer", "glow"]), main_profile());
+        assert_eq!(pick(&["--data-dir", "D:\\Thu"]), PathBuf::from("D:\\Thu"));
+        assert_eq!(pick(&["--data-dir"]), main_profile(), "a missing value falls back, as before");
+    }
+
+    #[test]
+    fn a_tester_build_opens_its_own_profile_and_never_the_main_one() {
+        let pick = |a: &[&str], local| pick_data_dir(flag(&args(a), "--data-dir"), true, local, main_profile);
+        let isolated = PathBuf::from(local().unwrap()).join("VietMail-Preview-20261214-R2");
+        // Double-click: no arguments; the Launcher's folder is not looked at.
+        assert_eq!(pick(&[], local()).unwrap(), isolated);
+        assert_eq!(pick(&["--renderer", "glow"], local()).unwrap(), isolated);
+        assert_eq!(pick(&["--data-dir", "D:\\Thu R2"], local()).unwrap(), PathBuf::from("D:\\Thu R2"));
+        assert!(matches!(pick(&["--data-dir"], local()), Err(StartupError::EmptyDataDir)));
+        assert!(matches!(pick(&["--data-dir", " "], local()), Err(StartupError::EmptyDataDir)));
+        for unsafe_base in [None, Some(OsString::new()), Some(OsString::from("relative"))] {
+            assert!(matches!(pick(&[], unsafe_base), Err(StartupError::NoSafeProfile)));
         }
+    }
+
+    #[test]
+    fn startup_errors_say_what_to_do() {
+        let io = || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "access denied");
+        let no_profile = StartupError::NoSafeProfile.message();
+        assert!(no_profile.contains("%LOCALAPPDATA%") && no_profile.contains("--data-dir"));
+        assert!(StartupError::EmptyDataDir.message().contains("dấu ngoặc kép"));
+        let folder = StartupError::CreateDataDir(PathBuf::from("D:\\Thu"), io()).message();
+        assert!(folder.contains("D:\\Thu") && folder.contains("access denied") && folder.contains("quyền ghi"));
+        assert!(StartupError::Runtime(io()).message().contains("khởi động lại Windows"));
+        let window = StartupError::Window(eframe::Renderer::Glow, "no OpenGL".into()).message();
+        assert!(window.contains("glow (OpenGL)") && window.contains("no OpenGL"));
+        assert_eq!(window.contains("--renderer wgpu"), cfg!(feature = "wgpu"), "only a renderer this build has");
+        #[cfg(feature = "wgpu")]
+        assert!(
+            StartupError::Window(eframe::Renderer::Wgpu, "no adapter".into()).message().contains("--renderer glow")
+        );
     }
 }

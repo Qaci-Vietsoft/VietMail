@@ -15,6 +15,10 @@ path = "src/main.rs"
 # always built and used on VMs, Remote Desktop and machines without one.
 default = ["wgpu"]
 wgpu = ["eframe/wgpu"]
+# Internal tester builds only: a double-clicked EXE opens
+# `%LOCALAPPDATA%\VietMail-Preview-20261214-R2` (never the main profile or the V-Launcher folder)
+# unless `--data-dir` is given, and refuses to start when there is no such folder to use.
+preview-profile = []
 
 [dependencies]
 vietmail-core-types.workspace = true

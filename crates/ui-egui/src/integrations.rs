@@ -106,7 +106,7 @@ impl Integration {
             }
             IntegrationState::Configured { detail, .. } => detail.clone(),
             IntegrationState::Invalid => format!(
-                "Không đọc được {}: sửa hoặc xoá tệp rồi mở lại VietMail (VietMail không mở được khi tệp lỗi).",
+                "Không đọc được {}: sửa hoặc xóa tệp rồi mở lại VietMail (VietMail không mở được khi tệp lỗi).",
                 self.kind.file()
             ),
         }

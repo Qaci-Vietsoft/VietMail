@@ -29,6 +29,48 @@ async fn create(h: &Harness, account: AccountId, kind: DraftKind) -> Draft {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn offline_draft_and_attachment_survive_restart_and_undo_without_duplicate_queueing() {
+    let (h, server, account) = setup(Flavor::Imap, "me@company.example").await;
+    let id = create(&h, account, DraftKind::New).await.id;
+    let data = "Báo cáo quý IV\r\nĐã duyệt.".as_bytes();
+    let CommandResult::Attachment { blob } = h.exec(Command::PutAttachment { account, data: data.to_vec() }).await
+    else {
+        panic!("attachment not saved");
+    };
+    let content = DraftContent {
+        to: vec![EmailAddress::new("to@company.example")],
+        cc: vec![EmailAddress::new("cc@company.example")],
+        bcc: vec![EmailAddress::new("bcc@company.example")],
+        subject: "Thông báo cuối năm".into(),
+        text: "Mời anh chị đọc báo cáo đính kèm.".into(),
+        attachments: vec![DraftAttachment {
+            filename: "Báo cáo quý IV.txt".into(),
+            content_type: "text/plain".into(),
+            blob: blob.clone(),
+        }],
+        ..DraftContent::default()
+    };
+    h.exec(Command::UpdateDraft { account, draft: id, content: content.clone() }).await;
+    let h = h.restart().await;
+    assert_eq!(draft(&h, account, id).await.unwrap().content, content);
+    assert_eq!(h.store.read_blob(account, &blob).unwrap(), data);
+    let record = h.store.accounts().unwrap().into_iter().find(|r| r.id == account).unwrap();
+    h.attach(record, &server).await;
+    let item = send(&h, account, id, SendSchedule::UndoWindow { seconds: 30 }).await;
+    let h = h.restart().await;
+    let record = h.store.accounts().unwrap().into_iter().find(|r| r.id == account).unwrap();
+    h.attach(record, &server).await;
+    let duplicate = Command::Send { account, draft: id, schedule: SendSchedule::Now, acknowledge_no_attachment: false };
+    assert!(matches!(h.try_exec(duplicate).await, Err(vietmail_core_types::ErrorCode::InvalidTransition { .. })));
+    assert_eq!(h.store.outbox(account).unwrap().len(), 1);
+    h.exec(Command::UndoSend { account, item: item.id }).await;
+    assert_eq!(draft(&h, account, id).await.unwrap().content, content);
+    assert_eq!(h.store.read_blob(account, &blob).unwrap(), data);
+    assert!(h.store.outbox(account).unwrap().is_empty());
+    assert!(server.st().submitted.is_empty());
+}
+
 /// A new draft with a recipient, ready to send.
 async fn ready(h: &Harness, account: AccountId, subject: &str) -> DraftId {
     let draft = create(h, account, DraftKind::New).await;
@@ -397,4 +439,86 @@ async fn a_sent_draft_gets_its_own_message_id_and_reaches_cc_and_bcc() {
     let sent_id = header(&raw, "Message-ID").unwrap().trim_matches(['<', '>']);
     assert_ne!(sent_id, d.message_id, "the sent message must not share the draft's Message-ID");
     assert!(draft(&h, a, d.id).await.is_none(), "the draft is gone once sent");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn transient_outbox_failures_auto_send_when_network_returns_without_touching_uncertain_or_permanent() {
+    use vietmail_core_types::{ErrorCode, Protocol};
+    use vietmail_ports::{Clock, SubmitError, SubmitPhase};
+
+    let (h, server, a) = setup(Flavor::Imap, "me@company.example").await;
+
+    // 1) Transient failure parked in FailedRetryable after exhausting max_send_retries.
+    let parked = ready(&h, a, "Offline parked").await;
+    let parked_item = send(&h, a, parked, SendSchedule::Now).await;
+    for _ in 0..5 {
+        server.st().submit_script.push_back(Err(SubmitError {
+            code: ErrorCode::NetworkUnavailable,
+            phase: SubmitPhase::BeforeCommit,
+        }));
+        h.clock.advance(24 * HOUR_MS);
+        h.exec(Command::ProcessOutbox { account: a }).await;
+    }
+    let parked_state = h.store.outbox(a).unwrap().into_iter().find(|i| i.id == parked_item.id).unwrap().state;
+    assert!(matches!(parked_state, OutboxState::FailedRetryable { reason: ErrorCode::NetworkUnavailable, attempts: 5 }));
+
+    // 2) Transient failure currently backed off in Pending (send_at in the future).
+    let backed_off = ready(&h, a, "Offline backoff").await;
+    let backed_off_item = send(&h, a, backed_off, SendSchedule::Now).await;
+    server.st().submit_script.push_back(Err(SubmitError {
+        code: ErrorCode::NetworkUnavailable,
+        phase: SubmitPhase::BeforeCommit,
+    }));
+    h.exec(Command::ProcessOutbox { account: a }).await;
+    let backoff_state = h.store.outbox(a).unwrap().into_iter().find(|i| i.id == backed_off_item.id).unwrap().state;
+    assert!(matches!(backoff_state, OutboxState::Pending { send_at } if send_at > h.clock.now_utc()));
+
+    // 3) Permanent failure, 4) uncertain send, and 5) active 5-second undo window.
+    let permanent = ready(&h, a, "Bad recipient").await;
+    let perm_item = send(&h, a, permanent, SendSchedule::Now).await;
+    server.st().submit_script.push_back(Err(SubmitError {
+        code: ErrorCode::ServerRejected { protocol: Protocol::Smtp },
+        phase: SubmitPhase::BeforeCommit,
+    }));
+    h.exec(Command::ProcessOutbox { account: a }).await;
+
+    let uncertain = ready(&h, a, "Uncertain").await;
+    let unc_item = send(&h, a, uncertain, SendSchedule::Now).await;
+    server.st().submit_script.push_back(Err(SubmitError {
+        code: ErrorCode::NetworkUnavailable,
+        phase: SubmitPhase::AfterTransmissionStarted,
+    }));
+    h.exec(Command::ProcessOutbox { account: a }).await;
+
+    let in_undo = ready(&h, a, "Still in undo").await;
+    let undo_item = send(&h, a, in_undo, SendSchedule::UndoWindow { seconds: 5 }).await;
+
+    let submitted_before = server.st().submitted.len();
+
+    // Network returns: sync succeeds and brings both transient items forward, then ProcessOutbox sends them.
+    h.sync(a).await;
+    h.exec(Command::ProcessOutbox { account: a }).await;
+
+    let remaining = h.store.outbox(a).unwrap();
+    assert!(remaining.iter().all(|i| i.id != parked_item.id && i.id != backed_off_item.id), "both transient items sent");
+    assert_eq!(server.st().submitted.len(), submitted_before + 2, "exactly the two transient items went out");
+    assert!(
+        remaining.iter().any(|i| i.id == perm_item.id && matches!(i.state, OutboxState::FailedRetryable { reason: ErrorCode::ServerRejected { .. }, .. })),
+        "permanent failure waits for user"
+    );
+    assert!(
+        remaining.iter().any(|i| i.id == unc_item.id && matches!(i.state, OutboxState::UncertainNeedsReview { .. })),
+        "uncertain send is never auto-resent"
+    );
+    assert!(
+        remaining.iter().any(|i| i.id == undo_item.id && matches!(i.state, OutboxState::Pending { .. })),
+        "active undo window is untouched"
+    );
+
+    // Explicitly discarding the uncertain item removes it from outbox without resending.
+    let submitted_after = server.st().submitted.len();
+    h.exec(Command::ResolveReview { account: a, item: unc_item.id, resolution: ReviewResolution::Discard }).await;
+    assert!(h.store.outbox(a).unwrap().iter().all(|i| i.id != unc_item.id));
+    assert_eq!(draft(&h, a, uncertain).await.unwrap().outbox, None);
+    assert_eq!(server.st().submitted.len(), submitted_after, "discard never sends");
 }

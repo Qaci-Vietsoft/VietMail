@@ -277,23 +277,28 @@ impl ImapClient {
         for chunk in &cmd.chunks {
             self.conn.send(chunk).await?;
         }
-        // Wait for the `+ idling` continuation.
+        // The server may send queued changes even before the continuation or after DONE.
+        let mut signal = PushSignal::Idle;
         loop {
             match self.read_response().await? {
                 Response::Continuation(_) => break,
+                Response::Untagged(u) if mailbox_changed(&u) => signal = PushSignal::Changed,
                 Response::Untagged(_) => {}
                 _ => return Err(ErrorCode::ServerRejected { protocol: P }),
             }
         }
         let deadline = tokio::time::Instant::now() + timeout;
-        let mut signal = PushSignal::Idle;
-        'wait: loop {
+        'wait: while signal == PushSignal::Idle {
             while let Some(frame) = self.reader.next_frame()? {
-                if let Response::Untagged(Untagged::Exists(_) | Untagged::Expunge(_) | Untagged::Fetch(_) | Untagged::Vanished { .. }) =
-                    Response::parse(&frame)?
-                {
-                    signal = PushSignal::Changed;
-                    break 'wait;
+                match Response::parse(&frame)? {
+                    Response::Untagged(u) if mailbox_changed(&u) => {
+                        signal = PushSignal::Changed;
+                        break 'wait;
+                    }
+                    Response::Untagged(_) => {}
+                    // The server already ended IDLE. Sending DONE now would be a new command.
+                    Response::Tagged { tag: t, status, .. } if t == tag => return idle_result(status, signal),
+                    _ => return Err(ErrorCode::ProtocolViolation { protocol: P }),
                 }
             }
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -309,12 +314,21 @@ impl ImapClient {
         self.conn.send(Encoder::idle_done()).await?;
         loop {
             match self.read_response().await? {
-                Response::Tagged { tag: t, .. } if t == tag => return Ok(signal),
+                Response::Tagged { tag: t, status, .. } if t == tag => return idle_result(status, signal),
+                Response::Untagged(u) if mailbox_changed(&u) => signal = PushSignal::Changed,
                 Response::Untagged(_) => {}
                 _ => return Err(ErrorCode::ProtocolViolation { protocol: P }),
             }
         }
     }
+}
+
+fn idle_result(status: Status, signal: PushSignal) -> Result<PushSignal, ErrorCode> {
+    if status == Status::Ok { Ok(signal) } else { Err(ErrorCode::ServerRejected { protocol: P }) }
+}
+
+fn mailbox_changed(update: &Untagged) -> bool {
+    matches!(update, Untagged::Exists(_) | Untagged::Expunge(_) | Untagged::Fetch(_) | Untagged::Vanished { .. })
 }
 
 fn capability_of(out: &Outcome) -> Option<Capabilities> {

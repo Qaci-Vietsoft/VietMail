@@ -347,8 +347,7 @@ impl Core {
             })
             .collect();
         let blocks = render_message(&shown, &[], &options)?;
-        let Assessment { warnings, auth_warnings, unsubscribe } = self.assess(account, &record, raw, &blocks)?;
-        let suspicious = !warnings.is_empty() || !auth_warnings.is_empty();
+        let Assessment { suspicious, warnings, auth_warnings, unsubscribe } = self.assess(account, &record, raw, &blocks)?;
         let invitation = self.invitation(account, &record, raw, suspicious)?;
         let read_receipt = if in_junk { None } else { self.read_receipt_request(account, &record, raw)? };
 

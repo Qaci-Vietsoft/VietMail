@@ -1,9 +1,8 @@
 //! The pluggable AI assistant (ai-and-mcp spec): which provider answers, and the language-neutral
 //! requests and answers exchanged with it.
 //!
-//! Two ways only (ADR-0012, no OAuth sign-in with an AI account): a cloud provider reached over
-//! HTTPS with the user's own API key (BYOK, kept in the OS secret store and never in this
-//! configuration), or a model running on this machine (Ollama, LM Studio) on a loopback address.
+//! Cloud credentials (API key or Gemini OAuth grant) live in the OS secret store.
+//! Local providers remain available to non-Desktop clients only.
 //! Mail text sent to a provider is always the sanitised plain text of the display tree, inside
 //! the untrusted-data markers [`AI_DATA_BEGIN`] / [`AI_DATA_END`].
 
@@ -33,8 +32,14 @@ pub enum AiProviderKind {
     Claude,
     /// OpenAI (Chat Completions API), BYOK.
     OpenAi,
+    /// DeepSeek (OpenAI-compatible Chat Completions API), BYOK.
+    #[serde(rename = "deepseek")]
+    DeepSeek,
     /// Google Gemini (`generateContent`), BYOK.
     Gemini,
+    /// Google Gemini with a dedicated desktop OAuth grant.
+    #[serde(rename = "gemini_oauth")]
+    GeminiOAuth,
     /// Ollama on this machine (`/api/chat`).
     Ollama,
     /// LM Studio on this machine (OpenAI-compatible server).
@@ -42,13 +47,21 @@ pub enum AiProviderKind {
 }
 
 impl AiProviderKind {
-    pub const ALL: [Self; 5] = [Self::Claude, Self::OpenAi, Self::Gemini, Self::Ollama, Self::LmStudio];
+    pub const ALL: [Self; 7] = [
+        Self::Claude,
+        Self::OpenAi,
+        Self::DeepSeek,
+        Self::Gemini,
+        Self::GeminiOAuth,
+        Self::Ollama,
+        Self::LmStudio,
+    ];
 
     /// A cloud provider: mail leaves the machine, so HTTPS and an API key are required and
     /// decrypted mail is never sent.
     #[must_use]
     pub const fn is_cloud(self) -> bool {
-        matches!(self, Self::Claude | Self::OpenAi | Self::Gemini)
+        matches!(self, Self::Claude | Self::OpenAi | Self::DeepSeek | Self::Gemini | Self::GeminiOAuth)
     }
 
     /// The provider's usual API base URL.
@@ -57,7 +70,8 @@ impl AiProviderKind {
         match self {
             Self::Claude => "https://api.anthropic.com",
             Self::OpenAi => "https://api.openai.com/v1",
-            Self::Gemini => "https://generativelanguage.googleapis.com",
+            Self::DeepSeek => "https://api.deepseek.com",
+            Self::Gemini | Self::GeminiOAuth => "https://generativelanguage.googleapis.com",
             Self::Ollama => "http://127.0.0.1:11434",
             Self::LmStudio => "http://127.0.0.1:1234/v1",
         }
@@ -88,6 +102,12 @@ impl AiProviderConfig {
         Self { kind, endpoint: kind.default_endpoint().to_owned(), model: model.to_owned(), enabled: true }
     }
 
+    /// Desktop accepts only the built-in cloud origins and base paths.
+    #[must_use]
+    pub fn official_cloud(&self) -> bool {
+        self.kind.is_cloud() && self.endpoint.trim_end_matches('/') == self.kind.default_endpoint()
+    }
+
     /// Checks the endpoint policy ([`check_ai_endpoint`]) and the model name.
     ///
     /// # Errors
@@ -112,6 +132,9 @@ impl AiProviderConfig {
 pub fn check_ai_endpoint(kind: AiProviderKind, endpoint: &str) -> Result<(), ErrorCode> {
     let bad = ErrorCode::InvalidInput { field: InputField::AiEndpoint };
     let (https, host) = parse_endpoint(endpoint).ok_or(bad.clone())?;
+    if kind == AiProviderKind::GeminiOAuth && endpoint.trim_end_matches('/') != kind.default_endpoint() {
+        return Err(bad);
+    }
     let allowed = if kind.is_cloud() { https } else { is_loopback_host(&host) };
     if allowed { Ok(()) } else { Err(bad) }
 }
@@ -297,12 +320,23 @@ mod tests {
 
     #[test]
     fn cloud_providers_need_https() {
-        for kind in [AiProviderKind::Claude, AiProviderKind::OpenAi, AiProviderKind::Gemini] {
+        for kind in [AiProviderKind::Claude, AiProviderKind::OpenAi, AiProviderKind::DeepSeek, AiProviderKind::Gemini] {
             assert!(check(kind, kind.default_endpoint()));
             assert!(check(kind, "https://proxy.example.vn:8443/v1"));
             assert!(!check(kind, "http://api.openai.com/v1"));
+            assert!(!check(kind, "http://api.deepseek.com"));
             assert!(!check(kind, "http://127.0.0.1:8080"), "even on loopback, a cloud key travels over TLS only");
             assert!(!check(kind, "ftp://api.openai.com"));
+        }
+    }
+
+    #[test]
+    fn oauth_grants_are_only_for_the_official_gemini_endpoint() {
+        let kind = AiProviderKind::GeminiOAuth;
+        assert!(check(kind, kind.default_endpoint()));
+        for bad in ["https://proxy.example.org", "https://generativelanguage.googleapis.com.example.org",
+            "https://generativelanguage.googleapis.com/proxy"] {
+            assert!(!check(kind, bad));
         }
     }
 
@@ -361,5 +395,27 @@ mod tests {
             json,
             serde_json::json!({"kind": "claude", "endpoint": "https://api.anthropic.com", "model": "claude-sonnet-5-5", "enabled": true})
         );
+    }
+
+    #[test]
+    fn deepseek_serde_round_trip_and_cloud_policy() {
+        assert!(AiProviderKind::ALL.contains(&AiProviderKind::DeepSeek));
+        assert!(AiProviderKind::DeepSeek.is_cloud());
+        assert_eq!(AiProviderKind::DeepSeek.default_endpoint(), "https://api.deepseek.com");
+
+        let raw = serde_json::to_string(&AiProviderKind::DeepSeek).unwrap();
+        assert_eq!(raw, "\"deepseek\"");
+        assert_eq!(serde_json::from_str::<AiProviderKind>(&raw).unwrap(), AiProviderKind::DeepSeek);
+
+        let cfg = AiProviderConfig::new(AiProviderKind::DeepSeek, "deepseek-flash");
+        assert!(cfg.official_cloud());
+        assert_eq!(cfg.validate(), Ok(()));
+        let json = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"kind": "deepseek", "endpoint": "https://api.deepseek.com", "model": "deepseek-flash", "enabled": true})
+        );
+        let decoded: AiProviderConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded, cfg);
     }
 }

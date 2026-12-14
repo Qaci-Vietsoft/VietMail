@@ -6,10 +6,11 @@ use std::time::Duration;
 
 use tokio::sync::Notify;
 use vietmail_core_types::{AccountId, AccountRecord, ErrorCode};
-use vietmail_ports::MailBackend;
+use vietmail_ports::{MailBackend, PushSignal};
 
 use crate::api::{CommandResult, DomainEvent};
 use crate::core::{AccountRuntime, Core, is_auth, is_transient, lock};
+use crate::sync::SyncDepth;
 
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
@@ -108,16 +109,29 @@ fn jittered(core: &Core, base: Duration) -> Duration {
 
 /// Sync, then wait for a server push (IMAP IDLE / JMAP EventSource) or a local kick; back off
 /// exponentially with jitter while the server is unreachable; park while sign-in is needed.
+///
+/// A push or a kick runs a quick Inbox pass (IDLE watches the Inbox; a kick pushes local
+/// operations), so new mail shows in seconds; a full pass of every mailbox runs when the push
+/// wait times out, after any failure, and at least once per push timeout.
 async fn account_loop(core: Arc<Core>, account: AccountId, backend: Arc<dyn MailBackend>, kick: Arc<Notify>) {
     let mut backoff = MIN_BACKOFF;
+    let mut depth = SyncDepth::Full;
+    let mut last_full = tokio::time::Instant::now();
     loop {
-        match core.sync_account(account).await {
-            Ok(_) => backoff = MIN_BACKOFF,
+        match core.sync_account_at(account, depth).await {
+            Ok(_) => {
+                backoff = MIN_BACKOFF;
+                if depth == SyncDepth::Full {
+                    last_full = tokio::time::Instant::now();
+                }
+            }
             Err(e) if is_auth(&e) => {
+                depth = SyncDepth::Full;
                 kick.notified().await;
                 continue;
             }
             Err(_) => {
+                depth = SyncDepth::Full;
                 tokio::select! {
                     () = tokio::time::sleep(jittered(&core, backoff)) => {}
                     () = kick.notified() => {}
@@ -126,16 +140,22 @@ async fn account_loop(core: Arc<Core>, account: AccountId, backend: Arc<dyn Mail
                 continue;
             }
         }
-        tokio::select! {
-            r = backend.wait_for_change(core.config.push_timeout) => {
-                if let Err(e) = r {
+        // A quick pass must not restart the full mailbox refresh interval.
+        let remaining = core.config.push_timeout.saturating_sub(last_full.elapsed());
+        let quick = tokio::select! {
+            r = backend.wait_for_change(remaining) => match r {
+                Ok(PushSignal::Changed) => true,
+                Ok(PushSignal::Idle) => false,
+                Err(e) => {
                     core.on_server_error(account, &e);
                     tokio::time::sleep(jittered(&core, backoff)).await;
                     backoff = (backoff * 2).min(MAX_BACKOFF);
+                    false
                 }
-            }
-            () = kick.notified() => {}
-        }
+            },
+            () = kick.notified() => true,
+        };
+        depth = if quick && last_full.elapsed() < core.config.push_timeout { SyncDepth::Inbox } else { SyncDepth::Full };
     }
 }
 

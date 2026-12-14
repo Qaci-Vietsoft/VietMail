@@ -23,6 +23,8 @@ impl Keyword {
     pub const SEEN: &'static str = "$seen";
     /// `$flagged`
     pub const FLAGGED: &'static str = "$flagged";
+    /// Server importance, independent of the user's star.
+    pub const IMPORTANT: &'static str = "$important";
     /// `$answered`
     pub const ANSWERED: &'static str = "$answered";
     /// `$forwarded`

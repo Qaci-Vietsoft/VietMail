@@ -354,6 +354,37 @@ impl Core {
 
     /// Housekeeping run after every sync pass.
     pub(crate) fn after_sync_housekeeping(&self, account: AccountId) -> Result<(), ErrorCode> {
-        self.release_server_schedules(account)
+        self.release_server_schedules(account)?;
+        self.retry_transient_outbox(account)
+    }
+
+    /// A successful sync proves the network is back: bring forward any outbox item waiting on a
+    /// transient failure (backed off in `Pending` after a failed attempt, or parked in
+    /// `FailedRetryable` with a transient error) so the outbox worker sends it on its next tick.
+    /// Permanent errors, `UncertainNeedsReview`, active undo windows and future scheduled sends
+    /// are never touched.
+    fn retry_transient_outbox(&self, account: AccountId) -> Result<(), ErrorCode> {
+        let now = self.now();
+        for item in self.blocking(|| self.store.outbox(account))? {
+            let requeue = match &item.state {
+                OutboxState::FailedRetryable { reason, .. } => is_transient(reason),
+                OutboxState::Pending { send_at } if *send_at > now => {
+                    self.setting::<u32>(account, &attempts_key(item.id))?.unwrap_or(0) > 0
+                }
+                _ => false,
+            };
+            if requeue {
+                let state = OutboxState::Pending { send_at: now };
+                self.commit(
+                    account,
+                    vec![
+                        StoreMutation::SetOutboxState { id: item.id, state: state.clone() },
+                        StoreMutation::RemoveSetting { key: attempts_key(item.id) },
+                    ],
+                )?;
+                self.emit_state(account, item.id, Some(state));
+            }
+        }
+        Ok(())
     }
 }

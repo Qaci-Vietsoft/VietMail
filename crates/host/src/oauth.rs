@@ -1,14 +1,18 @@
 //! Account sign-in and vault-backed OAuth grants, including the 1-click Google sign-in: the
-//! desktop OAuth client comes from `google-oauth.json` (as downloaded from Google Cloud Console)
-//! or the environment, and the Gmail address from the provider's OpenID identity.
+//! desktop OAuth client comes from the environment, the data directory, beside the executable or
+//! the build (the user never sets it up), and the Gmail address from the provider's OpenID
+//! identity. Signing in again with a Gmail address VietMail already holds reconnects that account
+//! (same id: its mail and drafts stay) instead of adding a second one.
 
 use std::ffi::OsString;
 use std::io::Read as _;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Deserializer, Serialize};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpListener;
 use vietmail_core_types::{
     AccountId, AccountRecord, EmailAddress, ErrorCode, InputField, OAuthFailure, PlatformService, ProviderKind,
     UtcTimestamp,
@@ -16,17 +20,21 @@ use vietmail_core_types::{
 use vietmail_net::auth::Credentials;
 use vietmail_net::http::HttpClient;
 use vietmail_net::oauth::{
-    GOOGLE_AUTHORIZE_URL, GOOGLE_SCOPES, GOOGLE_TOKEN_URL, GOOGLE_USERINFO_URL, LoopbackRedirect, OAuthProvider,
-    PkceSession, RefreshingTokens, TokenSet, authorization_url_with, exchange_code, signed_in_email, token_expiry,
+    GOOGLE_AUTHORIZE_URL, GOOGLE_SCOPES, GOOGLE_TOKEN_URL, GOOGLE_USERINFO_URL, OAuthProvider, PkceSession,
+    RefreshingTokens, TokenSet, authorization_url_with, exchange_code, parse_redirect, signed_in_email, token_expiry,
 };
 use vietmail_platform_win::token_vault::TokenVault;
-use vietmail_ports::{BrowserLauncher, SecretString};
+use vietmail_ports::{BrowserLauncher, MailStore as _, SecretKey, SecretKind, SecretString};
 use zeroize::Zeroizing;
 
-use crate::servers::StoredServer;
+use crate::servers::{self, StoredServer};
 use crate::{EndpointConfig, Host, NETWORK_TIMEOUT, OAuthConfig, ServerConfig, TlsMode};
 
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long one browser request on the loopback callback may take to arrive in full.
+const CALLBACK_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Largest callback request read (the redirect is one short `GET` line and a few headers).
+const MAX_CALLBACK_REQUEST: usize = 16 * 1024;
 
 /// File in the data directory holding the Google desktop OAuth client.
 pub const GOOGLE_OAUTH_FILE: &str = "google-oauth.json";
@@ -37,8 +45,69 @@ pub const GOOGLE_CLIENT_SECRET_VAR: &str = "VIETMAIL_GOOGLE_CLIENT_SECRET";
 /// Largest client file read (Google's is under 1 KiB).
 const MAX_CLIENT_FILE: u64 = 64 * 1024;
 
+#[derive(Debug)]
+enum Decision {
+    Cancel,
+    Commit,
+}
+
+/// One browser flow. Cancellation and the first persistent change must be mutually
+/// exclusive because dropping the host future cannot stop the engine's attach task.
+#[derive(Clone, Default)]
+pub struct OAuthAttempt {
+    decision: Arc<OnceLock<Decision>>,
+    on_redirect: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl std::fmt::Debug for OAuthAttempt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthAttempt").field("decision", &self.decision).finish_non_exhaustive()
+    }
+}
+
+impl OAuthAttempt {
+    /// Notify the desktop of a matching browser redirect before token exchange, without exposing the URL.
+    #[must_use]
+    pub fn with_redirect_handler(handler: impl Fn() + Send + Sync + 'static) -> Self {
+        Self { on_redirect: Some(Arc::new(handler)), ..Self::default() }
+    }
+
+    /// Only the caller that wins cancellation may abort the task.
+    #[must_use]
+    pub fn cancel(&self) -> bool {
+        self.decision.set(Decision::Cancel).is_ok()
+    }
+
+    /// The task must finish saving the account or restoring the previous session.
+    #[must_use]
+    pub fn committing(&self) -> bool {
+        matches!(self.decision.get(), Some(Decision::Commit))
+    }
+
+    fn begin_commit(&self) -> Result<(), ErrorCode> {
+        self.decision.set(Decision::Commit).map_err(|_| ErrorCode::OAuthFailed { reason: OAuthFailure::AccessDenied })
+    }
+}
+
 fn bad_client() -> ErrorCode {
     ErrorCode::InvalidInput { field: InputField::Server }
+}
+
+/// The Google identity does not fit the account: another Gmail address than the one being
+/// reconnected, or an account that is not a Gmail account of this user.
+fn wrong_account() -> ErrorCode {
+    ErrorCode::InvalidInput { field: InputField::Account }
+}
+
+/// Gmail addresses are case-insensitive; nothing else is normalised (a mismatch is refused, never
+/// guessed at).
+fn same_address(a: &EmailAddress, b: &EmailAddress) -> bool {
+    a.addr.trim().eq_ignore_ascii_case(b.addr.trim())
+}
+
+/// A Gmail account of the user's own (not a shared mailbox mounted under one).
+fn own_gmail(record: &AccountRecord) -> bool {
+    record.provider == ProviderKind::Gmail && record.shared.is_none()
 }
 
 /// A Google "Desktop app" OAuth client. Google documents its secret as not confidential for
@@ -102,7 +171,10 @@ struct FieldsOut<'a> {
 /// An `https://` endpoint with a host and no user info or fragment.
 fn https_endpoint(raw: &str) -> bool {
     url::Url::parse(raw).is_ok_and(|url| {
-        url.scheme() == "https" && url.host().is_some() && url.username().is_empty() && url.password().is_none()
+        url.scheme() == "https"
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
             && url.fragment().is_none()
     })
 }
@@ -217,11 +289,9 @@ impl GoogleOAuthConfig {
         {
             return Ok(Some(config));
         }
-        if allow_bundled
-            && let Some(client_id) = non_empty(option_env!("VIETMAIL_GOOGLE_CLIENT_ID").map(str::to_owned))
+        if allow_bundled && let Some(client_id) = non_empty(option_env!("VIETMAIL_GOOGLE_CLIENT_ID").map(str::to_owned))
         {
-            let secret = non_empty(option_env!("VIETMAIL_GOOGLE_CLIENT_SECRET").map(str::to_owned))
-                .map(Zeroizing::new);
+            let secret = non_empty(option_env!("VIETMAIL_GOOGLE_CLIENT_SECRET").map(str::to_owned)).map(Zeroizing::new);
             let config = Self::new(&client_id, secret);
             config.validate()?;
             return Ok(Some(config));
@@ -348,6 +418,111 @@ fn save_grant(vault: &TokenVault, account: AccountId, grant: &Grant<'_>) -> Resu
     vault.save_oauth_session(account, &encoded)
 }
 
+/// The refresh token a new grant must carry (without it the account could not stay signed in).
+fn refresh_token(tokens: &TokenSet) -> Result<&str, ErrorCode> {
+    tokens
+        .refresh_token
+        .as_deref()
+        .map(String::as_str)
+        .filter(|token| !token.is_empty())
+        .ok_or(ErrorCode::OAuthFailed { reason: OAuthFailure::InvalidResponse })
+}
+
+const CALLBACK_DONE: &str = "<!doctype html><meta charset=utf-8><title>VietMail</title><p>Đã nhận phản hồi. \
+     Hãy quay lại VietMail để xem kết quả. / Return to VietMail to check the result.</p>";
+const CALLBACK_FAILED: &str = "<!doctype html><meta charset=utf-8><title>VietMail</title><p>Đăng nhập không thành \
+     công. Hãy quay lại VietMail để thử lại. / Sign-in failed. Return to VietMail to try again.</p>";
+const CALLBACK_STALE: &str = "<!doctype html><meta charset=utf-8><title>VietMail</title><p>Trang đăng nhập này \
+     thuộc một lần thử cũ và đã bị bỏ qua. Hãy dùng trang VietMail vừa mở. / This sign-in page is from an \
+     earlier attempt and was ignored.</p>";
+
+/// The loopback redirect of one browser sign-in (RFC 8252 §7.3), on a fresh port per attempt so
+/// an earlier attempt's page can never reach a later one. A redirect whose `state` is not this
+/// attempt's (a stale browser tab, a reload, a stray request) is answered and ignored: it can
+/// neither finish nor fail the sign-in. Other paths (`/favicon.ico`) get 404.
+struct Callback {
+    listener: TcpListener,
+    redirect_uri: String,
+}
+
+impl Callback {
+    async fn bind(port: u16) -> Result<Self, ErrorCode> {
+        let listener = TcpListener::bind(("127.0.0.1", port)).await.map_err(|_| ErrorCode::NetworkUnavailable)?;
+        let port = listener.local_addr().map_err(|_| ErrorCode::NetworkUnavailable)?.port();
+        Ok(Self { listener, redirect_uri: format!("http://127.0.0.1:{port}/") })
+    }
+
+    /// The authorization code of the redirect carrying `state`.
+    ///
+    /// # Errors
+    /// `oauth_failed { timed_out }` after `timeout`; `{ access_denied }` when the user refused;
+    /// `{ invalid_response }` for a malformed redirect of this attempt.
+    async fn wait_for_code(
+        &self,
+        state: &str,
+        timeout: Duration,
+        attempt: &OAuthAttempt,
+    ) -> Result<Zeroizing<String>, ErrorCode> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let Ok(Ok((mut socket, _))) = tokio::time::timeout_at(deadline, self.listener.accept()).await else {
+                return Err(ErrorCode::OAuthFailed { reason: OAuthFailure::TimedOut });
+            };
+            let read_until = deadline.min(tokio::time::Instant::now() + CALLBACK_READ_TIMEOUT);
+            let Ok(Some(target)) = tokio::time::timeout_at(read_until, request_target(&mut socket)).await else {
+                continue;
+            };
+            if target.split('?').next() != Some("/") {
+                let _ =
+                    socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                continue;
+            }
+            let result = parse_redirect(&target, state);
+            let stale = matches!(result, Err(ErrorCode::OAuthFailed { reason: OAuthFailure::StateMismatch }));
+            let page = match (&result, stale) {
+                (_, true) => CALLBACK_STALE,
+                (Ok(_), _) => CALLBACK_DONE,
+                (Err(_), _) => CALLBACK_FAILED,
+            };
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\
+                 Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+                page.len()
+            );
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.write_all(page.as_bytes()).await;
+            let _ = socket.shutdown().await;
+            if !stale {
+                if attempt.decision.get().is_none()
+                    && let Some(handler) = &attempt.on_redirect
+                {
+                    handler();
+                }
+                return result;
+            }
+        }
+    }
+}
+
+/// The request target of an HTTP/1.x `GET`, or `None` for anything else.
+async fn request_target(socket: &mut tokio::net::TcpStream) -> Option<String> {
+    let mut buf = Vec::new();
+    let mut chunk = [0_u8; 2048];
+    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = socket.read(&mut chunk).await.ok()?;
+        if n == 0 || buf.len() + n > MAX_CALLBACK_REQUEST {
+            return None;
+        }
+        buf.extend_from_slice(chunk.get(..n)?);
+    }
+    let line = buf.split(|&b| b == b'\r').next()?;
+    let mut parts = std::str::from_utf8(line).ok()?.split(' ');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some("GET"), Some(target), Some(version)) if version.starts_with("HTTP/1.") => Some(target.to_owned()),
+        _ => None,
+    }
+}
+
 /// One browser sign-in: the redirect parameters beyond PKCE.
 struct SignIn<'a> {
     redirect_port: Option<u16>,
@@ -366,13 +541,28 @@ impl Host {
         new: NewOAuthAccount,
         browser: &dyn BrowserLauncher,
     ) -> Result<AccountRecord, ErrorCode> {
+        self.add_account_oauth_attempt(new, browser, &OAuthAttempt::default()).await
+    }
+
+    /// Like [`Self::add_account_oauth`], with a fresh cancellation handle for this request.
+    ///
+    /// # Errors
+    /// As for [`Self::add_account_oauth`], or access denied if cancelled before saving.
+    pub async fn add_account_oauth_attempt(
+        &self,
+        new: NewOAuthAccount,
+        browser: &dyn BrowserLauncher,
+        attempt: &OAuthAttempt,
+    ) -> Result<AccountRecord, ErrorCode> {
         let NewOAuthAccount { address, provider, server, oauth, client_secret } = new;
         server.validate(provider)?;
         oauth.validate()?;
         let record = AccountRecord::new(address, provider);
         let provider = oauth.provider(client_secret.as_ref().map(|secret| secret.as_str().to_owned()));
         let sign_in = SignIn { redirect_port: oauth.redirect_port, login_hint: Some(server.user()), extra: &[] };
-        let (tokens, now) = self.browser_sign_in(&provider, &sign_in, record.id, browser).await?;
+        let (tokens, now) = self.browser_sign_in(&provider, &sign_in, record.id, browser, attempt).await?;
+        let _changes = self.account_changes.lock().await;
+        attempt.begin_commit()?;
         self.enroll(record, StoredServer { server, oauth: Some(oauth) }, &tokens, now, client_secret.as_ref()).await
     }
 
@@ -393,21 +583,23 @@ impl Host {
         import_google_oauth_file(&self.data_dir, source)
     }
 
-    /// "Đăng nhập bằng Google": signs in with the configured Google client and adds the Gmail
-    /// account it names, on Gmail's own servers.
+    /// "Đăng nhập với Google": signs in with the configured Google client and adds the Gmail
+    /// account it names, on Gmail's own servers (or reconnects it when VietMail holds it already).
     ///
     /// # Errors
     /// `invalid_input { server }` when no Google client is set up; as
     /// [`Host::add_google_account_with`].
     pub async fn add_google_account(&self, browser: &dyn BrowserLauncher) -> Result<AccountRecord, ErrorCode> {
-        let config = self.google_oauth_config()?.ok_or_else(bad_client)?;
-        self.add_google_account_with(&config, &GmailServers::default(), browser).await
+        self.google_account_attempt(None, browser, &OAuthAttempt::default()).await
     }
 
     /// Signs in with Google (PKCE in the system browser, `prompt=select_account consent`), reads
     /// the Gmail address from the OpenID identity, and adds it as a Gmail account over `servers`
     /// with XOAUTH2. The grant and the client secret go to the vault; a failed attach keeps
     /// nothing.
+    ///
+    /// When VietMail already holds that Gmail address, the account is reconnected instead (as
+    /// [`Host::reconnect_google_account_with`]): same id, its mail and drafts kept, no duplicate.
     ///
     /// # Errors
     /// OAuth failures (`oauth_failed { invalid_response }` when no verified address comes back),
@@ -418,15 +610,90 @@ impl Host {
         servers: &GmailServers,
         browser: &dyn BrowserLauncher,
     ) -> Result<AccountRecord, ErrorCode> {
+        self.google_sign_in(config, servers, browser, None, &OAuthAttempt::default()).await
+    }
+
+    /// "Đăng nhập lại với Google" for `account` (its grant was revoked, expired or lost): signs in
+    /// with the configured Google client and keeps the account's id, mail and drafts.
+    ///
+    /// # Errors
+    /// `invalid_input { server }` when no Google client is set up; as
+    /// [`Host::reconnect_google_account_with`].
+    pub async fn reconnect_google_account(
+        &self,
+        account: AccountId,
+        browser: &dyn BrowserLauncher,
+    ) -> Result<AccountRecord, ErrorCode> {
+        self.google_account_attempt(Some(account), browser, &OAuthAttempt::default()).await
+    }
+
+    /// Add Gmail or reconnect the specified account, using a fresh attempt for each sign-in.
+    /// Abort the future only if [`OAuthAttempt::cancel`] succeeds.
+    ///
+    /// # Errors
+    /// As for [`Self::reconnect_google_account`], or access denied if cancelled before saving.
+    pub async fn google_account_attempt(
+        &self,
+        account: Option<AccountId>,
+        browser: &dyn BrowserLauncher,
+        attempt: &OAuthAttempt,
+    ) -> Result<AccountRecord, ErrorCode> {
+        let config = self.google_oauth_config()?.ok_or_else(bad_client)?;
+        let expected = account.map(|id| self.gmail_account(id)).transpose()?;
+        self.google_sign_in(&config, &GmailServers::default(), browser, expected, attempt).await
+    }
+
+    /// Signs in with Google again for the Gmail `account` (the address is offered to Google as
+    /// `login_hint`). Only the same verified Gmail address is accepted: the new grant replaces the
+    /// old one in the vault and the account is attached again under its own id, so its mail,
+    /// drafts and outbox stay. A sign-in failure, or another Google identity, changes nothing.
+    ///
+    /// # Errors
+    /// `invalid_input { account }` when `account` is not one of the user's Gmail accounts or
+    /// Google signed in another address; OAuth failures, transport errors or vault errors.
+    pub async fn reconnect_google_account_with(
+        &self,
+        account: AccountId,
+        config: &GoogleOAuthConfig,
+        servers: &GmailServers,
+        browser: &dyn BrowserLauncher,
+    ) -> Result<AccountRecord, ErrorCode> {
+        let expected = self.gmail_account(account)?;
+        self.google_sign_in(config, servers, browser, Some(expected), &OAuthAttempt::default()).await
+    }
+
+    /// The user's own Gmail account `account`.
+    fn gmail_account(&self, account: AccountId) -> Result<AccountRecord, ErrorCode> {
+        self.store.accounts()?.into_iter().find(|r| r.id == account && own_gmail(r)).ok_or_else(wrong_account)
+    }
+
+    /// The Google sign-in behind adding and reconnecting: `expected` is the account being
+    /// reconnected, whose address the signed-in identity must be.
+    async fn google_sign_in(
+        &self,
+        config: &GoogleOAuthConfig,
+        servers: &GmailServers,
+        browser: &dyn BrowserLauncher,
+        expected: Option<AccountRecord>,
+        attempt: &OAuthAttempt,
+    ) -> Result<AccountRecord, ErrorCode> {
         config.validate()?;
         let oauth = config.public();
         oauth.validate()?;
         let provider = config.provider();
-        let account = AccountId::new();
-        let sign_in = SignIn { redirect_port: None, login_hint: None, extra: &[("prompt", "select_account consent")] };
-        let (tokens, now) = self.browser_sign_in(&provider, &sign_in, account, browser).await?;
+        let account = expected.as_ref().map_or_else(AccountId::new, |record| record.id);
+        let sign_in = SignIn {
+            redirect_port: None,
+            login_hint: expected.as_ref().map(|record| record.address.addr.as_str()),
+            extra: &[("prompt", "select_account consent")],
+        };
+        let (tokens, now) = self.browser_sign_in(&provider, &sign_in, account, browser, attempt).await?;
         let http = HttpClient::new(&self.trust, NETWORK_TIMEOUT)?;
         let address = signed_in_email(&http, &tokens, &config.client_id, Some(&config.userinfo_uri)).await?;
+        if expected.as_ref().is_some_and(|record| !same_address(&record.address, &address)) {
+            // Another Google account was chosen: its grant is dropped, the account keeps its own.
+            return Err(wrong_account());
+        }
         let server = ServerConfig::Imap {
             imap: servers.imap.clone(),
             smtp: servers.smtp.clone(),
@@ -434,34 +701,87 @@ impl Host {
             user: address.addr.clone(),
         };
         server.validate(ProviderKind::Gmail)?;
-        let mut record = AccountRecord::new(address, ProviderKind::Gmail);
-        record.id = account;
-        self.enroll(record, StoredServer { server, oauth: Some(oauth) }, &tokens, now, config.client_secret.as_ref())
-            .await
+        let stored = StoredServer { server, oauth: Some(oauth) };
+        let secret = config.client_secret.as_ref();
+        let _changes = self.account_changes.lock().await;
+        // Looked up under the lock: the account may have been removed or added meanwhile.
+        let existing = self.store.accounts()?.into_iter().find(|r| match &expected {
+            Some(expected) => r.id == expected.id && own_gmail(r),
+            None => own_gmail(r) && same_address(&r.address, &address),
+        });
+        attempt.begin_commit()?;
+        match (existing, expected) {
+            (Some(record), _) => self.reenroll(record, stored, &tokens, now, secret).await,
+            (None, Some(_)) => Err(wrong_account()),
+            (None, None) => {
+                let mut record = AccountRecord::new(address, ProviderKind::Gmail);
+                record.id = account;
+                self.enroll(record, stored, &tokens, now, secret).await
+            }
+        }
     }
 
-    /// Opens the provider's sign-in page and exchanges the redirect's code; also returns when
-    /// the exchange was asked for (the start of the access token's lifetime).
+    /// Whether the distributor configured a separate Gemini desktop client.
+    #[must_use]
+    pub fn gemini_available(&self) -> bool {
+        self.ai.gemini_client().is_some()
+    }
+
+    /// Authorize Gemini without reading or changing the mailbox's Google credentials.
+    ///
+    /// # Errors
+    /// Missing configuration, cancellation, OAuth, inference or secret storage failure.
+    pub async fn link_gemini(
+        &self,
+        account: AccountId,
+        model: String,
+        browser: &dyn BrowserLauncher,
+        attempt: &OAuthAttempt,
+    ) -> Result<(), ErrorCode> {
+        use vietmail_core_types::{AiProviderConfig, AiProviderKind, RequiredCapability};
+        use vietmail_engine::{AiApiKey, Command, Query};
+
+        let client = self.ai.gemini_client().ok_or(ErrorCode::CapabilityMissing {
+            capability: RequiredCapability::AiAssistant,
+        })?;
+        let config = AiProviderConfig::new(AiProviderKind::GeminiOAuth, model.trim());
+        config.validate()?;
+        self.engine.query(Query::AiSettings { account }).await?;
+        let sign_in = SignIn {
+            redirect_port: None,
+            login_hint: None,
+            extra: &[("prompt", "select_account consent")],
+        };
+        let (tokens, _) = self.browser_sign_in(client.provider(), &sign_in, account, browser, attempt).await?;
+        let grant = self.ai.verify_gemini(&config, refresh_token(&tokens)?).await?;
+        let _changes = self.account_changes.lock().await;
+        attempt.begin_commit()?;
+        let api_key = Some(AiApiKey::new(grant.as_str().to_owned()));
+        self.engine.execute(Command::ConfigureAi { account, config, api_key }).await?;
+        Ok(())
+    }
+
     async fn browser_sign_in(
         &self,
         provider: &OAuthProvider,
         sign_in: &SignIn<'_>,
         account: AccountId,
         browser: &dyn BrowserLauncher,
+        attempt: &OAuthAttempt,
     ) -> Result<(TokenSet, UtcTimestamp), ErrorCode> {
         let http = HttpClient::new(&self.trust, NETWORK_TIMEOUT)?;
         let pkce = PkceSession::new()?;
-        let redirect = LoopbackRedirect::bind_port(sign_in.redirect_port.unwrap_or(0)).await?;
-        let redirect_uri = redirect.redirect_uri().to_owned();
-        let url = authorization_url_with(provider, &pkce, &redirect_uri, sign_in.login_hint, sign_in.extra)?;
+        let callback = Callback::bind(sign_in.redirect_port.unwrap_or(0)).await?;
+        let url = authorization_url_with(provider, &pkce, &callback.redirect_uri, sign_in.login_hint, sign_in.extra)?;
         browser.open_url(&url)?;
-        let code = redirect.wait_for_code(&pkce.state, LOGIN_TIMEOUT).await?;
+        let code = callback.wait_for_code(&pkce.state, LOGIN_TIMEOUT, attempt).await?;
         let now = self.clock.now_utc();
-        let tokens = exchange_code(&http, provider, &code, &pkce.verifier, &redirect_uri, account).await?;
+        let tokens = exchange_code(&http, provider, &code, &pkce.verifier, &callback.redirect_uri, account).await?;
         Ok((tokens, now))
     }
 
-    /// Saves the grant (and the client secret) to the vault and attaches the account.
+    /// Saves the grant (and the client secret) to the vault and attaches the new account. The
+    /// caller holds `account_changes`.
     async fn enroll(
         &self,
         record: AccountRecord,
@@ -470,24 +790,86 @@ impl Host {
         now: UtcTimestamp,
         client_secret: Option<&SecretString>,
     ) -> Result<AccountRecord, ErrorCode> {
-        let refresh = tokens
-            .refresh_token
-            .as_ref()
-            .filter(|token| !token.is_empty())
-            .ok_or(ErrorCode::OAuthFailed { reason: OAuthFailure::InvalidResponse })?;
+        let refresh = refresh_token(tokens)?;
         let grant = Grant {
             access: &tokens.access_token,
             refresh,
             expires_at: token_expiry(now, tokens.expires_in_secs),
             client_secret: client_secret.map(|secret| secret.as_str()),
         };
-        let _changes = self.account_changes.lock().await;
         let vault = self.token_vault();
         if let Err(error) = save_grant(&vault, record.id, &grant) {
             let _ = vault.forget(record.id);
             return Err(error);
         }
         self.attach_new(record, server).await
+    }
+
+    /// Gives an existing account a new grant and server entry and attaches it again under its
+    /// own id (its mail, drafts and outbox stay). On failure the previous grant and server entry
+    /// are put back. A password the account signed in with before is dropped once the OAuth
+    /// grant works. The caller holds `account_changes`.
+    async fn reenroll(
+        &self,
+        record: AccountRecord,
+        server: StoredServer,
+        tokens: &TokenSet,
+        now: UtcTimestamp,
+        client_secret: Option<&SecretString>,
+    ) -> Result<AccountRecord, ErrorCode> {
+        let refresh = refresh_token(tokens)?;
+        let grant = Grant {
+            access: &tokens.access_token,
+            refresh,
+            expires_at: token_expiry(now, tokens.expires_in_secs),
+            client_secret: client_secret.map(|secret| secret.as_str()),
+        };
+        let account = record.id;
+        let vault = self.token_vault();
+        let path = self.servers_path();
+        let previous_server = servers::load(&path)?.remove(&account);
+        let previous_grant = {
+            let _change = self.oauth_vault_changes.lock().map_err(|_| vault_error())?;
+            let previous = vault.load_oauth_session(account)?;
+            save_grant(&vault, account, &grant)?;
+            previous
+        };
+        let attached = async {
+            let backend = self.backend(&record, &server)?;
+            servers::update(&path, |all| {
+                all.insert(account, server);
+            })?;
+            self.engine.attach_account(record, backend).await
+        }
+        .await;
+        match attached {
+            Ok(record) => {
+                // Best effort: the OAuth grant is what the account uses from now on.
+                let _ = self.secrets.delete(&SecretKey { account, kind: SecretKind::Password });
+                Ok(record)
+            }
+            Err(error) => {
+                // Best effort: the original error is what the user needs to see.
+                if let Ok(_change) = self.oauth_vault_changes.lock() {
+                    let _ = match &previous_grant {
+                        Some(bytes) => vault.save_oauth_session(account, bytes),
+                        // Only the new grant goes: a password the account had stays.
+                        None => [SecretKind::OAuthSession, SecretKind::OAuthSessionKey]
+                            .into_iter()
+                            .try_for_each(|kind| self.secrets.delete(&SecretKey { account, kind })),
+                    };
+                }
+                let _ = servers::update(&path, |all| match previous_server {
+                    Some(previous) => {
+                        all.insert(account, previous);
+                    }
+                    None => {
+                        all.remove(&account);
+                    }
+                });
+                Err(error)
+            }
+        }
     }
 
     pub(super) fn token_vault(&self) -> TokenVault {
@@ -540,4 +922,73 @@ impl Host {
 
 fn vault_error() -> ErrorCode {
     ErrorCode::PlatformFailure { service: PlatformService::CredentialStore }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_and_commit_exclude_each_other() {
+        let ui = OAuthAttempt::default();
+        let task = ui.clone();
+        assert!(ui.cancel());
+        assert!(task.begin_commit().is_err());
+        assert!(!ui.committing());
+
+        let ui = OAuthAttempt::default();
+        let task = ui.clone();
+        assert!(task.begin_commit().is_ok());
+        assert!(ui.committing());
+        assert!(!ui.cancel());
+        assert!(task.begin_commit().is_err());
+    }
+
+    #[tokio::test]
+    async fn stale_redirect_cannot_cancel_a_new_attempt() -> Result<(), ErrorCode> {
+        let callback = Callback::bind(0).await?;
+        let address = callback.listener.local_addr()?;
+        let browser = async {
+            for query in ["error=access_denied&state=old", "code=accepted&state=current"] {
+                let mut socket = tokio::net::TcpStream::connect(address).await?;
+                let request = format!("GET /?{query} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                socket.write_all(request.as_bytes()).await?;
+                socket.read_to_end(&mut Vec::new()).await?;
+            }
+            Ok::<_, ErrorCode>(())
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let attempt = OAuthAttempt::with_redirect_handler(move || tx.send(()).unwrap());
+        let (code, ()) =
+            tokio::try_join!(callback.wait_for_code("current", Duration::from_secs(5), &attempt), browser)?;
+        assert_eq!(rx.try_iter().count(), 1);
+        assert_eq!(code.as_str(), "accepted");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn denial_with_current_state_ends_the_attempt() -> Result<(), ErrorCode> {
+        let callback = Callback::bind(0).await?;
+        let mut socket = tokio::net::TcpStream::connect(callback.listener.local_addr()?).await?;
+        socket.write_all(b"GET /?error=access_denied&state=current HTTP/1.1\r\nHost: localhost\r\n\r\n").await?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let attempt = OAuthAttempt::with_redirect_handler(move || tx.send(()).unwrap());
+        assert_eq!(
+            callback.wait_for_code("current", Duration::from_secs(5), &attempt).await,
+            Err(ErrorCode::OAuthFailed { reason: OAuthFailure::AccessDenied })
+        );
+        assert_eq!(rx.try_iter().count(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn callback_deadline_ends_the_attempt() -> Result<(), ErrorCode> {
+        let callback = Callback::bind(0).await?;
+        let attempt = OAuthAttempt::with_redirect_handler(|| panic!("no redirect on timeout"));
+        assert_eq!(
+            callback.wait_for_code("current", Duration::ZERO, &attempt).await,
+            Err(ErrorCode::OAuthFailed { reason: OAuthFailure::TimedOut })
+        );
+        Ok(())
+    }
 }

@@ -175,6 +175,8 @@ fn thread_view<'a>(thread: &Thread, by_id: &HashMap<MessageId, &'a MessageRecord
         participants,
         pinned: has(Keyword::PINNED),
         flagged: has(Keyword::FLAGGED),
+        important: has(Keyword::IMPORTANT),
+        junk: has(Keyword::JUNK),
         subject: latest.subject.clone(),
         latest_at: latest.received_at,
         snippet: String::new(),

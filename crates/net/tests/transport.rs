@@ -9,7 +9,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use support::{Pki, Transcript, listen, read_line, rule, serve_imap, write};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
-use vietmail_core_types::{AccountId, EmailAddress, ErrorCode, MailboxId, ProviderKind, ServerMailboxRef, TlsFailureKind};
+use vietmail_core_types::{
+    AccountId, EmailAddress, ErrorCode, MailboxId, ProviderKind, ServerMailboxRef, ServerMessageRef, TlsFailureKind,
+};
 use vietmail_net::auth::{Credentials, TokenSource};
 use vietmail_net::http::{Auth, HttpClient};
 use vietmail_net::imap_backend::{ImapConfig, ImapSmtpBackend, MailboxDirectory};
@@ -18,7 +20,7 @@ use vietmail_net::smtp_client::SmtpClient;
 use vietmail_net::stream::{Endpoint, Security};
 use vietmail_net::tls::client_config;
 use vietmail_ports::{
-    ChangesOutcome, ChangesRequest, Clock, MailBackend, SubmitPhase, SubmitRequest, SyncCursor, SyncScope, SystemClock,
+    ChangesOutcome, ChangesRequest, Clock, MailBackend, PushSignal, SubmitPhase, SubmitRequest, SyncCursor, SyncScope, SystemClock,
 };
 use zeroize::Zeroizing;
 
@@ -221,6 +223,70 @@ async fn rejected_recipient_is_a_before_commit_failure() {
     assert_eq!(err.phase, SubmitPhase::BeforeCommit);
 }
 
+#[tokio::test]
+async fn idle_catches_changes_at_both_handshakes_and_reconnects_after_cancellation() {
+    let pki = Pki::new();
+    let acceptor = pki.acceptor(&[]);
+    let (listener, port) = listen().await;
+    let waiting = Arc::new(tokio::sync::Notify::new());
+    let ready = waiting.clone();
+    let server = tokio::spawn(async move {
+        for connection in 0..2 {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let t = Transcript::default();
+            write(&mut tls, "* OK ready\r\n").await;
+            let mut round = 0;
+            while let Some(line) = read_line(&mut tls, &t).await {
+                let (tag, cmd) = line.split_once(' ').unwrap();
+                if cmd == "IDLE" {
+                    round += 1;
+                    if round == 1 {
+                        write(&mut tls, "* 2 EXISTS\r\n").await;
+                    }
+                    write(&mut tls, "+ idling\r\n").await;
+                    if round == 3 {
+                        write(&mut tls, &format!("{tag} OK idle ended\r\n")).await;
+                        continue;
+                    }
+                    if round == 4 {
+                        ready.notify_one();
+                        assert!(read_line(&mut tls, &t).await.is_none());
+                        break;
+                    }
+                    assert_eq!(read_line(&mut tls, &t).await.as_deref(), Some("DONE"));
+                    if round == 2 {
+                        write(&mut tls, "* 1 FETCH (FLAGS (\\Seen))\r\n").await;
+                    }
+                } else if cmd == "CAPABILITY" {
+                    write(&mut tls, "* CAPABILITY IMAP4rev1 AUTH=PLAIN SASL-IR IDLE\r\n").await;
+                } else if cmd.starts_with("SELECT") {
+                    write(&mut tls, "* 1 EXISTS\r\n* OK [UIDVALIDITY 1] valid\r\n").await;
+                } else {
+                    assert!(cmd.starts_with("AUTHENTICATE PLAIN"));
+                }
+                write(&mut tls, &format!("{tag} OK done\r\n")).await;
+                if connection == 1 && cmd.starts_with("SELECT") {
+                    return;
+                }
+            }
+        }
+    });
+    let b = backend(&pki, port, MailboxId::default());
+    // A new SELECT requires a catch-up pass for changes since the previous sync.
+    for _ in 0..3 {
+        assert_eq!(b.wait_for_change(Duration::ZERO).await.unwrap(), PushSignal::Changed);
+    }
+    // Server-initiated completion leaves the connection ready for another IDLE without DONE.
+    assert_eq!(b.wait_for_change(T).await.unwrap(), PushSignal::Idle);
+    tokio::select! {
+        result = b.wait_for_change(T) => panic!("unexpected IDLE result {result:?}"),
+        () = waiting.notified() => {}
+    }
+    assert_eq!(b.wait_for_change(Duration::ZERO).await.unwrap(), PushSignal::Changed);
+    tokio::time::timeout(T, server).await.unwrap().unwrap();
+}
+
 struct OneInbox(MailboxId);
 
 impl MailboxDirectory for OneInbox {
@@ -317,6 +383,48 @@ async fn first_sync_fetches_metadata_and_headers() {
     assert_eq!(first.keywords.iter().map(|k| k.as_str()).collect::<Vec<_>>(), vec!["$seen"]);
     assert_eq!(first.headers.as_deref(), Some(h1.as_bytes()));
     assert_eq!(first.size, 120);
+}
+
+/// email-messaging › Two-Way Sync: the new messages of a synced batch are downloaded whole in
+/// one request on their mailbox, not one locate-and-fetch round trip each.
+#[tokio::test]
+async fn new_messages_of_a_batch_download_in_one_request() {
+    let pki = Pki::new();
+    let h1 = "Subject: Xin chao\r\n\r\n";
+    let h2 = "Subject: Two\r\n\r\n";
+    let (m1, m2) = (format!("{h1}Noi dung 1\r\n"), format!("{h2}Noi dung 2\r\n"));
+    let meta = format!(
+        "* 1 FETCH (UID 1 FLAGS () RFC822.SIZE {} INTERNALDATE \"17-Jul-2026 02:44:25 +0700\" BODY[HEADER] {{{}}}\r\n{h1})\r\n\
+         * 2 FETCH (UID 2 FLAGS () RFC822.SIZE {} INTERNALDATE \"18-Jul-2026 02:44:25 +0700\" BODY[HEADER] {{{}}}\r\n{h2})\r\n",
+        m1.len(),
+        h1.len(),
+        m2.len(),
+        h2.len()
+    );
+    let bodies = format!(
+        "* 1 FETCH (UID 1 BODY[] {{{}}}\r\n{m1})\r\n* 2 FETCH (UID 2 BODY[] {{{}}}\r\n{m2})\r\n",
+        m1.len(),
+        m2.len()
+    );
+    let port = imap_server(
+        &pki,
+        "* 2 EXISTS\r\n* OK [UIDVALIDITY 7] v\r\n* OK [UIDNEXT 3] n\r\n",
+        vec![
+            rule("UID SEARCH", "* SEARCH 1 2\r\n", "OK searched"),
+            // The single body request for both messages, matched before the metadata one.
+            support::ImapRule { prefix: "UID FETCH 1:2 (UID BODY.PEEK[])", untagged: bodies, tagged: "OK fetched" },
+            ImapRuleOwned::fetch(meta),
+        ],
+    )
+    .await;
+    let inbox = MailboxId::new();
+    let b = backend(&pki, port, inbox);
+    let req = ChangesRequest { scope: SyncScope::Mailbox { id: inbox }, since: None, window_start: None };
+    let ChangesOutcome::Changes { changes } = b.fetch_changes(&req).await.unwrap() else { panic!("expected changes") };
+    let refs: Vec<ServerMessageRef> = changes.upserted.iter().map(|m| m.server.clone()).collect();
+    assert_eq!(refs.len(), 2);
+    let raws: Vec<Vec<u8>> = b.fetch_raw_many(&refs).await.into_iter().map(Result::unwrap).collect();
+    assert_eq!(raws, vec![m1.into_bytes(), m2.into_bytes()]);
 }
 
 /// Owned-string variant of [`rule`] for generated responses.

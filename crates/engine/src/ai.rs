@@ -47,8 +47,13 @@ const MAX_ANSWER_CHARS: usize = 32 * 1024;
 
 const BLOCKED: ErrorCode = ErrorCode::EncryptedContentBlockedForCloudAi;
 
-fn key_of(account: AccountId) -> SecretKey {
-    SecretKey { account, kind: SecretKind::AiApiKey }
+fn key_of(account: AccountId, config: &AiProviderConfig) -> SecretKey {
+    let kind = if config.kind == vietmail_core_types::AiProviderKind::GeminiOAuth {
+        SecretKind::GeminiGrant
+    } else {
+        SecretKind::AiApiKey
+    };
+    SecretKey { account, kind }
 }
 
 const fn missing() -> ErrorCode {
@@ -81,23 +86,31 @@ impl Core {
             }
             _ => None,
         };
+        let key_id = key_of(account, &config);
         let keep_old = api_key.is_none() && same_target;
-        let has_old = keep_old && self.blocking(|| self.secrets.get(&key_of(account)))?.is_some();
+        let has_old = keep_old && self.blocking(|| self.secrets.get(&key_id))?.is_some();
         if config.kind.is_cloud() && new_key.is_none() && !has_old {
             return Err(ErrorCode::InvalidInput { field: InputField::AiApiKey });
         }
         match new_key {
-            Some(key) => self.blocking(|| self.secrets.put(&key_of(account), key.as_bytes()))?,
-            None if !keep_old => self.blocking(|| self.secrets.delete(&key_of(account)))?,
+            Some(key) => self.blocking(|| self.secrets.put(&key_id, key.as_bytes()))?,
+            None if !keep_old => self.blocking(|| self.secrets.delete(&key_id))?,
             None => {}
         }
         self.commit(account, vec![put_setting(AI_PROVIDER.into(), &config, Vec::new())?])?;
+        if let Some(old) = previous.as_ref().map(|p| key_of(account, p))
+            && old != key_id
+        {
+            self.blocking(|| self.secrets.delete(&old))?;
+        }
         Ok(CommandResult::Done)
     }
 
     pub(crate) fn cmd_clear_ai(&self, account: AccountId) -> Result<CommandResult, ErrorCode> {
         self.record(account)?;
-        self.blocking(|| self.secrets.delete(&key_of(account)))?;
+        for kind in [SecretKind::AiApiKey, SecretKind::GeminiGrant] {
+            self.blocking(|| self.secrets.delete(&SecretKey { account, kind }))?;
+        }
         self.commit(account, vec![StoreMutation::RemoveSetting { key: AI_PROVIDER.into() }])?;
         Ok(CommandResult::Done)
     }
@@ -105,7 +118,10 @@ impl Core {
     pub(crate) fn query_ai_settings(&self, account: AccountId) -> Result<QueryResult, ErrorCode> {
         self.record(account)?;
         let config: Option<AiProviderConfig> = self.setting(account, AI_PROVIDER)?;
-        let has_api_key = self.blocking(|| self.secrets.get(&key_of(account)))?.is_some();
+        let has_api_key = match &config {
+            Some(c) => self.blocking(|| self.secrets.get(&key_of(account, c)))?.is_some(),
+            None => false,
+        };
         Ok(QueryResult::AiSettings { config, has_api_key })
     }
 
@@ -115,7 +131,10 @@ impl Core {
         let config: AiProviderConfig =
             self.setting(account, AI_PROVIDER)?.filter(|c: &AiProviderConfig| c.enabled).ok_or_else(missing)?;
         config.validate()?;
-        let api_key = match self.blocking(|| self.secrets.get(&key_of(account)))? {
+        if !provider.supports(&config) {
+            return Err(missing());
+        }
+        let api_key = match self.blocking(|| self.secrets.get(&key_of(account, &config)))? {
             Some(bytes) => Some(SecretString::new(
                 String::from_utf8(bytes.to_vec())
                     .map_err(|_| ErrorCode::InvalidInput { field: InputField::AiApiKey })?,

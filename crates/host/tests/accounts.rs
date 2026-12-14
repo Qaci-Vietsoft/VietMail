@@ -39,6 +39,65 @@ fn new_account(server: ServerConfig, provider: ProviderKind) -> NewAccount {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn preview_cannot_use_a_previously_enabled_local_ai_provider() {
+    use vietmail_core_types::{AiLanguage, AiProviderConfig, AiProviderKind, RequiredCapability};
+    use vietmail_engine::Command;
+    use vietmail_host::seed::Seed;
+
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(MemorySecrets::default());
+    let demo = Seed::open(dir.path()).unwrap().demo_mailbox().unwrap().unwrap();
+    let account = demo.account;
+    let host = Host::open_without_feco(options(dir.path(), &secrets)).await.unwrap();
+    let config = AiProviderConfig { enabled: true, ..AiProviderConfig::new(AiProviderKind::Ollama, "llama3.1:8b") };
+    host.engine().execute(Command::ConfigureAi { account, config, api_key: None }).await.unwrap();
+    drop(host);
+
+    let preview = Host::open_preview(options(dir.path(), &secrets)).await.unwrap();
+    assert_eq!(accounts(&preview).await.len(), 1);
+    let settings = preview.engine().query(Query::AiSettings { account }).await.unwrap();
+    assert!(matches!(settings, QueryResult::AiSettings { config: Some(c), .. } if c.enabled));
+    let result = preview
+        .engine()
+        .execute(Command::SuggestReplies { account, message: demo.invoice, language: AiLanguage::Vietnamese })
+        .await;
+    assert!(matches!(result, Err(ErrorCode::CapabilityMissing { capability: RequiredCapability::AiAssistant })));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn preview_refuses_custom_cloud_endpoints_and_forgets_grants() {
+    use vietmail_core_types::{AiLanguage, AiProviderConfig, AiProviderKind, RequiredCapability};
+    use vietmail_engine::{AiApiKey, Command};
+    use vietmail_host::seed::Seed;
+
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(MemorySecrets::default());
+    let demo = Seed::open(dir.path()).unwrap().demo_mailbox().unwrap().unwrap();
+    let account = demo.account;
+    let preview = Host::open_preview(options(dir.path(), &secrets)).await.unwrap();
+    let engine = preview.engine();
+    let mut config = AiProviderConfig::new(AiProviderKind::OpenAi, "model");
+    config.endpoint = "https://127.0.0.1:1".into();
+    let api_key = Some(AiApiKey::new("test-key".into()));
+    engine.execute(Command::ConfigureAi { account, config, api_key }).await.unwrap();
+    let result = engine.execute(Command::SuggestReplies {
+        account, message: demo.invoice, language: AiLanguage::Vietnamese,
+    }).await;
+    assert!(matches!(result, Err(ErrorCode::CapabilityMissing { capability: RequiredCapability::AiAssistant })));
+    let config = AiProviderConfig::new(AiProviderKind::GeminiOAuth, "model");
+    let api_key = Some(AiApiKey::new("project:grant".into()));
+    engine.execute(Command::ConfigureAi { account, config, api_key }).await.unwrap();
+    assert!(matches!(engine.query(Query::AiSettings { account }).await.unwrap(),
+        QueryResult::AiSettings { config: Some(c), has_api_key: true } if c.kind == AiProviderKind::GeminiOAuth));
+    let api = vietmail_ports::SecretKey { account, kind: vietmail_ports::SecretKind::AiApiKey };
+    let grant = vietmail_ports::SecretKey { account, kind: vietmail_ports::SecretKind::GeminiGrant };
+    assert!(secrets.get(&api).unwrap().is_none());
+    assert!(secrets.get(&grant).unwrap().is_some());
+    engine.execute(Command::ClearAi { account }).await.unwrap();
+    assert!(secrets.all().is_empty());
+}
+
 async fn accounts(host: &Host) -> Vec<(AccountId, AccountStatus)> {
     match host.engine().query(Query::Accounts).await.unwrap() {
         QueryResult::Accounts { accounts } => accounts.into_iter().map(|a| (a.record.id, a.status)).collect(),
@@ -76,15 +135,24 @@ async fn a_server_that_can_never_work_is_refused_and_nothing_is_kept() {
     let host = Host::open(options(dir.path(), &secrets)).await.unwrap();
     let refused = Err(ErrorCode::InvalidInput { field: InputField::Server });
     for (server, provider) in [
-        (ServerConfig::Jmap { session_url: "http://mail.company.edu.vn/jmap".into(), user: "an".into() }, ProviderKind::Stalwart),
-        (ServerConfig::Jmap { session_url: "https://mail.company.edu.vn/jmap".into(), user: "an".into() }, ProviderKind::Gmail),
+        (
+            ServerConfig::Jmap { session_url: "http://mail.company.edu.vn/jmap".into(), user: "an".into() },
+            ProviderKind::Stalwart,
+        ),
+        (
+            ServerConfig::Jmap { session_url: "https://mail.company.edu.vn/jmap".into(), user: "an".into() },
+            ProviderKind::Gmail,
+        ),
         (unreachable_imap(), ProviderKind::Stalwart),
-        (ServerConfig::Imap {
-            imap: EndpointConfig { host: "".into(), port: 993, tls: TlsMode::Tls },
-            smtp: EndpointConfig { host: "smtp.x".into(), port: 465, tls: TlsMode::Tls },
-            managesieve: None,
-            user: "an".into(),
-        }, ProviderKind::GenericImap),
+        (
+            ServerConfig::Imap {
+                imap: EndpointConfig { host: "".into(), port: 993, tls: TlsMode::Tls },
+                smtp: EndpointConfig { host: "smtp.x".into(), port: 465, tls: TlsMode::Tls },
+                managesieve: None,
+                user: "an".into(),
+            },
+            ProviderKind::GenericImap,
+        ),
     ] {
         assert_eq!(host.add_account(new_account(server, provider)).await.map(|r| r.id), refused);
     }

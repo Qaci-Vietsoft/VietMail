@@ -166,6 +166,11 @@ pub struct State {
     pub identities: Vec<RemoteIdentity>,
     pub shared: Vec<(RemoteSharedAccount, Arc<FakeServer>)>,
     pub calls: usize,
+    /// The messages asked for by each `fetch_raw_many` call.
+    pub raw_batches: Vec<Vec<ServerMessageRef>>,
+    /// IMAP with CONDSTORE (Gmail): an incremental pass also reports flag changes of messages
+    /// older than the sync window, flags only (no header), as `UID FETCH … CHANGEDSINCE` does.
+    pub condstore_past_window: bool,
 }
 
 pub struct FakeServer {
@@ -280,6 +285,8 @@ impl FakeServer {
                 }],
                 shared: Vec::new(),
                 calls: 0,
+                raw_batches: Vec::new(),
+                condstore_past_window: false,
             }),
             changed: Notify::new(),
             directory: Mutex::new(None),
@@ -538,8 +545,19 @@ impl MailBackend for FakeServer {
                 }
                 let cursor = SyncCursor::Imap { uidvalidity, uid_next: u32::try_from(st.next_key).unwrap(), highest_modseq: Some(st.state) };
                 let in_box: Vec<Msg> = st.msgs.iter().filter(|m| m.boxes.contains(&server_ref)).cloned().collect();
+                let changed_since = match &req.since {
+                    Some(SyncCursor::Imap { highest_modseq: Some(m), .. }) if st.condstore_past_window => Some(*m),
+                    _ => None,
+                };
                 drop(st);
-                let upserted = in_box.iter().filter(|m| m.received_at >= window).map(|m| self.remote(m, Some(*id), uidvalidity)).collect();
+                let mut upserted: Vec<RemoteMessage> =
+                    in_box.iter().filter(|m| m.received_at >= window).map(|m| self.remote(m, Some(*id), uidvalidity)).collect();
+                if let Some(since) = changed_since {
+                    upserted.extend(in_box.iter().filter(|m| m.received_at < window && m.changed_at > since).map(|m| RemoteMessage {
+                        headers: None,
+                        ..self.remote(m, Some(*id), uidvalidity)
+                    }));
+                }
                 let present = Some(in_box.iter().map(|m| self.msg_ref(m, Some(*id), uidvalidity)).collect());
                 Ok(ChangesOutcome::Changes { changes: ChangeSet { upserted, destroyed: Vec::new(), cursor, has_more: false, present } })
             }
@@ -551,6 +569,15 @@ impl MailBackend for FakeServer {
         self.gate(self.account_id())?;
         let i = self.find(message).ok_or(ErrorCode::NotFound { entity: vietmail_core_types::EntityKind::Message })?;
         Ok(self.st().msgs[i].raw.clone())
+    }
+
+    async fn fetch_raw_many(&self, messages: &[ServerMessageRef]) -> Vec<Result<Vec<u8>, ErrorCode>> {
+        self.st().raw_batches.push(messages.to_vec());
+        let mut out = Vec::with_capacity(messages.len());
+        for message in messages {
+            out.push(self.fetch_raw(message).await);
+        }
+        out
     }
 
     async fn apply_op(&self, op: &RemoteOp) -> Result<OpOutcome, ErrorCode> {
@@ -620,6 +647,9 @@ impl MailBackend for FakeServer {
             }
             RemoteOp::Delete { target } => {
                 let Some(i) = self.find(target) else { return Ok(OpOutcome::TargetGone) };
+                if matches!(target, ServerMessageRef::Gmail { .. }) && self.st().msgs[i].keywords.contains(&kw(Keyword::DRAFT)) {
+                    return Ok(applied);
+                }
                 let key = self.st().msgs[i].key;
                 self.destroy(key);
                 Ok(applied)
@@ -637,11 +667,19 @@ impl MailBackend for FakeServer {
                 st.log.push((changed_at, key, false));
                 let uidvalidity = st.uidvalidity;
                 drop(st);
-                if let Some(old) = old {
+                // Gmail APPEND returns a Drafts UID. Expunging via All Mail leaves the draft intact.
+                if let Some(old) = old
+                    && !matches!(replaces, Some(ServerMessageRef::Gmail { .. }))
+                {
                     self.destroy(old);
                 }
                 let dest = self.local_id(mailbox);
-                Ok(OpOutcome::Applied { created: Some(self.msg_ref(&m, dest, uidvalidity)) })
+                let created = if matches!(self.flavor, Flavor::Gmail) {
+                    ServerMessageRef::Imap { mailbox: dest.unwrap(), uidvalidity, uid: u32::try_from(key).unwrap() }
+                } else {
+                    self.msg_ref(&m, dest, uidvalidity)
+                };
+                Ok(OpOutcome::Applied { created: Some(created) })
             }
         }
     }
@@ -680,19 +718,25 @@ impl MailBackend for FakeServer {
     async fn search(&self, query: &ServerSearch, page: Page) -> Result<SearchPage, ErrorCode> {
         self.gate(self.account_id())?;
         let msgs = self.st().msgs.clone();
-        let hits: Vec<RemoteMessage> = msgs
+        let mailbox = query.mailbox.as_ref().and_then(|r| self.local_id(r));
+        let validity = self.st().uidvalidity;
+        let mut hits: Vec<RemoteMessage> = msgs
             .iter()
+            .filter(|m| query.mailbox.as_ref().is_none_or(|r| m.boxes.contains(r)))
             .filter(|m| {
                 let text = fold(&String::from_utf8_lossy(&m.raw));
                 query.criteria.iter().all(|c| match c {
                     SearchCriterion::Text(t) | SearchCriterion::Subject(t) | SearchCriterion::From(t) | SearchCriterion::To(t) => {
                         fold(t).split(' ').all(|w| text.contains(w))
                     }
+                    SearchCriterion::Before(date) => m.received_at < *date,
+                    SearchCriterion::After(date) => m.received_at >= *date,
                     _ => true,
                 })
             })
-            .map(|m| self.remote(m, None, 1))
+            .map(|m| self.remote(m, mailbox, validity))
             .collect();
+        hits.sort_by_key(|m| std::cmp::Reverse(m.received_at));
         let total = hits.len() as u64;
         Ok(SearchPage { hits: hits.into_iter().skip(page.offset).take(page.limit).collect(), total: Some(total) })
     }

@@ -4,8 +4,8 @@
 use std::collections::BTreeSet;
 
 use vietmail_core_types::{
-    AccountId, EmailAddress, ErrorCode, InputField, Keyword, LabelModel, MailboxId, MessageId, PendingOpId,
-    ServerMessageRef,
+    AccountId, EmailAddress, ErrorCode, InputField, Keyword, LabelModel, MailboxId, MailboxRole, MessageId,
+    PendingOpId, ServerMessageRef,
 };
 use vietmail_mime_codec::{ParseLimits, ParsedMessage};
 use vietmail_ports::{MailboxRecord, MessageRecord, OpOutcome, PendingOp, PendingOpKind, RemoteMessage, RemoteOp, StoreMutation};
@@ -294,15 +294,29 @@ impl Core {
         let mut needs_resync = false;
         let ops = self.blocking(|| self.store.pending_ops(account))?;
         let mailboxes = self.mailboxes(account)?;
+        let drafts = mailboxes.iter().find(|m| m.role == Some(MailboxRole::Drafts));
         for op in ops {
             let message = op_message(&op.kind);
             let record = self.blocking(|| self.store.message(account, message))?;
             let refs = self.blocking(|| self.store.server_refs(account, message))?;
-            let target = primary_ref(&refs);
+            // Gmail's global id resolves in All Mail, where expunge leaves drafts intact.
+            // Keep using the Drafts APPENDUID after a pull adds the global id.
+            let target = match op.kind {
+                PendingOpKind::UpsertDraft { .. } | PendingOpKind::DeleteMessage { .. } => refs
+                    .iter()
+                    .find(|r| matches!(r, ServerMessageRef::Imap { mailbox, .. } if drafts.is_some_and(|d| d.id == *mailbox)))
+                    .cloned()
+                    .or_else(|| primary_ref(&refs)),
+                _ => primary_ref(&refs),
+            };
             let remote = match (&op.kind, &target, &record) {
                 (_, _, None) => None,
                 (PendingOpKind::UpsertDraft { .. }, _, Some(rec)) => {
-                    let mailbox = rec.mailboxes.iter().find_map(|id| server_mailbox(&mailboxes, *id));
+                    // Templates share the upload operation and keep their own destination.
+                    let mailbox = drafts
+                        .filter(|d| rec.mailboxes.contains(&d.id))
+                        .and_then(|d| d.server.clone())
+                        .or_else(|| rec.mailboxes.iter().find_map(|id| server_mailbox(&mailboxes, *id)));
                     match (mailbox, &rec.body) {
                         (Some(mailbox), Some(body)) => {
                             Some(RemoteOp::UpsertDraft { replaces: target.clone(), mailbox, raw: self.read_blob(account, body)? })
@@ -339,24 +353,26 @@ impl Core {
                     let mut txn = vec![complete];
                     match (&op.kind, &remote) {
                         (PendingOpKind::DeleteMessage { .. }, _) => txn.push(StoreMutation::RemoveMessage { id: message }),
-                        (PendingOpKind::UpsertDraft { .. }, _) | (PendingOpKind::PatchMailboxes { .. }, _) => {
+                        (PendingOpKind::UpsertDraft { .. }, _) => {
+                            // Every alias belongs to the previous revision. Leaving its Gmail id
+                            // mapped prevents adoption of the next revision by Message-ID.
+                            txn.extend(refs.into_iter().map(|server| StoreMutation::UnmapServerId { server }));
+                            if let Some(server) = created {
+                                txn.push(StoreMutation::MapServerId { message, server });
+                            }
+                        }
+                        (PendingOpKind::PatchMailboxes { .. }, _) => {
                             if let Some(new_ref) = created {
                                 let leaves_old = match (&remote, &target) {
                                     (RemoteOp::PatchMailboxes { .. }, Some(ServerMessageRef::Imap { mailbox, .. })) => {
                                         matches!(&op.kind, PendingOpKind::PatchMailboxes { remove, .. } if remove.contains(mailbox))
                                     }
-                                    (RemoteOp::UpsertDraft { .. }, Some(_)) => true,
                                     _ => false,
                                 };
                                 if let (true, Some(old)) = (leaves_old, &target) {
                                     txn.push(StoreMutation::UnmapServerId { server: old.clone() });
                                 }
                                 txn.push(StoreMutation::MapServerId { message, server: new_ref });
-                            } else if matches!(remote, RemoteOp::UpsertDraft { replaces: Some(_), .. }) {
-                                // The replaced copy is gone; the new one is adopted at the next pull.
-                                if let Some(old) = &target {
-                                    txn.push(StoreMutation::UnmapServerId { server: old.clone() });
-                                }
                             }
                         }
                         _ => {}

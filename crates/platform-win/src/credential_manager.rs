@@ -33,6 +33,7 @@ const fn kind_name(kind: SecretKind) -> &'static str {
         SecretKind::OAuthSession => "oauth-session",
         SecretKind::OAuthSessionKey => "oauth-session-key",
         SecretKind::AiApiKey => "ai-api-key",
+        SecretKind::GeminiGrant => "gemini-grant",
     }
 }
 
@@ -210,7 +211,7 @@ mod tests {
         let v = vault();
         let (gone, kept) = (AccountId::new(), AccountId::new());
         for kind in [
-            SecretKind::Password, SecretKind::RefreshToken, SecretKind::MasterKey, SecretKind::AiApiKey,
+            SecretKind::Password, SecretKind::RefreshToken, SecretKind::MasterKey, SecretKind::AiApiKey, SecretKind::GeminiGrant,
             SecretKind::OAuthSession, SecretKind::OAuthSessionKey,
         ] {
             v.put(&SecretKey { account: gone, kind }, b"s").unwrap();
@@ -219,7 +220,7 @@ mod tests {
         v.put(&keep, b"k").unwrap();
         v.delete_all_for(gone).unwrap();
         for kind in [
-            SecretKind::Password, SecretKind::RefreshToken, SecretKind::MasterKey, SecretKind::AiApiKey,
+            SecretKind::Password, SecretKind::RefreshToken, SecretKind::MasterKey, SecretKind::AiApiKey, SecretKind::GeminiGrant,
             SecretKind::OAuthSession, SecretKind::OAuthSessionKey,
         ] {
             assert!(v.get(&SecretKey { account: gone, kind }).unwrap().is_none());

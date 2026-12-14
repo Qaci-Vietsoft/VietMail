@@ -24,6 +24,8 @@ pub enum SecretKind {
     /// The user's own API key for the account's cloud AI provider (BYOK); never written to a
     /// configuration file.
     AiApiKey,
+    /// Gemini refresh grant, isolated from provider API keys even across profile restores.
+    GeminiGrant,
 }
 
 /// Names one secret of one account.

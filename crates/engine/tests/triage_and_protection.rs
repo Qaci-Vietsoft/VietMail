@@ -197,6 +197,36 @@ async fn report_spam_on_gmail_relabels_to_spam() {
     assert!(m.keywords.contains(&kw(Keyword::JUNK)));
 }
 
+/// "Không phải thư rác": `$notjunk` replaces `$junk` and the message goes from Junk back to
+/// Inbox, queued while offline; on Gmail the Spam label gives way to Inbox.
+#[tokio::test(flavor = "multi_thread")]
+async fn not_junk_brings_a_message_back_to_the_inbox_offline_first() {
+    for flavor in [Flavor::Jmap, Flavor::Gmail] {
+        let h = Harness::new();
+        let (server, a) = account(&h, flavor).await;
+        let spam = if flavor == Flavor::Gmail { "[Gmail]/Spam" } else { "Junk" };
+        let key = server.deliver(raw("Shop <deal@shop.example>", "Bao gia", "", "<p>bao gia</p>"), &[spam], at(T0 - HOUR_MS));
+        server.touch_keywords(key, &["$junk"], &[]);
+        h.sync(a).await;
+        let junk = h.role(a, MailboxRole::Junk);
+        let inbox = h.role(a, MailboxRole::Inbox);
+        let id = h.messages(a, junk).first().map(|m| m.id).expect("the message in Junk");
+
+        server.st().offline = true;
+        assert_eq!(h.exec(Command::MarkNotJunk { account: a, message: id }).await, CommandResult::Done);
+        let local = h.message(a, id).unwrap();
+        assert!(local.keywords.contains(&kw(Keyword::NOTJUNK)) && !local.keywords.contains(&kw(Keyword::JUNK)));
+        assert_eq!(local.mailboxes.iter().copied().collect::<Vec<_>>(), vec![inbox], "{flavor:?}");
+
+        server.st().offline = false;
+        h.sync(a).await;
+        assert_eq!(h.pending(a), 0);
+        let on_server = server.msg(key).unwrap();
+        assert!(on_server.keywords.contains(&kw(Keyword::NOTJUNK)) && !on_server.keywords.contains(&kw(Keyword::JUNK)));
+        assert_eq!(on_server.boxes, vec![server.mailbox(inbox_name(flavor))], "{flavor:?}");
+    }
+}
+
 /// spam-phishing-defense › Cảnh báo người gửi bên ngoài tổ chức.
 #[tokio::test(flavor = "multi_thread")]
 async fn sender_outside_the_organisation_carries_an_external_warning() {
@@ -230,6 +260,29 @@ async fn sender_outside_the_organisation_carries_an_external_warning() {
         .await,
         Err(ErrorCode::InvalidInput { field: vietmail_core_types::InputField::Address })
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn personal_gmail_skips_only_the_implicit_external_label() {
+    let h = Harness::new();
+    let me = "an@Gmail.com";
+    let server = FakeServer::new(Flavor::Gmail, me);
+    let a = h.add(me, Flavor::Gmail.provider(), &server).await;
+    let inbox = inbox_name(Flavor::Gmail);
+    server.deliver(raw("news@partner.example", "News", "", "<p>News</p>"), &[inbox], at(T0 - HOUR_MS));
+    server.deliver(raw("news@gmai1.com", "Lookalike", "", "<p>News</p>"), &[inbox], at(T0));
+    h.sync(a).await;
+    let news = inbox_message(&h, a, "News");
+    assert_eq!(h.query(Query::SecurityPolicy { account: a }).await, QueryResult::SecurityPolicy { policy: SecurityPolicy::default() });
+    assert!(read(&h, a, news).await.warnings.is_empty());
+    let lookalike = read(&h, a, inbox_message(&h, a, "Lookalike")).await;
+    assert!(matches!(lookalike.warnings.as_slice(), [PhishingWarning::HomographDomain { .. }]));
+
+    let policy = SecurityPolicy { organization_domains: vec!["gmail.com".into()], authserv_id: None };
+    h.exec(Command::SetSecurityPolicy { account: a, policy }).await;
+    assert!(matches!(read(&h, a, news).await.warnings.as_slice(), [PhishingWarning::ExternalSender { .. }]));
+    h.exec(Command::SetSecurityPolicy { account: a, policy: SecurityPolicy::default() }).await;
+    assert!(read(&h, a, news).await.warnings.is_empty());
 }
 
 const LIST_HEADERS: &str = "List-Unsubscribe: <mailto:unsub@lists.example?subject=unsubscribe>, <https://lists.example/unsub/123>\r\n\

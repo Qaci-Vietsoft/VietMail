@@ -12,13 +12,13 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 use support::{HttpRequest, Pki, Transcript, listen, rule, serve_https, serve_imap, write};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use vietmail_core_types::OAuthFailure;
 use vietmail_core_types::{EmailAddress, ErrorCode, ProviderKind, UtcTimestamp};
 use vietmail_host::seed::MemorySecrets;
 use vietmail_host::{
     EndpointConfig, GOOGLE_CLIENT_ID_VAR, GOOGLE_CLIENT_SECRET_VAR, GOOGLE_OAUTH_FILE, GmailServers, GoogleOAuthConfig,
     Host, HostOptions, NewOAuthAccount, OAuthConfig, SERVERS_FILE, ServerConfig, TlsMode, import_google_oauth_file,
 };
-use vietmail_core_types::OAuthFailure;
 use vietmail_net::oauth::challenge_for;
 use vietmail_platform_win::token_vault::TokenVault;
 use vietmail_ports::{BrowserLauncher, SecretKey, SecretKind, SecretStore};
@@ -353,7 +353,7 @@ async fn a_downloaded_client_file_is_imported_into_the_data_directory() {
 
 /// The system browser for the Google sign-in: checks the request, then answers on loopback.
 #[derive(Clone, Default)]
-struct GoogleBrowser(Arc<Mutex<Option<HashMap<String, String>>>>);
+struct GoogleBrowser(Arc<Mutex<Option<HashMap<String, String>>>>, Option<&'static str>);
 
 impl BrowserLauncher for GoogleBrowser {
     fn open_url(&self, url: &str) -> Result<(), ErrorCode> {
@@ -362,7 +362,7 @@ impl BrowserLauncher for GoogleBrowser {
         assert_eq!(query["scope"], "https://mail.google.com/ openid email profile");
         assert_eq!(query["prompt"], "select_account consent");
         assert_eq!(query["code_challenge_method"], "S256");
-        assert!(!query.contains_key("login_hint"), "the address is not known before the sign-in");
+        assert_eq!(query.get("login_hint").map(String::as_str), self.1);
         assert!(!url.contains("GOCSPX"), "the secret only goes to the token endpoint");
         let redirect = url::Url::parse(&query["redirect_uri"]).unwrap();
         let state = query["state"].clone();
@@ -390,7 +390,12 @@ fn google_client(port: u16) -> GoogleOAuthConfig {
 
 /// Token and user-info endpoints over loopback TLS; `email` is what user-info reports for the
 /// first access token.
-fn serve_google(pki: &Pki, listener: tokio::net::TcpListener, browser: &GoogleBrowser, userinfo: Value) -> Arc<Mutex<Vec<String>>> {
+fn serve_google(
+    pki: &Pki,
+    listener: tokio::net::TcpListener,
+    browser: &GoogleBrowser,
+    userinfo: Value,
+) -> Arc<Mutex<Vec<String>>> {
     let events = Arc::new(Mutex::new(Vec::new()));
     let observed = Arc::clone(&events);
     let browser = browser.clone();
@@ -429,23 +434,32 @@ async fn one_click_google_sign_in_discovers_the_gmail_address_and_connects_with_
     let pki = Pki::new();
     let (listener, port) = listen().await;
     let browser = GoogleBrowser::default();
-    let events =
-        serve_google(&pki, listener, &browser, json!({"sub": "1", "email": GMAIL, "email_verified": true}));
+    let events = serve_google(&pki, listener, &browser, json!({"sub": "1", "email": GMAIL, "email_verified": true}));
     let (listener, imap_port) = listen().await;
     let acceptor = pki.acceptor(&[]);
     let transcript = Transcript::default();
     let observed = transcript.clone();
     let server = tokio::spawn(async move {
-        let (tcp, _) = listener.accept().await.unwrap();
-        let mut tls = acceptor.accept(tcp).await.unwrap();
-        let caps = "* CAPABILITY IMAP4rev1 AUTH=XOAUTH2 SASL-IR\r\n";
-        write(&mut tls, "* OK test server\r\n").await;
-        serve_imap(
-            &mut tls,
-            &[rule("CAPABILITY", caps, "OK capabilities"), rule("AUTHENTICATE XOAUTH2 ", "", "OK authenticated")],
-            &observed,
-        )
-        .await;
+        for _ in 0..3 {
+            let (tcp, _) = listener.accept().await.unwrap();
+            // The old IMAP session stays open until its replacement authenticates.
+            let acceptor = acceptor.clone();
+            let observed = observed.clone();
+            tokio::spawn(async move {
+                let mut tls = acceptor.accept(tcp).await.unwrap();
+                let caps = "* CAPABILITY IMAP4rev1 AUTH=XOAUTH2 SASL-IR\r\n";
+                write(&mut tls, "* OK test server\r\n").await;
+                serve_imap(
+                    &mut tls,
+                    &[
+                        rule("CAPABILITY", caps, "OK capabilities"),
+                        rule("AUTHENTICATE XOAUTH2 ", "", "OK authenticated"),
+                    ],
+                    &observed,
+                )
+                .await;
+            });
+        }
     });
     let dir = tempfile::tempdir().unwrap();
     let secrets = Arc::new(MemorySecrets::default());
@@ -479,6 +493,41 @@ async fn one_click_google_sign_in_discovers_the_gmail_address_and_connects_with_
     assert_eq!(saved["access"], "google-fresh");
     assert_eq!(saved["refresh"], "google-refresh");
     assert_eq!(saved["client_secret"], "GOCSPX-desktop-value");
+    let (listener, other_port) = listen().await;
+    let reconnect = GoogleBrowser(Default::default(), Some(GMAIL));
+    let other = serve_google(
+        &pki,
+        listener,
+        &reconnect,
+        json!({"sub": "2", "email": "other@gmail.com", "email_verified": true}),
+    );
+    let error = host
+        .reconnect_google_account_with(record.id, &google_client(other_port), &servers, &reconnect)
+        .await
+        .unwrap_err();
+    assert_eq!(error, ErrorCode::InvalidInput { field: vietmail_core_types::InputField::Account });
+    assert_eq!(*other.lock().unwrap(), ["authorization_code", "userinfo"]);
+    assert_eq!(std::fs::read_to_string(dir.path().join(SERVERS_FILE)).unwrap(), file);
+    let retained = vault.load_oauth_session(record.id).unwrap().unwrap();
+    assert!(serde_json::from_slice::<Value>(&retained).unwrap() == saved);
+
+    let again = host.add_google_account_with(&google_client(port), &servers, &browser).await.unwrap();
+    assert_eq!(again.id, record.id);
+    let hinted = GoogleBrowser(Arc::clone(&browser.0), Some(GMAIL));
+    let renewed = host.reconnect_google_account_with(record.id, &google_client(port), &servers, &hinted).await.unwrap();
+    assert_eq!(renewed.id, record.id);
+    assert_eq!(host.servers().unwrap().len(), 1);
+    let before = std::fs::read(dir.path().join(SERVERS_FILE)).unwrap();
+    let previous = vault.load_oauth_session(record.id).unwrap().unwrap();
+    let (listener, failed_port) = listen().await;
+    let failed =
+        GmailServers { imap: EndpointConfig { port: failed_port, ..servers.imap.clone() }, smtp: servers.smtp.clone() };
+    let disconnect = tokio::spawn(async move { drop(listener.accept().await.unwrap()) });
+    assert!(host.add_google_account_with(&google_client(port), &failed, &browser).await.is_err());
+    tokio::time::timeout(std::time::Duration::from_secs(5), disconnect).await.unwrap().unwrap();
+    assert_eq!(std::fs::read(dir.path().join(SERVERS_FILE)).unwrap(), before);
+    let restored = vault.load_oauth_session(record.id).unwrap().unwrap();
+    assert!(restored == previous);
     server.abort();
 }
 
@@ -493,7 +542,8 @@ async fn google_sign_in_without_a_verified_address_adds_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let secrets = Arc::new(MemorySecrets::default());
     let host = Host::open(options(dir.path(), &secrets, &pki)).await.unwrap();
-    let error = host.add_google_account_with(&google_client(port), &GmailServers::default(), &browser).await.unwrap_err();
+    let error =
+        host.add_google_account_with(&google_client(port), &GmailServers::default(), &browser).await.unwrap_err();
     assert_eq!(error, ErrorCode::OAuthFailed { reason: OAuthFailure::InvalidResponse });
     assert_eq!(*events.lock().unwrap(), ["authorization_code", "userinfo"]);
     assert!(host.servers().unwrap().is_empty());
@@ -501,8 +551,27 @@ async fn google_sign_in_without_a_verified_address_adds_nothing() {
         vietmail_engine::QueryResult::Accounts { accounts } => assert!(accounts.is_empty()),
         other => panic!("{other:?}"),
     }
-    if std::env::var_os(GOOGLE_CLIENT_ID_VAR).is_none() {
+    if host.google_oauth_config().unwrap().is_none() {
         let missing = host.add_google_account(&browser).await.unwrap_err();
         assert_eq!(missing, ErrorCode::InvalidInput { field: vietmail_core_types::InputField::Server });
     }
+}
+
+#[test]
+fn google_client_prefers_environment_then_data_then_executable() {
+    let data = tempfile::tempdir().unwrap();
+    let exe = tempfile::tempdir().unwrap();
+    let load = || GoogleOAuthConfig::load_from(data.path(), Some(exe.path()), false, no_env);
+    assert!(load().unwrap().is_none());
+    std::fs::write(exe.path().join(GOOGLE_OAUTH_FILE), br#"{"installed":{"client_id":"portable"}}"#).unwrap();
+    assert_eq!(load().unwrap().unwrap().client_id, "portable");
+    let path = data.path().join(GOOGLE_OAUTH_FILE);
+    std::fs::write(&path, br#"{"client_id":"profile"}"#).unwrap();
+    assert_eq!(load().unwrap().unwrap().client_id, "profile");
+    std::fs::write(path, b"invalid").unwrap();
+    assert!(load().is_err(), "a corrupt profile must not silently switch clients");
+    let env = GoogleOAuthConfig::load_from(data.path(), Some(exe.path()), false, |key| {
+        (key == GOOGLE_CLIENT_ID_VAR).then(|| "environment".into())
+    });
+    assert_eq!(env.unwrap().unwrap().client_id, "environment");
 }

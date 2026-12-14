@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use vietmail_core_types::{
     AccountId, AccountRecord, EmailAddress, ErrorCode, Keyword, MailboxId, MailboxRole, MessageId, ProviderKind,
@@ -15,9 +15,10 @@ use vietmail_ports::{MailStore, MailboxRecord, MessageRecord, SecretBytes, Secre
 use zeroize::Zeroizing;
 use vietmail_storage::FileMailStore;
 
-/// An open store being filled; drop it before [`crate::Host::open`].
+/// A store being filled: opened on its own ([`Seed::open`], dropped before [`crate::Host::open`])
+/// or the running host's own ([`crate::Host::seed`]).
 pub struct Seed {
-    store: FileMailStore,
+    store: Arc<FileMailStore>,
 }
 
 /// One message to store. The envelope (sender, recipients, subject, date, threading ids,
@@ -107,7 +108,12 @@ impl Seed {
     /// # Errors
     /// Storage errors.
     pub fn open(data_dir: &Path) -> Result<Self, ErrorCode> {
-        Ok(Self { store: FileMailStore::open(data_dir)? })
+        Ok(Self { store: Arc::new(FileMailStore::open(data_dir)?) })
+    }
+
+    /// Fills `store`, which a running host already holds.
+    pub(crate) const fn shared(store: Arc<FileMailStore>) -> Self {
+        Self { store }
     }
 
     /// Whether the store already holds an account (a seeded or a real one).

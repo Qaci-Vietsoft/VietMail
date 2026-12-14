@@ -146,6 +146,7 @@ impl Core {
     async fn execute(&self, command: Command) -> Result<CommandResult, ErrorCode> {
         match command {
             Command::SyncNow { account } => Ok(CommandResult::Synced { report: self.sync_account(account).await? }),
+            Command::LoadOlder { account, mailbox, page_size } => self.load_older(account, mailbox, page_size).await,
             Command::ResumeAccount { account } => self.cmd_resume(account),
             Command::RemoveAccount { account, purge_local_data } => {
                 self.remove_account(account, purge_local_data)?;
@@ -240,6 +241,7 @@ impl Core {
             Command::DisableForwarding { account, target } => self.cmd_disable_forwarding(account, &target).await,
             Command::ArchiveMessage { account, message } => self.cmd_archive(account, message).await,
             Command::ReportMessage { account, message, kind } => self.cmd_report(account, message, kind),
+            Command::MarkNotJunk { account, message } => self.cmd_not_junk(account, message),
             Command::Unsubscribe { account, message } => self.cmd_unsubscribe(account, message).await,
             Command::RespondToInvitation { account, message, response } => {
                 let r = self.cmd_respond_to_invitation(account, message, response).await?;
@@ -329,7 +331,7 @@ impl Core {
                 self.query_threads_by_label(account, &label, sort, pinned_first, page)
             }
             Query::QuickSteps { account } => self.query_quick_steps(account),
-            Query::SecurityPolicy { account } => Ok(QueryResult::SecurityPolicy { policy: self.security_policy(account)? }),
+            Query::SecurityPolicy { account } => Ok(QueryResult::SecurityPolicy { policy: self.sender_policy(account)? }),
             Query::StudentTemplates => Ok(Core::query_student_templates()),
             Query::SpellCheck { account, draft } => self.query_spell_check(account, draft),
             Query::SalutationCheck { account, draft } => self.query_salutation(account, draft),

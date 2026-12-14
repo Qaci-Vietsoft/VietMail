@@ -8,7 +8,7 @@ use rustls::ClientConfig;
 use tokio::sync::Mutex;
 use vietmail_core_types::{
     AccountCapabilities, AccountId, DelayedSendCapability, EmailAddress, EntityKind, ErrorCode, GmailMsgId,
-    InputField, LabelModel, MailboxId, MailboxRole, Protocol, ProviderKind, PushMode, RequiredCapability,
+    InputField, Keyword, LabelModel, MailboxId, MailboxRole, Protocol, ProviderKind, PushMode, RequiredCapability,
     ServerMailboxRef, ServerMessageRef, UtcTimestamp,
 };
 use vietmail_ports::{
@@ -33,6 +33,17 @@ const P: Protocol = Protocol::Imap;
 const BATCH: usize = 500;
 /// Most UIDs expanded from one server set.
 const MAX_EXPAND: usize = 1_000_000;
+/// Upper bound of the bodies requested by one `UID FETCH … BODY.PEEK[]` (by `RFC822.SIZE`),
+/// well under the framing's literal budget; a bigger message travels alone.
+const BODY_CHUNK_BYTES: u64 = 16 << 20;
+/// Most messages in one body request (keeps the command line short).
+const BODY_CHUNK_COUNT: usize = 200;
+/// A session unused for longer is checked with `NOOP` before reuse: servers, NATs and
+/// firewalls silently drop idle connections, and a dead one would otherwise cost a full
+/// network timeout and fail the sync pass.
+const STALE_AFTER: Duration = Duration::from_secs(60);
+/// How long the stale-connection `NOOP` may take before the session is replaced.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maps local mailbox ids to IMAP names and back (backed by the store at the composition root).
 pub trait MailboxDirectory: Send + Sync {
@@ -76,6 +87,16 @@ struct Session {
     list: Vec<ListEntry>,
     /// Asked once per session; empty where the server has no `NAMESPACE`.
     namespaces: Option<Namespaces>,
+    /// When the session last finished a command (stale-connection check).
+    last_used: tokio::time::Instant,
+    /// `EXISTS` of each mailbox (by name and UIDVALIDITY) after its last complete incremental
+    /// pass: when the new count equals it plus the new arrivals, nothing was expunged and the
+    /// full expunge scan (needed without QRESYNC, e.g. Gmail) can be skipped.
+    exists_after_sync: std::collections::HashMap<(String, u32), u32>,
+    /// Where the messages of the last synced batch live (mailbox, UID, `RFC822.SIZE`), so
+    /// `fetch_raw_many` downloads the new ones in bulk without locating each (Gmail would
+    /// otherwise `SELECT` All Mail and `SEARCH X-GM-MSGID` per message).
+    located: std::collections::HashMap<ServerMessageRef, (String, u32, u64)>,
 }
 
 /// A message located on the server.
@@ -105,21 +126,41 @@ impl ImapSmtpBackend {
         let mut client = ImapClient::connect(&self.cfg.imap, self.cfg.tls.clone(), self.cfg.timeout).await?;
         client.authenticate(&self.cfg.credentials, self.cfg.account).await?;
         let qresync = client.enable_qresync().await?;
-        Ok(Session { client, qresync, list: Vec::new(), namespaces: None })
+        Ok(Session {
+            client,
+            qresync,
+            list: Vec::new(),
+            namespaces: None,
+            last_used: tokio::time::Instant::now(),
+            exists_after_sync: std::collections::HashMap::new(),
+            located: std::collections::HashMap::new(),
+        })
     }
 
     /// Runs `f` on the shared session, reconnecting first if needed and dropping the session
-    /// after a transport failure.
+    /// after a transport failure. A session idle for [`STALE_AFTER`] is probed with `NOOP`
+    /// first and quietly replaced when the server no longer answers, so a connection dropped
+    /// while idle never fails the caller.
     async fn with<T, F>(&self, f: F) -> Result<T, ErrorCode>
     where
         F: for<'a> FnOnce(&'a Self, &'a mut Session) -> std::pin::Pin<Box<dyn Future<Output = Result<T, ErrorCode>> + Send + 'a>>,
     {
         let mut guard = self.session.lock().await;
+        if let Some(s) = guard.as_mut()
+            && s.last_used.elapsed() >= STALE_AFTER
+        {
+            let cmd = s.client.encoder().simple("NOOP");
+            // A silently dropped connection never answers: do not wait the full network timeout.
+            if !matches!(tokio::time::timeout(PROBE_TIMEOUT, s.client.ok(cmd)).await, Ok(Ok(_))) {
+                *guard = None;
+            }
+        }
         if guard.is_none() {
             *guard = Some(self.open().await?);
         }
         let Some(s) = guard.as_mut() else { return Err(ErrorCode::NetworkUnavailable) };
         let r = f(self, s).await;
+        s.last_used = tokio::time::Instant::now();
         if matches!(r, Err(ErrorCode::NetworkUnavailable | ErrorCode::ProtocolViolation { .. })) {
             *guard = None;
         }
@@ -264,7 +305,7 @@ impl ImapSmtpBackend {
         scope: (MailboxId, &str, u32),
         with_header: bool,
         changed_since: Option<(u64, bool)>,
-    ) -> Result<(Vec<RemoteMessage>, Vec<ServerMessageRef>), ErrorCode> {
+    ) -> Result<(Vec<(u32, RemoteMessage)>, Vec<ServerMessageRef>), ErrorCode> {
         if set.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -279,8 +320,8 @@ impl ImapSmtpBackend {
         for u in out.untagged {
             match u {
                 Untagged::Fetch(f) => {
-                    if let Some(m) = self.to_remote(&f, s, mailbox_id, name, uidvalidity) {
-                        msgs.push(m);
+                    if let (Some(uid), Some(m)) = (f.uid, self.to_remote(&f, s, mailbox_id, name, uidvalidity)) {
+                        msgs.push((uid, m));
                     }
                 }
                 Untagged::Vanished { uids, .. } => {
@@ -312,12 +353,50 @@ impl ImapSmtpBackend {
         Some(RemoteMessage {
             server,
             mailboxes,
-            keywords: f.flags.iter().flatten().filter_map(|fl| flag_to_keyword(fl)).collect(),
+            keywords: message_keywords(f),
             server_thread_id: f.gm_thrid.map(|t| t.to_string()),
             received_at: f.internal_date.unwrap_or(UtcTimestamp::from_millis(0)),
             size: f.size.unwrap_or(0),
             headers: f.body.as_ref().filter(|(sec, _)| *sec == Section::Header).map(|(_, b)| b.clone()),
         })
+    }
+
+    /// Remembers where the messages of a just-fetched batch live (see [`Session::located`]).
+    fn remember_located(s: &mut Session, name: &str, fetched: &[(u32, RemoteMessage)]) {
+        s.located = fetched.iter().map(|(uid, m)| (m.server.clone(), (name.to_owned(), *uid, m.size))).collect();
+    }
+
+    /// Downloads the messages of `wanted` found in [`Session::located`], a mailbox at a time,
+    /// in a few `UID FETCH … BODY.PEEK[]` requests bounded by [`body_chunks`].
+    async fn fetch_located(
+        s: &mut Session,
+        wanted: &[ServerMessageRef],
+    ) -> Result<std::collections::HashMap<ServerMessageRef, Vec<u8>>, ErrorCode> {
+        let mut by_box: std::collections::BTreeMap<String, Vec<(u32, u64, ServerMessageRef)>> = std::collections::BTreeMap::new();
+        for r in wanted {
+            if let Some((name, uid, size)) = s.located.get(r) {
+                by_box.entry(name.clone()).or_default().push((*uid, *size, r.clone()));
+            }
+        }
+        let mut bodies = std::collections::HashMap::new();
+        for (name, items) in by_box {
+            s.client.select(&name).await?;
+            let sizes: Vec<(u32, u64)> = items.iter().map(|(uid, size, _)| (*uid, *size)).collect();
+            let mut by_uid: std::collections::HashMap<u32, ServerMessageRef> =
+                items.into_iter().map(|(uid, _, r)| (uid, r)).collect();
+            for chunk in body_chunks(&sizes) {
+                let cmd = s.client.encoder().uid_fetch(&UidSet::from_uids(&chunk), "(UID BODY.PEEK[])", None, false);
+                let out = s.client.ok(cmd).await?;
+                for u in out.untagged {
+                    if let Untagged::Fetch(Fetch { uid: Some(uid), body: Some((Section::Full, raw)), .. }) = u
+                        && let Some(r) = by_uid.remove(&uid)
+                    {
+                        bodies.insert(r, raw);
+                    }
+                }
+            }
+        }
+        Ok(bodies)
     }
 
     async fn search_uids(s: &mut Session, criteria: &[SearchCriterion]) -> Result<Vec<u32>, ErrorCode> {
@@ -346,7 +425,9 @@ impl ImapSmtpBackend {
             MailboxSyncPlan::Full => {
                 let uids = Self::search_uids(s, &window).await?;
                 let (batch, more) = split_batch(&uids);
-                let (upserted, _) = self.fetch_meta(s, &UidSet::from_uids(batch), scope, true, None).await?;
+                let (fetched, _) = self.fetch_meta(s, &UidSet::from_uids(batch), scope, true, None).await?;
+                Self::remember_located(s, &name, &fetched);
+                let upserted = fetched.into_iter().map(|(_, m)| m).collect();
                 let cursor = match (more, batch.last()) {
                     (true, Some(last)) => SyncCursor::Imap {
                         uidvalidity,
@@ -369,7 +450,9 @@ impl ImapSmtpBackend {
                     .collect();
                 fresh.sort_unstable();
                 let (batch, more) = split_batch(&fresh);
-                let (mut upserted, _) = self.fetch_meta(s, &UidSet::from_uids(batch), scope, true, None).await?;
+                let (fetched, _) = self.fetch_meta(s, &UidSet::from_uids(batch), scope, true, None).await?;
+                Self::remember_located(s, &name, &fetched);
+                let mut upserted: Vec<RemoteMessage> = fetched.into_iter().map(|(_, m)| m).collect();
                 if more {
                     let last = batch.last().copied().unwrap_or(new_from);
                     let cursor = SyncCursor::Imap { uidvalidity, uid_next: last.saturating_add(1), highest_modseq: changed_since };
@@ -391,11 +474,16 @@ impl ImapSmtpBackend {
                         }
                     };
                     let (flags, vanished) = self.fetch_meta(s, &set, scope, false, since).await?;
-                    upserted.extend(flags);
+                    upserted.extend(flags.into_iter().map(|(_, m)| m));
                     destroyed = vanished;
-                    if !s.qresync {
+                    // Without QRESYNC, expunges show only in the full list of the mailbox. Skip
+                    // that scan when the count proves none happened: EXISTS = before + arrivals.
+                    let key = (name.clone(), uidvalidity);
+                    let arrivals = u32::try_from(fresh.len()).unwrap_or(u32::MAX);
+                    if !s.qresync && expunge_scan_needed(s.exists_after_sync.get(&key).copied(), arrivals, info.exists) {
                         present = Some(Self::present_refs(s, id, uidvalidity, gmail).await?);
                     }
+                    s.exists_after_sync.insert(key, info.exists);
                 }
                 ChangeSet { upserted, destroyed, cursor: info.cursor()?, has_more: false, present }
             }
@@ -617,6 +705,48 @@ impl MailBackend for ImapSmtpBackend {
         self.with(move |me, s| Box::pin(async move { me.sync_mailbox(s, &request, id).await })).await
     }
 
+    async fn initial_page(
+        &self,
+        request: &ChangesRequest,
+        remaining: Option<(SyncCursor, Vec<u32>)>,
+    ) -> Result<(ChangesOutcome, Option<(SyncCursor, Vec<u32>)>), ErrorCode> {
+        let SyncScope::Mailbox { id } = request.scope else {
+            return Err(ErrorCode::InvalidInput { field: InputField::Mailbox });
+        };
+        let window = request.window_start;
+        self.with(move |me, s| {
+            Box::pin(async move {
+                let name = me.name_of(id)?;
+                if s.list.is_empty() {
+                    Self::refresh_list(s).await?;
+                }
+                let info = s.client.select(&name).await?;
+                let validity = info.uidvalidity.ok_or(ErrorCode::ProtocolViolation { protocol: P })?;
+                let (cursor, mut uids) = match remaining {
+                    Some((cursor @ SyncCursor::Imap { uidvalidity, .. }, ids)) if uidvalidity == validity => (cursor, ids),
+                    Some(_) => return Ok((ChangesOutcome::ResyncRequired, None)),
+                    None => {
+                        let criteria: Vec<_> = window.map(SearchCriterion::After).into_iter().collect();
+                        (info.cursor()?, Self::search_uids(s, &criteria).await?)
+                    }
+                };
+                let page = newest_uids(&mut uids);
+                let (fetched, _) = me.fetch_meta(s, &UidSet::from_uids(&page), (id, &name, validity), true, None).await?;
+                Self::remember_located(s, &name, &fetched);
+                let next = (!uids.is_empty()).then(|| (cursor.clone(), uids));
+                let changes = ChangeSet {
+                    upserted: fetched.into_iter().map(|(_, m)| m).collect(),
+                    destroyed: Vec::new(),
+                    cursor,
+                    has_more: next.is_some(),
+                    present: None,
+                };
+                Ok((ChangesOutcome::Changes { changes }, next))
+            })
+        })
+        .await
+    }
+
     async fn fetch_raw(&self, message: &ServerMessageRef) -> Result<Vec<u8>, ErrorCode> {
         let message = message.clone();
         self.with(move |me, s| {
@@ -634,6 +764,25 @@ impl MailBackend for ImapSmtpBackend {
             })
         })
         .await
+    }
+
+    /// The messages of the batch just synced are downloaded in bulk from where it found them;
+    /// any other one is located and fetched alone. A transport failure fails them all at once
+    /// (they are left for on-demand download) instead of timing out once per message.
+    async fn fetch_raw_many(&self, messages: &[ServerMessageRef]) -> Vec<Result<Vec<u8>, ErrorCode>> {
+        let wanted = messages.to_vec();
+        let mut bodies = match self.with(move |_, s| Box::pin(async move { Self::fetch_located(s, &wanted).await })).await {
+            Ok(bodies) => bodies,
+            Err(e) => return messages.iter().map(|_| Err(e.clone())).collect(),
+        };
+        let mut out = Vec::with_capacity(messages.len());
+        for message in messages {
+            out.push(match bodies.remove(message) {
+                Some(raw) => Ok(raw),
+                None => self.fetch_raw(message).await,
+            });
+        }
+        out
     }
 
     async fn apply_op(&self, op: &RemoteOp) -> Result<OpOutcome, ErrorCode> {
@@ -665,6 +814,9 @@ impl MailBackend for ImapSmtpBackend {
         let query = query.clone();
         self.with(move |me, s| {
             Box::pin(async move {
+                if s.list.is_empty() && s.client.capabilities().gmail() {
+                    Self::refresh_list(s).await?;
+                }
                 let name = match &query.mailbox {
                     Some(m) => Self::imap_name(m)?.to_owned(),
                     None => "INBOX".to_owned(),
@@ -676,7 +828,9 @@ impl MailBackend for ImapSmtpBackend {
                 uids.reverse(); // newest first
                 let total = uids.len() as u64;
                 let slice: Vec<u32> = uids.into_iter().skip(page.offset).take(page.limit).collect();
-                let (mut hits, _) = me.fetch_meta(s, &UidSet::from_uids(&slice), (id, &name, uidvalidity), true, None).await?;
+                let (fetched, _) = me.fetch_meta(s, &UidSet::from_uids(&slice), (id, &name, uidvalidity), true, None).await?;
+                Self::remember_located(s, &name, &fetched);
+                let mut hits: Vec<RemoteMessage> = fetched.into_iter().map(|(_, m)| m).collect();
                 hits.sort_by_key(|m| std::cmp::Reverse(m.received_at));
                 Ok(SearchPage { hits, total: Some(total) })
             })
@@ -837,23 +991,27 @@ impl MailBackend for ImapSmtpBackend {
 
     async fn wait_for_change(&self, timeout: Duration) -> Result<PushSignal, ErrorCode> {
         let mut guard = self.idle.lock().await;
-        if guard.is_none() {
-            let mut s = self.open().await?;
-            s.client.select("INBOX").await?;
+        // A local kick can cancel this future mid-IDLE. Only cache a session again once
+        // the server has acknowledged DONE, so a cancelled command cannot poison reuse.
+        let fresh = guard.is_none();
+        let mut s = match guard.take() {
+            Some(s) => s,
+            None => self.open().await?,
+        };
+        if !s.client.capabilities().has("IDLE") {
             *guard = Some(s);
+            tokio::time::sleep(timeout).await;
+            return Ok(PushSignal::Idle);
         }
-        let Some(s) = guard.as_mut() else { return Err(ErrorCode::NetworkUnavailable) };
-        match s.client.idle(timeout).await {
-            Err(ErrorCode::CapabilityMissing { .. }) => {
-                tokio::time::sleep(timeout).await;
-                Ok(PushSignal::Idle)
-            }
-            Err(e) => {
-                *guard = None;
-                Err(e)
-            }
-            ok => ok,
-        }
+        let signal = if fresh {
+            s.client.select("INBOX").await?;
+            // Catch up on changes between the last sync and this new subscription.
+            PushSignal::Changed
+        } else {
+            s.client.idle(timeout).await?
+        };
+        *guard = Some(s);
+        Ok(signal)
     }
 }
 
@@ -861,8 +1019,56 @@ fn search_ids(untagged: &[Untagged]) -> Vec<u32> {
     untagged.iter().filter_map(|u| if let Untagged::Search { ids, .. } = u { Some(ids.clone()) } else { None }).flatten().collect()
 }
 
+/// Whether a mailbox must be listed in full to find expunged messages (no QRESYNC): unless
+/// its `EXISTS` is exactly the count after the last complete pass plus the new arrivals, which
+/// proves nothing was removed in between (any expunge lowers it).
+fn expunge_scan_needed(exists_before: Option<u32>, arrivals: u32, exists_now: u32) -> bool {
+    exists_before.and_then(|before| before.checked_add(arrivals)) != Some(exists_now)
+}
+
+/// Groups `(uid, size)` into body requests of at most [`BODY_CHUNK_BYTES`] and
+/// [`BODY_CHUNK_COUNT`] each (a single message is never split).
+fn body_chunks(wanted: &[(u32, u64)]) -> Vec<Vec<u32>> {
+    let mut chunks: Vec<Vec<u32>> = Vec::new();
+    let mut bytes = 0u64;
+    for &(uid, size) in wanted {
+        let full = chunks.last().is_none_or(|c| c.len() >= BODY_CHUNK_COUNT || bytes.saturating_add(size) > BODY_CHUNK_BYTES);
+        if full {
+            chunks.push(Vec::new());
+            bytes = 0;
+        }
+        if let Some(chunk) = chunks.last_mut() {
+            chunk.push(uid);
+        }
+        bytes = bytes.saturating_add(size);
+    }
+    chunks
+}
+
+fn newest_uids(uids: &mut Vec<u32>) -> Vec<u32> {
+    uids.split_off(uids.len().saturating_sub(50))
+}
+
 fn split_batch(uids: &[u32]) -> (&[u32], bool) {
     if uids.len() > BATCH { (uids.get(..BATCH).unwrap_or(uids), true) } else { (uids, false) }
+}
+
+fn message_keywords(f: &Fetch) -> Vec<Keyword> {
+    let mut keywords: Vec<_> = f.flags.iter().flatten().filter_map(|fl| flag_to_keyword(fl)).collect();
+    // Gmail system labels carry state independently of IMAP FLAGS. A custom label
+    // named "Important" (without the backslash) is just a folder.
+    for label in f.gm_labels.iter().flatten() {
+        let name = match label.to_ascii_lowercase().as_str() {
+            "\\important" => Keyword::IMPORTANT,
+            "\\starred" => Keyword::FLAGGED,
+            "\\spam" => Keyword::JUNK,
+            _ => continue,
+        };
+        if !keywords.iter().any(|k| k.as_str() == name) && let Ok(k) = Keyword::new(name) {
+            keywords.push(k);
+        }
+    }
+    keywords
 }
 
 /// Gmail label → mailbox name (`\Inbox` → `INBOX`, system labels via SPECIAL-USE).
@@ -901,6 +1107,29 @@ mod tests {
         ListEntry { attributes: attrs.iter().map(|a| (*a).to_owned()).collect(), delimiter: Some('/'), name: name.into() }
     }
 
+    #[test]
+    fn expunge_scan_is_skipped_only_when_the_count_proves_nothing_left() {
+        assert!(expunge_scan_needed(None, 0, 10), "first pass of a session: no baseline");
+        assert!(!expunge_scan_needed(Some(10), 0, 10), "nothing changed");
+        assert!(!expunge_scan_needed(Some(10), 2, 12), "only arrivals");
+        assert!(expunge_scan_needed(Some(10), 2, 11), "an arrival and an expunge");
+        assert!(expunge_scan_needed(Some(10), 0, 9), "an expunge");
+        assert!(expunge_scan_needed(Some(u32::MAX), 1, 0), "overflow never skips");
+    }
+
+    #[test]
+    fn body_requests_are_bounded_by_bytes_and_count() {
+        assert!(body_chunks(&[]).is_empty());
+        let mb = 1 << 20;
+        // 6 + 6 MiB fit together; the third 6 MiB would pass 16 MiB.
+        assert_eq!(body_chunks(&[(1, 6 * mb), (2, 6 * mb), (3, 6 * mb)]), vec![vec![1, 2], vec![3]]);
+        // A message bigger than a chunk travels alone.
+        assert_eq!(body_chunks(&[(1, 10), (2, 20 * mb), (3, 10)]), vec![vec![1], vec![2], vec![3]]);
+        let many: Vec<(u32, u64)> = (1..=450).map(|uid| (uid, 100)).collect();
+        let sizes: Vec<usize> = body_chunks(&many).iter().map(Vec::len).collect();
+        assert_eq!(sizes, vec![BODY_CHUNK_COUNT, BODY_CHUNK_COUNT, 50]);
+    }
+
     /// email-messaging › Gmail: move = change source/destination labels.
     #[test]
     fn gmail_labels_map_to_mailboxes_both_ways() {
@@ -912,6 +1141,27 @@ mod tests {
         assert_eq!(mailbox_to_gmail_label("INBOX", &list), "\\Inbox");
         assert_eq!(mailbox_to_gmail_label("[Gmail]/Spam", &list), "\\Spam");
         assert_eq!(mailbox_to_gmail_label("Đọc sau", &list), "Đọc sau");
+    }
+
+    #[test]
+    fn gmail_importance_is_independent_of_stars_and_custom_labels() {
+        let mut f = Fetch {
+            gm_labels: Some(vec!["\\IMPORTANT".into(), "Starred".into()]),
+            ..Fetch::default()
+        };
+        assert_eq!(message_keywords(&f), [Keyword::new(Keyword::IMPORTANT).unwrap()]);
+        f.flags = Some(vec!["\\Flagged".into()]);
+        f.gm_labels = Some(vec!["Important".into(), "\\Starred".into(), "\\Spam".into()]);
+        let keys = message_keywords(&f);
+        assert_eq!(keys.iter().map(Keyword::as_str).collect::<Vec<_>>(), [Keyword::FLAGGED, Keyword::JUNK]);
+    }
+
+    #[test]
+    fn initial_pages_take_the_newest_uids_without_skipping_gaps() {
+        let mut ids: Vec<_> = (1..=105).step_by(2).collect();
+        assert_eq!(newest_uids(&mut ids), (7..=105).step_by(2).collect::<Vec<_>>());
+        assert_eq!(newest_uids(&mut ids), [1, 3, 5]);
+        assert!(ids.is_empty());
     }
 
     #[test]

@@ -44,7 +44,7 @@ use vietmail_storage::FileMailStore;
 
 pub use oauth::{
     GOOGLE_CLIENT_ID_VAR, GOOGLE_CLIENT_SECRET_VAR, GOOGLE_OAUTH_FILE, GmailServers, GoogleOAuthConfig,
-    NewOAuthAccount, import_google_oauth_file,
+    NewOAuthAccount, OAuthAttempt, import_google_oauth_file,
 };
 pub use calendar_bridge::{CALENDAR_BRIDGE_FILE, CalendarBridgeConfig, CalendarTarget, FileCalendarBridge};
 pub use spell_checker::{ProcessSpellChecker, SPELL_CHECKER_FILE};
@@ -109,6 +109,7 @@ pub struct NewAccount {
 /// The running engine with its accounts connected.
 pub struct Host {
     engine: EngineFacade,
+    ai: Arc<HttpAiProvider>,
     calendar: Option<Arc<calendar_bridge::CalendarIntegration>>,
     store: Arc<FileMailStore>,
     secrets: Arc<dyn SecretStore>,
@@ -142,6 +143,32 @@ impl Host {
     /// # Errors
     /// Storage errors (another process holds the store) or unreadable adapter or server configuration.
     pub async fn open_without_feco(options: HostOptions) -> Result<Self, ErrorCode> {
+        let ai = HttpAiProvider::new(&options.trust, AI_TIMEOUT)?;
+        Self::open_with_provider(options, Arc::new(ai)).await
+    }
+
+    /// Desktop permits only the built-in cloud services. Launcher sign-in stays deferred.
+    ///
+    /// # Errors
+    /// Storage errors or unreadable adapter or server configuration.
+    pub async fn open_preview(options: HostOptions) -> Result<Self, ErrorCode> {
+        let http = HttpClient::new(&options.trust, NETWORK_TIMEOUT)?;
+        let gemini = (|| {
+            vietmail_net::ai::GeminiClient::new(
+                http,
+                &std::env::var("VIETMAIL_GEMINI_CLIENT_ID").ok()?,
+                &std::env::var("VIETMAIL_GEMINI_CLIENT_SECRET").ok()?,
+                std::env::var("VIETMAIL_GEMINI_PROJECT").ok()?,
+            )
+        })();
+        let ai = HttpAiProvider::new(&options.trust, AI_TIMEOUT)?.desktop(gemini);
+        Self::open_with_provider(options, Arc::new(ai)).await
+    }
+
+    async fn open_with_provider(
+        options: HostOptions,
+        ai: Arc<HttpAiProvider>,
+    ) -> Result<Self, ErrorCode> {
         let HostOptions { data_dir, secrets, crypto, trust, background } = options;
         let store = Arc::new(FileMailStore::open(&data_dir)?);
         let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
@@ -200,16 +227,14 @@ impl Host {
                 suite_launcher: Some(suite_launcher),
                 attachment_writer,
                 attachment_text: Some(Arc::new(vietmail_attachment_text::Extractor)),
-                // BYOK cloud providers over the OS trust store, local models on loopback only;
-                // each account picks its provider (`Command::ConfigureAi`).
-                ai: Some(Arc::new(HttpAiProvider::new(&trust, AI_TIMEOUT)?)),
+                ai: Some(ai.clone()),
                 speech,
             },
             EngineConfig { background, attachment_open_dir: Some(open_dir), ..EngineConfig::default() },
         )?;
         engine.start().await?;
         let mut host = Self {
-            engine, calendar, store, secrets, clock, trust, data_dir, attach_errors: Vec::new(),
+            engine, ai, calendar, store, secrets, clock, trust, data_dir, attach_errors: Vec::new(),
             feco_session: tokio::sync::OnceCell::new(),
             account_changes: tokio::sync::Mutex::new(()),
             oauth_vault_changes: Arc::default(),
@@ -231,6 +256,15 @@ impl Host {
     #[must_use]
     pub const fn engine(&self) -> &EngineFacade {
         &self.engine
+    }
+
+    /// Seeds into this host's own store (the desktop's "Xem thử" sample mailbox, chosen after the
+    /// window opened). A seeded account has no server entry: it is listed at once and stays
+    /// offline.
+    #[cfg(feature = "seed")]
+    #[must_use]
+    pub fn seed(&self) -> seed::Seed {
+        seed::Seed::shared(Arc::clone(&self.store))
     }
 
     /// Opens the linked event or the VietCalendar application when an event ID is unavailable.

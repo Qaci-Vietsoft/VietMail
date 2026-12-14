@@ -23,6 +23,7 @@ fn keyword(k: &str) -> Result<Keyword, ErrorCode> {
 
 /// What the engine works out about a message while it is read.
 pub(crate) struct Assessment {
+    pub suspicious: bool,
     pub warnings: Vec<PhishingWarning>,
     pub auth_warnings: Vec<AuthWarning>,
     pub unsubscribe: Option<UnsubscribeOption>,
@@ -85,19 +86,56 @@ impl Core {
         Ok(CommandResult::Done)
     }
 
-    /// The account's policy as stored (empty organisation list = the account's own domain).
+    /// The opposite of [`Self::cmd_report`] for spam: the message is good mail, back in Inbox.
+    pub(crate) fn cmd_not_junk(&self, account: AccountId, message: MessageId) -> Result<CommandResult, ErrorCode> {
+        let rec = self.record(account)?;
+        let msg = self.message(account, message)?;
+        let current: Vec<MailboxId> = msg.mailboxes.iter().copied().collect();
+        self.require(&rec, &current, |r| r.may_set_keywords)?;
+        let (junk_kw, notjunk_kw) = (keyword(Keyword::JUNK)?, keyword(Keyword::NOTJUNK)?);
+        let mut ops = vec![PendingOpKind::SetKeyword { message, keyword: notjunk_kw }];
+        if msg.keywords.contains(&junk_kw) {
+            ops.push(PendingOpKind::UnsetKeyword { message, keyword: junk_kw });
+        }
+        let junk = self.mailbox_by_role(account, MailboxRole::Junk)?;
+        if msg.mailboxes.contains(&junk.id) {
+            let inbox = self.mailbox_by_role(account, MailboxRole::Inbox)?;
+            self.require(&rec, &[junk.id], |r| r.may_remove_items)?;
+            self.require(&rec, &[inbox.id], |r| r.may_add_items)?;
+            ops.push(PendingOpKind::PatchMailboxes { message, add: vec![inbox.id], remove: vec![junk.id] });
+        }
+        self.queue(account, msg, ops)?;
+        Ok(CommandResult::Done)
+    }
+
+    /// The account's policy before applying any defaults.
     fn stored_policy(&self, account: AccountId) -> Result<SecurityPolicy, ErrorCode> {
         Ok(self.setting(account, SECURITY_POLICY)?.unwrap_or_default())
     }
 
-    /// The policy in force, defaults filled in.
-    pub(crate) fn security_policy(&self, account: AccountId) -> Result<SecurityPolicy, ErrorCode> {
-        let mut policy = self.stored_policy(account)?;
-        if policy.organization_domains.is_empty() {
-            let own = self.record(account)?.address;
-            policy.organization_domains.extend(own.domain());
+    /// Personal Gmail has no implicit organisation for sender labels.
+    pub(crate) fn sender_policy(&self, account: AccountId) -> Result<SecurityPolicy, ErrorCode> {
+        let (mut policy, personal) = self.resolved_policy(account)?;
+        if personal {
+            policy.organization_domains.clear();
         }
         Ok(policy)
+    }
+
+    /// Calendar, forwarding and vacation retain the account-domain default.
+    pub(crate) fn security_policy(&self, account: AccountId) -> Result<SecurityPolicy, ErrorCode> {
+        Ok(self.resolved_policy(account)?.0)
+    }
+
+    /// The effective policy and whether its domain is a personal Gmail default.
+    fn resolved_policy(&self, account: AccountId) -> Result<(SecurityPolicy, bool), ErrorCode> {
+        let mut policy = self.stored_policy(account)?;
+        if policy.organization_domains.is_empty() && let Some(domain) = self.record(account)?.address.domain() {
+            let personal = matches!(domain.as_str(), "gmail.com" | "googlemail.com");
+            policy.organization_domains.push(domain);
+            return Ok((policy, personal));
+        }
+        Ok((policy, false))
     }
 
     pub(crate) fn cmd_set_security_policy(&self, account: AccountId, policy: SecurityPolicy) -> Result<CommandResult, ErrorCode> {
@@ -127,14 +165,14 @@ impl Core {
         raw: &[u8],
         blocks: &[vietmail_core_types::DisplayBlock],
     ) -> Result<Assessment, ErrorCode> {
-        let policy = self.security_policy(account)?;
+        let (policy, personal) = self.resolved_policy(account)?;
         let org = OrganizationDomains::new(&policy.organization_domains);
         // Look-alikes of the organisation's own domains are the ones worth catching first.
         let mut known = KnownCorrespondents::new();
         for d in org.as_slice() {
             known.add_domain(d);
         }
-        let warnings = record.from.first().map(|from| analyze_message(from, blocks, &org, &known)).unwrap_or_default();
+        let mut warnings = record.from.first().map(|from| analyze_message(from, blocks, &org, &known)).unwrap_or_default();
         let auth_warnings = match &policy.authserv_id {
             Some(id) => {
                 let headers = vietmail_mime_codec::header_values(raw, "Authentication-Results");
@@ -144,7 +182,12 @@ impl Core {
             None => Vec::new(),
         };
         let unsubscribe = self.unsubscribe_option(account, record, raw, &auth_warnings)?.ok();
-        Ok(Assessment { warnings, auth_warnings, unsubscribe })
+        // Invitation approval still sees the original findings, even when a label is hidden.
+        let suspicious = !warnings.is_empty() || !auth_warnings.is_empty();
+        if personal {
+            warnings.retain(|w| !matches!(w, PhishingWarning::ExternalSender { .. }));
+        }
+        Ok(Assessment { suspicious, warnings, auth_warnings, unsubscribe })
     }
 
     /// The unsubscribe option of a message, or why there is none.

@@ -13,10 +13,10 @@ use vietmail_core_types::{
 use vietmail_model::{ClientMessage, Rule, run_client_rules};
 use vietmail_ports::{
     ChangeSet, ChangesOutcome, ChangesRequest, MailBackend, MailboxRecord, MessageRecord, PendingOp, PendingOpKind,
-    RemoteMailbox, StoreMutation, SyncScope,
+    Page, RemoteMailbox, RemoteMessage, SearchCriterion, ServerSearch, StoreMutation, SyncScope,
 };
 
-use crate::api::{Conflict, DomainEvent, SyncReport};
+use crate::api::{CommandResult, Conflict, DomainEvent, SyncReport};
 use crate::core::{Core, put_setting};
 use crate::messages::{apply_local, attach_body, enqueue, op_message, rebase, record_from_remote};
 
@@ -27,6 +27,16 @@ pub(crate) const RULES: &str = "rules";
 /// A scope asking for more than this many resyncs in one pass is left for the next pass.
 const MAX_RESYNCS: u32 = 2;
 const DAY_MS: i64 = 86_400_000;
+
+/// How much of an account one sync pass covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SyncDepth {
+    /// Mailbox tree, every mailbox, pending operations, server-forwarding audit.
+    Full,
+    /// Only the Inbox plus pending operations: the quick pass after a server push (IMAP IDLE
+    /// watches the Inbox) or a local change, so new mail shows without walking every folder.
+    Inbox,
+}
 
 /// Per-pass bookkeeping of one scope.
 #[derive(Default)]
@@ -42,15 +52,22 @@ struct ScopePass {
 impl Core {
     /// One full sync pass. Errors of this account never affect another account.
     pub(crate) async fn sync_account(&self, account: AccountId) -> Result<SyncReport, ErrorCode> {
+        self.sync_account_at(account, SyncDepth::Full).await
+    }
+
+    /// One sync pass of `depth`.
+    pub(crate) async fn sync_account_at(&self, account: AccountId, depth: SyncDepth) -> Result<SyncReport, ErrorCode> {
         // Local work, done even when the server is out of reach.
         let _ = self.wake_snoozed(account);
         let result = async {
             let backend = self.backend(account)?;
             let lock = self.sync_lock(account)?;
             let _one_at_a_time = lock.lock().await;
-            let report = self.sync_pass(account, backend.as_ref()).await?;
-            // A failed audit never fails the sync; it is tried again next time.
-            let _ = self.audit_server_forwarding(account, backend.as_ref()).await;
+            let report = self.sync_pass(account, backend.as_ref(), depth).await?;
+            if depth == SyncDepth::Full {
+                // A failed audit never fails the sync; it is tried again next time.
+                let _ = self.audit_server_forwarding(account, backend.as_ref()).await;
+            }
             Ok(report)
         }
         .await;
@@ -64,13 +81,13 @@ impl Core {
         result
     }
 
-    async fn sync_pass(&self, account: AccountId, backend: &dyn MailBackend) -> Result<SyncReport, ErrorCode> {
+    async fn sync_pass(&self, account: AccountId, backend: &dyn MailBackend, depth: SyncDepth) -> Result<SyncReport, ErrorCode> {
         let rec = self.record(account)?;
-        if self.sync_mailboxes(account, backend).await? {
+        if depth == SyncDepth::Full && self.sync_mailboxes(account, backend).await? {
             self.emit(DomainEvent::MailboxesChanged { account });
         }
         let mut report = SyncReport::default();
-        for scope in self.scopes(&rec)? {
+        for scope in self.scopes(&rec, depth)? {
             let pass = self.pull_scope(&rec, backend, scope).await?;
             report.new_messages += pass.report.new_messages;
             report.updated_messages += pass.report.updated_messages;
@@ -89,12 +106,19 @@ impl Core {
         Ok(report)
     }
 
-    /// JMAP syncs the whole account at once; IMAP one mailbox at a time.
-    fn scopes(&self, rec: &AccountRecord) -> Result<Vec<SyncScope>, ErrorCode> {
+    /// JMAP syncs the whole account at once; IMAP one mailbox at a time, only the Inbox on a
+    /// quick pass (every mailbox while no server Inbox is known yet).
+    fn scopes(&self, rec: &AccountRecord, depth: SyncDepth) -> Result<Vec<SyncScope>, ErrorCode> {
         if rec.provider == ProviderKind::Stalwart || rec.shared.is_some() {
             return Ok(vec![SyncScope::Account]);
         }
-        Ok(self.mailboxes(rec.id)?.into_iter().filter(|m| m.server.is_some()).map(|m| SyncScope::Mailbox { id: m.id }).collect())
+        let mut remote: Vec<MailboxRecord> = self.mailboxes(rec.id)?.into_iter().filter(|m| m.server.is_some()).collect();
+        remote.sort_by_key(|m| m.role != Some(MailboxRole::Inbox));
+        let inbox = remote.iter().find(|m| m.role == Some(MailboxRole::Inbox)).map(|m| m.id);
+        Ok(match (depth, inbox) {
+            (SyncDepth::Inbox, Some(id)) => vec![SyncScope::Mailbox { id }],
+            _ => remote.into_iter().map(|m| SyncScope::Mailbox { id: m.id }).collect(),
+        })
     }
 
     /// Mirrors the server's mailbox tree; returns whether anything changed.
@@ -172,6 +196,71 @@ impl Core {
         Ok(changed)
     }
 
+    pub(crate) async fn load_older(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+        page_size: usize,
+    ) -> Result<CommandResult, ErrorCode> {
+        let lock = self.sync_lock(account)?;
+        let _guard = lock.lock().await;
+        let rec = self.record(account)?;
+        let backend = self.backend(account)?;
+        let server = self.mailbox(account, mailbox)?.server.ok_or(ErrorCode::InvalidInput {
+            field: vietmail_core_types::InputField::Mailbox,
+        })?;
+        // An isolated search hit or a message from another Gmail label is not a
+        // contiguous history boundary. Walk back from the window, skipping known IDs.
+        // BEFORE uses whole calendar days on IMAP. Overlap the boundary for time zones.
+        let start = self.now().saturating_add_millis(-i64::from(rec.sync_window_days) * DAY_MS);
+        let query = ServerSearch {
+            criteria: vec![SearchCriterion::Before(start.saturating_add_millis(2 * DAY_MS))],
+            mailbox: Some(server),
+        };
+        let limit = page_size.clamp(1, 200);
+        let mut page = Page { offset: 0, limit: (limit + 1).max(50) };
+        let mut hits = Vec::new();
+        let mut seen = HashSet::new();
+        let scope = SyncScope::Mailbox { id: mailbox };
+        let cursor = self.blocking(|| self.store.sync_cursor(account, &scope))?;
+        while hits.len() <= limit {
+            let result = backend.search(&query, page).await?;
+            if result.hits.is_empty() {
+                break;
+            }
+            page.offset += result.hits.len();
+            for hit in result.hits {
+                // Never bind a recycled UID to an old mapping. Normal sync must reset it first.
+                if let (
+                    Some(vietmail_ports::SyncCursor::Imap { uidvalidity, .. }),
+                    ServerMessageRef::Imap { uidvalidity: current, .. },
+                ) = (&cursor, &hit.server)
+                    && current != uidvalidity
+                {
+                    return Err(ErrorCode::ProtocolViolation { protocol: vietmail_core_types::Protocol::Imap });
+                }
+                if hit.received_at < start && seen.insert(hit.server.clone())
+                    && self.blocking(|| self.store.resolve_server_ref(account, &hit.server))?.is_none()
+                {
+                    hits.push(hit);
+                    if hits.len() > limit {
+                        break;
+                    }
+                }
+            }
+            if result.total.is_some_and(|total| page.offset as u64 >= total) {
+                break;
+            }
+        }
+        let more_on_server = hits.len() > limit;
+        hits.truncate(limit);
+        let mut pass = ScopePass::default();
+        if !hits.is_empty() {
+            self.apply_changes(&rec, backend.as_ref(), &scope, &hits, None, None, &mut pass).await?;
+        }
+        Ok(CommandResult::OlderLoaded { loaded: pass.report.new_messages as usize, more_on_server })
+    }
+
     async fn pull_scope(&self, rec: &AccountRecord, backend: &dyn MailBackend, scope: SyncScope) -> Result<ScopePass, ErrorCode> {
         let account = rec.id;
         let window_start =
@@ -181,10 +270,18 @@ impl Core {
             ..ScopePass::default()
         };
         let mut resyncs = 0;
+        let mut remaining = None;
         loop {
             let since = self.blocking(|| self.store.sync_cursor(account, &scope))?;
             let request = ChangesRequest { scope: scope.clone(), since, window_start: Some(window_start) };
-            match backend.fetch_changes(&request).await? {
+            let outcome = if request.since.is_none() && matches!(scope, SyncScope::Mailbox { .. }) {
+                let (outcome, next) = backend.initial_page(&request, remaining.take()).await?;
+                remaining = next;
+                outcome
+            } else {
+                backend.fetch_changes(&request).await?
+            };
+            match outcome {
                 ChangesOutcome::ResyncRequired => {
                     resyncs += 1;
                     if resyncs > MAX_RESYNCS {
@@ -203,8 +300,18 @@ impl Core {
                     pass.full = true;
                     pass.seen.clear();
                 }
-                ChangesOutcome::Changes { changes } => {
-                    self.apply_changes(rec, backend, &scope, &changes, window_start, &mut pass).await?;
+                ChangesOutcome::Changes { mut changes } => {
+                    if pass.full {
+                        changes.upserted.sort_by_key(|m| std::cmp::Reverse(m.received_at));
+                    }
+                    let mut messages = changes.upserted.as_slice();
+                    while pass.full && messages.len() > 50 {
+                        let (batch, rest) = messages.split_at(50);
+                        self.apply_changes(rec, backend, &scope, batch, None, Some(window_start), &mut pass).await?;
+                        messages = rest;
+                    }
+                    let finish = remaining.is_none().then_some(&changes);
+                    self.apply_changes(rec, backend, &scope, messages, finish, Some(window_start), &mut pass).await?;
                     if !changes.has_more {
                         if pass.full {
                             self.prune_unseen(account, &scope, window_start, &mut pass)?;
@@ -216,17 +323,19 @@ impl Core {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     async fn apply_changes(
         &self,
         rec: &AccountRecord,
         backend: &dyn MailBackend,
         scope: &SyncScope,
-        changes: &ChangeSet,
-        window_start: UtcTimestamp,
+        upserted: &[RemoteMessage],
+        finish: Option<&ChangeSet>,
+        window: Option<UtcTimestamp>,
         pass: &mut ScopePass,
     ) -> Result<(), ErrorCode> {
         let account = rec.id;
+        let window_start = window.unwrap_or(UtcTimestamp::from_millis(i64::MIN));
         let mailboxes = self.mailboxes(account)?;
         let by_ref: HashMap<&ServerMailboxRef, MailboxId> =
             mailboxes.iter().filter_map(|m| m.server.as_ref().map(|s| (s, m.id))).collect();
@@ -240,7 +349,22 @@ impl Core {
         let mut staged: HashMap<MessageId, MessageRecord> = HashMap::new();
         let mut staged_refs: HashMap<ServerMessageRef, MessageId> = HashMap::new();
 
-        for remote in &changes.upserted {
+        // The new messages kept offline, downloaded in one request the backend can batch
+        // (instead of a round trip per message); messages already stored are not fetched.
+        let mut wanted: Vec<ServerMessageRef> = Vec::new();
+        for remote in upserted.iter().filter(|r| r.received_at >= window_start) {
+            if !wanted.contains(&remote.server) && self.blocking(|| self.store.resolve_server_ref(account, &remote.server))?.is_none() {
+                wanted.push(remote.server.clone());
+            }
+        }
+        let mut bodies: HashMap<ServerMessageRef, Result<Vec<u8>, ErrorCode>> = if wanted.is_empty() {
+            HashMap::new()
+        } else {
+            let fetched = backend.fetch_raw_many(&wanted).await;
+            wanted.into_iter().zip(fetched).collect()
+        };
+
+        for remote in upserted {
             let scope_box = match scope {
                 SyncScope::Mailbox { id } => Some(*id),
                 SyncScope::Account => None,
@@ -249,7 +373,8 @@ impl Core {
                 (ServerMessageRef::Imap { .. }, Some(id)) => BTreeSet::from([id]),
                 _ => remote.mailboxes.iter().filter_map(|r| by_ref.get(r).copied()).collect(),
             };
-            if boxes.is_empty()
+            // Gmail omits some implicit labels (notably All Mail) from X-GM-LABELS.
+            if (boxes.is_empty() || (window.is_none() && matches!(remote.server, ServerMessageRef::Gmail { .. })))
                 && let Some(id) = scope_box
             {
                 boxes.insert(id);
@@ -270,6 +395,12 @@ impl Core {
                 None => None,
             };
             let is_new = existing.is_none();
+            if is_new && remote.headers.is_none() && remote.received_at < window_start {
+                // A flag change of a message older than the window that was never kept here
+                // (IMAP CONDSTORE reports it without a header): no body will be downloaded
+                // either, so it would only show as a blank "new" message.
+                continue;
+            }
             let mut record = match existing {
                 Some(mut r) => {
                     r.keywords = remote.keywords.iter().cloned().collect();
@@ -282,7 +413,11 @@ impl Core {
                     let mut r = record_from_remote(remote, boxes);
                     if remote.received_at >= window_start {
                         // Within the sync window: the full message is kept offline.
-                        match backend.fetch_raw(&remote.server).await {
+                        let raw = match bodies.remove(&remote.server) {
+                            Some(downloaded) => downloaded,
+                            None => backend.fetch_raw(&remote.server).await,
+                        };
+                        match raw {
                             Ok(raw) => attach_body(self, account, &mut r, &raw)?,
                             Err(e) if crate::core::is_auth(&e) => return Err(e),
                             // Left for on-demand download.
@@ -297,7 +432,7 @@ impl Core {
 
             // Client-side rules on new Inbox mail past the high-water mark.
             let mut rule_ops = Vec::new();
-            if is_new
+            if is_new && window.is_some()
                 && let Some(inbox) = inbox
                 && record.mailboxes.contains(&inbox)
             {
@@ -335,6 +470,18 @@ impl Core {
             staged.insert(record.id, record);
         }
 
+        // First sync: everything already there is "old" for the rules.
+        let newest_inbox = newest_inbox.or_else(|| high_water.is_none().then(|| self.now()));
+        if window.is_some() && newest_inbox != high_water
+            && let Some(hw) = newest_inbox
+        {
+            txn.push(put_setting(RULES_HIGH_WATER.into(), &hw, Vec::new())?);
+        }
+
+        // History and intermediate batches never advance the durable cursor.
+        let Some(changes) = finish else {
+            return self.commit(account, txn);
+        };
         for gone in &changes.destroyed {
             if let Some(id) = self.blocking(|| self.store.resolve_server_ref(account, gone))? {
                 self.remove_or_conflict(account, id, gone, &pending, &mut txn, pass)?;
@@ -344,6 +491,12 @@ impl Core {
         // IMAP without QRESYNC: whatever is mapped in this mailbox but no longer listed is gone.
         if let (Some(present), SyncScope::Mailbox { id: scope_id }) = (&changes.present, scope) {
             let present: HashSet<&ServerMessageRef> = present.iter().collect();
+            // A Gmail draft may still have only its APPENDUID in the store. Its global
+            // id was adopted above and will be committed together with this scan.
+            let adopted: HashSet<MessageId> = staged_refs
+                .iter()
+                .filter_map(|(server, id)| present.contains(server).then_some(*id))
+                .collect();
             // A local move/label change the server has not seen yet (it is still queued) is
             // not a disappearance. Draft edits go through the conflict check below instead.
             let changing: HashSet<MessageId> = pending
@@ -352,7 +505,7 @@ impl Core {
                 .map(|op| op_message(&op.kind))
                 .collect();
             for msg in self.messages_in(account, *scope_id)? {
-                if changing.contains(&msg.id) {
+                if changing.contains(&msg.id) || adopted.contains(&msg.id) {
                     continue;
                 }
                 let refs = self.blocking(|| self.store.server_refs(account, msg.id))?;
@@ -381,13 +534,6 @@ impl Core {
         }
 
         txn.push(StoreMutation::SetSyncCursor { scope: scope.clone(), cursor: changes.cursor.clone() });
-        // First sync: everything already there is "old" for the rules.
-        let newest_inbox = newest_inbox.or_else(|| high_water.is_none().then(|| self.now()));
-        if newest_inbox != high_water
-            && let Some(hw) = newest_inbox
-        {
-            txn.push(put_setting(RULES_HIGH_WATER.into(), &hw, Vec::new())?);
-        }
         self.commit(account, txn)?;
         Ok(())
     }

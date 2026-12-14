@@ -235,8 +235,27 @@ pub trait MailBackend: Send + Sync {
     async fn capabilities(&self) -> Result<AccountCapabilities, ErrorCode>;
     async fn list_mailboxes(&self) -> Result<Vec<RemoteMailbox>, ErrorCode>;
     async fn fetch_changes(&self, request: &ChangesRequest) -> Result<ChangesOutcome, ErrorCode>;
+    /// Initial IMAP listing, newest UIDs first. Carry the SELECT snapshot and remaining
+    /// UIDs in memory only. A caller must defer saving the cursor until the last page.
+    async fn initial_page(
+        &self,
+        request: &ChangesRequest,
+        _remaining: Option<(SyncCursor, Vec<u32>)>,
+    ) -> Result<(ChangesOutcome, Option<(SyncCursor, Vec<u32>)>), ErrorCode> {
+        Ok((self.fetch_changes(request).await?, None))
+    }
     /// The full RFC 5322 bytes of one message.
     async fn fetch_raw(&self, message: &ServerMessageRef) -> Result<Vec<u8>, ErrorCode>;
+    /// The full bytes of several messages, one result per message in order (sync downloads
+    /// the new messages of a batch at once). Backends that can batch the download override
+    /// this; the default asks [`Self::fetch_raw`] one message at a time.
+    async fn fetch_raw_many(&self, messages: &[ServerMessageRef]) -> Vec<Result<Vec<u8>, ErrorCode>> {
+        let mut out = Vec::with_capacity(messages.len());
+        for message in messages {
+            out.push(self.fetch_raw(message).await);
+        }
+        out
+    }
     async fn apply_op(&self, op: &RemoteOp) -> Result<OpOutcome, ErrorCode>;
     async fn submit(&self, request: &SubmitRequest) -> Result<SubmitOutcome, SubmitError>;
     /// Cancels a server-held scheduled submission (JMAP `undoStatus = canceled`).

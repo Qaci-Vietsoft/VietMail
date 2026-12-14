@@ -244,13 +244,26 @@ impl LoopbackRedirect {
     /// # Errors
     /// `oauth_failed { timed_out }` after `timeout`, and the errors of [`parse_redirect`].
     pub async fn wait_for_code(self, expected_state: &str, timeout: Duration) -> Result<Zeroizing<String>, ErrorCode> {
+        self.receive_code(expected_state, timeout, false).await
+    }
+
+    /// Waits for the current browser attempt, ignoring callbacks from older tabs.
+    ///
+    /// # Errors
+    /// As for [`Self::wait_for_code`], except a state mismatch leaves the original deadline in place.
+    pub async fn wait_for_matching_code(&self, expected_state: &str, timeout: Duration) -> Result<Zeroizing<String>, ErrorCode> {
+        self.receive_code(expected_state, timeout, true).await
+    }
+
+    async fn receive_code(&self, expected_state: &str, timeout: Duration, ignore_stale: bool) -> Result<Zeroizing<String>, ErrorCode> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let accept = tokio::time::timeout_at(deadline, self.listener.accept()).await;
             let Ok(Ok((mut sock, _))) = accept else {
                 return Err(ErrorCode::OAuthFailed { reason: OAuthFailure::TimedOut });
             };
-            let Ok(Some(target)) = tokio::time::timeout_at(deadline, read_request_target(&mut sock)).await else {
+            let read_until = deadline.min(tokio::time::Instant::now() + Duration::from_secs(10));
+            let Ok(Some(target)) = tokio::time::timeout_at(read_until, read_request_target(&mut sock)).await else {
                 continue;
             };
             let path = target.split('?').next().unwrap_or_default();
@@ -259,7 +272,12 @@ impl LoopbackRedirect {
                 continue;
             }
             let result = parse_redirect(&target, expected_state);
-            let body: &[u8] = if result.is_ok() { DONE_PAGE.as_bytes() } else { FAILED_PAGE.as_bytes() };
+            let stale = ignore_stale && matches!(result, Err(ErrorCode::OAuthFailed { reason: OAuthFailure::StateMismatch }));
+            let body = match (&result, stale) {
+                (_, true) => STALE_PAGE,
+                (Ok(_), _) => DONE_PAGE,
+                (Err(_), _) => FAILED_PAGE,
+            }.as_bytes();
             let head = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
                 body.len()
@@ -267,11 +285,14 @@ impl LoopbackRedirect {
             let _ = sock.write_all(head.as_bytes()).await;
             let _ = sock.write_all(body).await;
             let _ = sock.shutdown().await;
-            return result;
+            if !stale {
+                return result;
+            }
         }
     }
 }
 
+const STALE_PAGE: &str = "<!doctype html><meta charset=utf-8><title>VietMail</title><p>Hãy dùng thẻ đăng nhập mới nhất. / Use the latest sign-in tab.</p>";
 const DONE_PAGE: &str = "<!doctype html><meta charset=utf-8><title>VietMail</title><p>Đăng nhập hoàn tất. Bạn có thể đóng thẻ này. / Sign-in complete. You can close this tab.</p>";
 const FAILED_PAGE: &str = "<!doctype html><meta charset=utf-8><title>VietMail</title><p>Đăng nhập không thành công. / Sign-in failed.</p>";
 
@@ -718,16 +739,22 @@ mod tests {
         assert!(uri.starts_with("http://127.0.0.1:"));
         let addr = uri.trim_start_matches("http://").trim_end_matches('/').to_owned();
         let browser = tokio::spawn(async move {
-            for target in ["/favicon.ico", "/?code=the-code&state=s1"] {
+            let mut pages = Vec::new();
+            for target in ["/favicon.ico", "/?code=old&state=old", "/?code=the-code&state=s1"] {
                 let mut c = tokio::net::TcpStream::connect(&addr).await.unwrap();
                 c.write_all(format!("GET {target} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes()).await.unwrap();
                 let mut out = Vec::new();
                 c.read_to_end(&mut out).await.unwrap();
+                pages.push(String::from_utf8(out).unwrap());
             }
+            pages
         });
-        let code = lb.wait_for_code("s1", Duration::from_secs(10)).await.unwrap();
+        let code = lb.wait_for_matching_code("s1", Duration::from_secs(10)).await.unwrap();
         assert_eq!(code.as_str(), "the-code");
-        browser.await.unwrap();
+        let pages = browser.await.unwrap();
+        // The older tab is told, in readable Vietnamese, to use the newest one.
+        assert!(pages[1].contains("Hãy dùng thẻ đăng nhập mới nhất."), "{}", pages[1]);
+        assert!(pages[2].contains("Đăng nhập hoàn tất."));
     }
 
     /// An unsigned JWT carrying `claims` (only the payload is read).

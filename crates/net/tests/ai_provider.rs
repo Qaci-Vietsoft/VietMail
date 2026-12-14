@@ -56,7 +56,7 @@ async fn cloud_server(pki: &Pki) -> (u16, Seen) {
         let text = r#"{"summary": "Nhóm chốt lịch họp thứ Năm.", "action_items": ["Gửi báo cáo trước thứ Tư"]}"#;
         match path.as_str() {
             "/v1/messages" => (200, json!({"content": [{"type": "text", "text": text}]}).to_string()),
-            "/v1/chat/completions" => (
+            "/v1/chat/completions" | "/chat/completions" => (
                 200,
                 json!({"choices": [{"message": {"content": "{\"suggestions\": [\"Dạ vâng, em xác nhận ạ.\", \"Em xin phép vắng ạ.\", \"Thầy cho em hỏi giờ họp ạ?\", \"Thừa\"]}"}}]})
                     .to_string(),
@@ -109,6 +109,35 @@ async fn byok_openai_smart_replies_are_capped_at_three() {
     let seen = seen.lock().unwrap();
     assert_eq!(seen[0].path, "/v1/chat/completions");
     assert_eq!(seen[0].header("authorization"), Some(format!("Bearer {KEY}").as_str()));
+}
+
+#[tokio::test]
+async fn byok_deepseek_uses_openai_completions_over_tls_and_refuses_http() {
+    let pki = Pki::new();
+    let (port, seen) = cloud_server(&pki).await;
+    let ai = HttpAiProvider::new(&pki.trust(), T).unwrap();
+    let req = AiSmartReplyRequest {
+        content: data("Em dự họp thứ Năm lúc 14h nhé?"),
+        language: AiLanguage::Vietnamese,
+        max_suggestions: 3,
+    };
+
+    let plain = conn(AiProviderKind::DeepSeek, format!("http://localhost:{port}"), Some(KEY));
+    assert_eq!(ai.smart_replies(&plain, &req).await, Err(ErrorCode::InvalidInput { field: InputField::AiEndpoint }));
+    assert!(seen.lock().unwrap().is_empty());
+
+    let c = conn(AiProviderKind::DeepSeek, format!("https://localhost:{port}"), Some(KEY));
+    let replies = ai.smart_replies(&c, &req).await.unwrap();
+    assert_eq!(replies.suggestions.len(), 3);
+    assert_eq!(replies.suggestions[0], "Dạ vâng, em xác nhận ạ.");
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].path, "/chat/completions");
+    assert_eq!(seen[0].header("authorization"), Some(format!("Bearer {KEY}").as_str()));
+    let b = body(&seen[0]);
+    assert_eq!(b["model"], "model-x");
+    assert_eq!(b["max_tokens"], 512);
 }
 
 #[tokio::test]

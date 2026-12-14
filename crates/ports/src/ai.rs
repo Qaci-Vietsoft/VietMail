@@ -18,7 +18,7 @@ use crate::SecretString;
 #[derive(Clone)]
 pub struct AiConnection {
     pub config: AiProviderConfig,
-    /// The BYOK API key (cloud providers), or an optional token of a local server.
+    /// The provider credential (API key, Gemini refresh grant or optional local token).
     pub api_key: Option<SecretString>,
 }
 
@@ -38,6 +38,11 @@ impl std::fmt::Debug for AiConnection {
 /// redirect; bound response size and time; never log the key or the content.
 #[async_trait]
 pub trait AiProvider: Send + Sync {
+    /// Check adapter policy before reading any mail or opening the credential vault.
+    fn supports(&self, _config: &AiProviderConfig) -> bool {
+        true
+    }
+
     /// # Errors
     /// Transport errors; `invalid_input { ai_api_key }` when the key is refused;
     /// `server_rejected` / `server_temporarily_unavailable { ai_provider }`;

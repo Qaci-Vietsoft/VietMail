@@ -153,6 +153,137 @@ async fn gmail_keeps_one_record_per_message_and_moves_by_relabelling() {
     assert!(h.messages(a, inbox).is_empty());
 }
 
+/// Gmail's Important marker is the server's: switched off on the web it leaves the record
+/// (under every label) without ever turning into a star or a queued change of this device.
+#[tokio::test(flavor = "multi_thread")]
+async fn gmail_importance_switched_off_remotely_leaves_the_star_alone() {
+    let h = Harness::new();
+    let gmail = FakeServer::new(Flavor::Gmail, "me@gmail.example");
+    gmail.add_mailbox("Work");
+    let key = gmail.deliver(mail("a@x.example", "me@gmail.example", "Quan trọng", "i@x", "hi"), &["INBOX", "Work"], at(T0 - HOUR_MS));
+    gmail.touch_keywords(key, &[Keyword::IMPORTANT], &[]);
+    let a = h.add("me@gmail.example", ProviderKind::Gmail, &gmail).await;
+    h.sync(a).await;
+    let inbox = h.role(a, MailboxRole::Inbox);
+    let id = h.by_subject(a, inbox, "Quan trọng").id;
+    let local = h.message(a, id).unwrap();
+    assert!(local.keywords.contains(&kw(Keyword::IMPORTANT)) && !local.keywords.contains(&kw(Keyword::FLAGGED)));
+
+    // Starred, then no longer important, on another device.
+    gmail.touch_keywords(key, &[Keyword::FLAGGED], &[]);
+    h.sync(a).await;
+    gmail.touch_keywords(key, &[], &[Keyword::IMPORTANT]);
+    h.sync(a).await;
+    let local = h.message(a, id).unwrap();
+    assert!(!local.keywords.contains(&kw(Keyword::IMPORTANT)), "importance off is reflected");
+    assert!(local.keywords.contains(&kw(Keyword::FLAGGED)), "the star is untouched");
+    let QueryResult::Threads { threads, .. } =
+        h.query(Query::Threads { account: a, mailbox: inbox, sort: vietmail_engine::ThreadSort::DateDesc, pinned_first: false, page: Page { offset: 0, limit: 10 }, focus: None }).await
+    else {
+        panic!()
+    };
+    assert!(threads.iter().all(|t| !t.important) && threads.iter().any(|t| t.flagged));
+
+    // Star off too: nothing local was ever queued, so nothing is pushed back.
+    gmail.touch_keywords(key, &[], &[Keyword::FLAGGED]);
+    h.sync(a).await;
+    let local = h.message(a, id).unwrap();
+    assert!(!local.keywords.contains(&kw(Keyword::FLAGGED)) && !local.keywords.contains(&kw(Keyword::IMPORTANT)));
+    assert!(h.store.pending_ops(a).unwrap().is_empty());
+    assert!(gmail.st().applied.is_empty(), "no keyword change was sent to Gmail");
+    assert!(gmail.keywords(key).is_empty());
+}
+
+/// Gmail (CONDSTORE) reports flag changes of messages older than the sync window too, flags
+/// only: one opened here from a server search follows them; one never stored here does not
+/// show up as a new, blank message.
+#[tokio::test(flavor = "multi_thread")]
+async fn gmail_flag_changes_past_the_window_update_opened_messages_and_add_no_blank_ones() {
+    let h = Harness::new();
+    let gmail = FakeServer::new(Flavor::Gmail, "me@gmail.example");
+    let opened_key =
+        gmail.deliver(mail("a@x.example", "me@gmail.example", "Hợp đồng cũ", "old1@x", "hợp đồng"), &["INBOX"], at(T0 - 200 * DAY_MS));
+    let other_key = gmail.deliver(mail("a@x.example", "me@gmail.example", "Thư cũ khác", "old2@x", "khác"), &["INBOX"], at(T0 - 200 * DAY_MS));
+    gmail.deliver(mail("a@x.example", "me@gmail.example", "Thư mới", "new@x", "mới"), &["INBOX"], at(T0 - DAY_MS));
+    let a = h.add("me@gmail.example", ProviderKind::Gmail, &gmail).await;
+    h.sync(a).await;
+    let inbox = h.role(a, MailboxRole::Inbox);
+    assert_eq!(h.messages(a, inbox).len(), 1, "only the window is local");
+    let query = Query::SearchServer { account: a, query: "hop dong".into(), mailbox: None, page: Page { offset: 0, limit: 5 } };
+    let QueryResult::ServerHits { hits, .. } = h.query(query).await else { panic!() };
+    let CommandResult::Message { message: opened } = h.exec(Command::OpenServerHit { account: a, hit: hits[0].clone() }).await else {
+        panic!()
+    };
+
+    gmail.st().condstore_past_window = true;
+    gmail.touch_keywords(opened_key, &[Keyword::IMPORTANT, Keyword::FLAGGED], &[]);
+    gmail.touch_keywords(other_key, &[Keyword::FLAGGED], &[]);
+    let report = h.sync(a).await;
+    assert_eq!(report.new_messages, 0, "nothing new arrived");
+    let local = h.messages(a, inbox);
+    assert_eq!(local.len(), 2, "the opened old message and the new one, no blank row");
+    assert!(local.iter().all(|m| !m.subject.is_empty()));
+    let kept = h.message(a, opened).unwrap();
+    assert!(kept.keywords.contains(&kw(Keyword::IMPORTANT)) && kept.keywords.contains(&kw(Keyword::FLAGGED)));
+
+    gmail.touch_keywords(opened_key, &[], &[Keyword::IMPORTANT]);
+    h.sync(a).await;
+    let kept = h.message(a, opened).unwrap();
+    assert!(!kept.keywords.contains(&kw(Keyword::IMPORTANT)) && kept.keywords.contains(&kw(Keyword::FLAGGED)));
+    assert!(kept.body.is_some() && kept.subject == "Hợp đồng cũ", "the opened copy keeps its content");
+}
+
+/// email-messaging › Two-Way Sync: new messages are downloaded in one batch per scope, and a
+#[tokio::test(flavor = "multi_thread")]
+async fn gmail_replaces_the_drafts_uid_even_after_sync_learns_the_global_id() {
+    let h = Harness::new();
+    let gmail = FakeServer::new(Flavor::Gmail, "me@gmail.example");
+    let account = h.add("me@gmail.example", ProviderKind::Gmail, &gmail).await;
+    h.sync(account).await;
+    let draft = new_draft(&h, account, "Plan", "first").await;
+    h.sync(account).await;
+    let folder = h.role(account, MailboxRole::Drafts);
+    for text in ["second", "third"] {
+        h.sync(account).await;
+        let listed = h.messages(account, folder);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(h.store.server_refs(account, listed[0].id).unwrap().len(), 2);
+        let content = DraftContent { subject: "Plan".into(), text: text.into(), ..DraftContent::default() };
+        h.exec(Command::UpdateDraft { account, draft, content }).await;
+        h.sync(account).await;
+        let copies = gmail.texts_in("[Gmail]/Drafts");
+        assert_eq!(copies.len(), 1);
+        assert!(copies[0].contains(text));
+        h.sync(account).await;
+        assert_eq!(h.messages(account, folder).len(), 1);
+    }
+    h.exec(Command::DiscardDraft { account, draft }).await;
+    h.sync(account).await;
+    assert!(gmail.msgs_in("[Gmail]/Drafts").is_empty());
+}
+
+/// Gmail message listed under several labels is downloaded once.
+#[tokio::test(flavor = "multi_thread")]
+async fn new_message_bodies_download_once_in_one_batch() {
+    let h = Harness::new();
+    let gmail = FakeServer::new(Flavor::Gmail, "me@gmail.example");
+    gmail.add_mailbox("Work");
+    for (i, subject) in ["Một", "Hai", "Ba"].into_iter().enumerate() {
+        let id = format!("b{i}@x");
+        gmail.deliver(mail("a@x.example", "me@gmail.example", subject, &id, "nội dung"), &["INBOX", "Work"], at(T0 - HOUR_MS));
+    }
+    let a = h.add("me@gmail.example", ProviderKind::Gmail, &gmail).await;
+    h.sync(a).await;
+    let batches: Vec<usize> = gmail.st().raw_batches.iter().map(Vec::len).collect();
+    assert_eq!(batches, vec![3], "one request for the three, none again for the Work label");
+    assert!(h.by_subject(a, h.role(a, MailboxRole::Inbox), "Hai").body.is_some(), "kept offline");
+
+    gmail.deliver(mail("a@x.example", "me@gmail.example", "Bốn", "b3@x", "mới"), &["INBOX"], at(T0));
+    h.sync(a).await;
+    let batches: Vec<usize> = gmail.st().raw_batches.iter().map(Vec::len).collect();
+    assert_eq!(batches, vec![3, 1], "only the new message");
+}
+
 /// email-messaging › Phát hiện xung đột khi bản nháp bị sửa đồng thời trên hai thiết bị.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_draft_edited_on_two_devices_keeps_both_versions_and_raises_a_conflict() {
@@ -185,6 +316,30 @@ async fn a_draft_edited_on_two_devices_keeps_both_versions_and_raises_a_conflict
         let drafts_box = h.role(a, MailboxRole::Drafts);
         assert_eq!(h.messages(a, drafts_box).len(), 2, "{flavor:?}: both versions listed, nothing silently overwritten");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn imap_push_refreshes_flags_on_existing_messages_alongside_new_arrivals() {
+    let h = Harness::background();
+    h.engine.start().await.unwrap();
+    let server = FakeServer::new(Flavor::Imap, "me@company.example");
+    let key = server.deliver(mail("a@x.example", "me@company.example", "Existing", "a@x", "hi"), &["INBOX"], at(T0));
+    let a = h.add("me@company.example", ProviderKind::GenericImap, &server).await;
+    let wait_for_pass = async |count| {
+        while server.wait_calls.load(std::sync::atomic::Ordering::SeqCst) < count {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), wait_for_pass(1)).await.expect("initial sync");
+    let inbox = h.role(a, MailboxRole::Inbox);
+    let existing = h.by_subject(a, inbox, "Existing");
+    assert!(!existing.keywords.contains(&kw(Keyword::SEEN)));
+
+    server.touch_keywords(key, &[Keyword::SEEN], &[]);
+    server.deliver(mail("a@x.example", "me@company.example", "New", "b@x", "hi"), &["INBOX"], at(T0));
+    tokio::time::timeout(Duration::from_secs(4), wait_for_pass(2)).await.expect("push before the five-second poll");
+    assert_eq!(h.messages(a, inbox).len(), 2);
+    assert!(h.message(a, existing.id).unwrap().keywords.contains(&kw(Keyword::SEEN)));
 }
 
 /// email-messaging › push (IMAP IDLE / JMAP EventSource).
@@ -244,4 +399,63 @@ async fn server_search_pages_past_the_sync_window_without_local_duplicates_and_o
     assert!(opened.body.is_some(), "downloaded in full");
     assert!(opened.subject.starts_with("Hợp đồng cũ"));
     assert_eq!(local(h.query(Query::Search { account: a, query: "hop dong".into(), mailbox: None }).await).len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn older_pages_are_scoped_deduplicated_indexed_and_survive_sync() {
+    for flavor in [Flavor::Imap, Flavor::Gmail, Flavor::Jmap] {
+        let h = Harness::new();
+        let addr = "me@company.example";
+        let server = FakeServer::new(flavor, addr);
+        let inbox = if matches!(flavor, Flavor::Jmap) { "Inbox" } else { "INBOX" };
+        let sent = if matches!(flavor, Flavor::Gmail) { "[Gmail]/Sent Mail" } else { "Sent" };
+        let old = at(T0 - 200 * DAY_MS);
+        server.deliver(mail(addr, addr, "other", "other@x", "other"), &[sent], old);
+        for i in 0..3 {
+            let key = server.deliver(mail(addr, addr, &format!("Old{i}"), &format!("{i}@x"), "historicalneedle"), &[inbox], old);
+            server.touch_keywords(key, &[Keyword::SEEN], &[]);
+            if i == 2 && matches!(flavor, Flavor::Gmail) {
+                server.add_to(key, sent);
+            }
+        }
+        let account = h.add(addr, flavor.provider(), &server).await;
+        h.sync(account).await;
+        let mailbox = h.role(account, MailboxRole::Inbox);
+        let page = || h.exec(Command::LoadOlder { account, mailbox, page_size: 2 });
+        assert!(h.messages(account, mailbox).is_empty());
+        let (first, _) = tokio::join!(page(), h.sync(account));
+        assert_eq!(first, CommandResult::OlderLoaded { loaded: 2, more_on_server: true });
+        assert_eq!(page().await, CommandResult::OlderLoaded { loaded: 1, more_on_server: false });
+        assert_eq!(page().await, CommandResult::OlderLoaded { loaded: 0, more_on_server: false });
+        h.sync(account).await;
+        let stored = h.messages(account, mailbox);
+        assert_eq!(stored.len(), 3);
+        assert!(stored.iter().all(|m| m.body.is_some() && m.keywords.contains(&kw(Keyword::SEEN))));
+        let query = Query::Search { account, query: "historicalneedle".into(), mailbox: Some(mailbox) };
+        let QueryResult::Messages { messages } = h.query(query).await else { panic!() };
+        assert_eq!(messages.len(), 3);
+        if matches!(flavor, Flavor::Gmail) {
+            let mailbox = h.role(account, MailboxRole::Sent);
+            let result = h.exec(Command::LoadOlder { account, mailbox, page_size: 2 }).await;
+            assert_eq!(result, CommandResult::OlderLoaded { loaded: 1, more_on_server: false });
+            assert_eq!(h.messages(account, mailbox).len(), 2);
+            assert_eq!(h.by_subject(account, mailbox, "Old2").id, stored.iter().find(|m| m.subject == "Old2").unwrap().id);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn first_sync_downloads_the_newest_batch_first() {
+    let h = Harness::new();
+    let addr = "me@company.example";
+    let server = FakeServer::new(Flavor::Imap, addr);
+    for i in 0..51 {
+        server.deliver(mail(addr, addr, "Mail", &format!("{i}@x"), "body"), &["INBOX"], at(T0 - (51 - i) * HOUR_MS));
+    }
+    let account = h.add(addr, ProviderKind::GenericImap, &server).await;
+    h.sync(account).await;
+    let state = server.st();
+    assert_eq!(state.raw_batches.iter().map(Vec::len).collect::<Vec<_>>(), [50, 1]);
+    assert!(matches!(state.raw_batches[0][0], vietmail_core_types::ServerMessageRef::Imap { uid: 51, .. }));
+    assert!(matches!(state.raw_batches[1][0], vietmail_core_types::ServerMessageRef::Imap { uid: 1, .. }));
 }

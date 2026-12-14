@@ -52,7 +52,7 @@ async fn inbox() -> (Harness, AccountId) {
             at(T0 - HOUR_MS),
         ),
     ];
-    server.touch_keywords(today[0], &["$seen"], &[]);
+    server.touch_keywords(today[0], &["$seen", "$important"], &[]);
     server.touch_keywords(today[1], &["$seen", "$flagged"], &[]);
     let yesterday = server.deliver(text("Cường <cuong@x.example>", "Bảng điểm", "b1@x", None, "Xem điểm"), &["Inbox"], at(T0 - DAY_MS));
     server.touch_keywords(yesterday, &["$seen"], &[]);
@@ -80,6 +80,8 @@ async fn pinned_conversation_comes_first_then_newest_with_exact_counts() {
     assert_eq!((conversation.total, conversation.unread), (3, 1));
     assert_eq!(conversation.messages.len(), 3);
     assert!(conversation.flagged);
+    assert!(conversation.important);
+    assert!(!conversation.junk && !rows[0].important && !rows[2].important);
     let senders: Vec<&str> = conversation.participants.iter().map(|p| p.addr.as_str()).collect();
     assert_eq!(senders, ["an@school.example", "binh@school.example"]);
     assert_eq!(conversation.snippet, "Phòng thi đổi sang B2");

@@ -47,6 +47,9 @@ pub enum ErrorCode {
     /// OAuth sign-in failed before any token was issued.
     #[error("oauth_failed")]
     OAuthFailed { reason: OAuthFailure },
+    /// A Gemini OAuth request failed after browser consent. Never include provider text.
+    #[error("gemini_rejected")]
+    GeminiRejected { status: u16, reason: GeminiFailure },
 
     // ---- protocol -----------------------------------------------------------------------
     /// The server sent data violating its protocol or a hostile-input bound of the codec.
@@ -249,6 +252,21 @@ pub enum OAuthFailure {
     InvalidResponse,
     /// No redirect arrived in time.
     TimedOut,
+}
+
+/// Sanitized failures from Google token refresh or the Gemini API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GeminiFailure {
+    InvalidGrant,
+    InvalidClient,
+    RefreshRejected,
+    ServiceDisabled,
+    InsufficientScope,
+    ConsumerInvalid,
+    UserProjectDenied,
+    BillingDisabled,
+    ApiRejected,
 }
 
 /// An operating-system service.

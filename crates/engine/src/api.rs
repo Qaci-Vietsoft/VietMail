@@ -27,6 +27,8 @@ use vietmail_ports::{
 pub enum Command {
     /// Pull server changes, then push queued operations, for one account.
     SyncNow { account: AccountId },
+    /// Fetch the next page beyond the local sync window, without advancing sync state.
+    LoadOlder { account: AccountId, mailbox: MailboxId, page_size: usize },
     /// Credentials were renewed: resume automatic sync and sending for the account.
     ResumeAccount { account: AccountId },
     /// Forget an account: its secrets always, its local data when `purge_local_data`.
@@ -59,6 +61,9 @@ pub enum Command {
     /// One-button report: `$junk` set (`$notjunk` removed), moved to `Junk` through
     /// `pending-ops`, its images blocked at once, and [`DomainEvent::MessageReported`] emitted.
     ReportMessage { account: AccountId, message: MessageId, kind: ReportKind },
+    /// "Không phải thư rác": `$notjunk` set (`$junk` removed) and, when the message is in
+    /// `Junk`, moved from there into `Inbox`, all through `pending-ops` (works offline).
+    MarkNotJunk { account: AccountId, message: MessageId },
     /// The user confirmed unsubscribing from a mailing list: one RFC 8058 one-click `POST`, or a
     /// draft to the list's `mailto:` address ([`CommandResult::Draft`]). Refused in Junk, for a
     /// reported message and on `dmarc=fail` (`unsubscribe_unavailable`). Reading a message never
@@ -291,7 +296,8 @@ pub enum ReportKind {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecurityPolicy {
     /// Mail from these domains (and their subdomains) is internal; anything else carries
-    /// [`PhishingWarning::ExternalSender`]. Empty: the account's own domain.
+    /// [`PhishingWarning::ExternalSender`]. An empty list defaults to the account's own
+    /// domain except on personal Gmail, where external sender labels are opt-in.
     #[serde(default)]
     pub organization_domains: Vec<String>,
     /// The `authserv-id` the account's receiving server writes into `Authentication-Results`.
@@ -376,6 +382,7 @@ impl<'de> Deserialize<'de> for AiApiKey {
 pub enum CommandResult {
     Done,
     Synced { report: SyncReport },
+    OlderLoaded { loaded: usize, more_on_server: bool },
     Mailbox { mailbox: MailboxId },
     Message { message: MessageId },
     Body { raw: Vec<u8> },
@@ -652,6 +659,12 @@ pub struct ThreadView {
     pub pinned: bool,
     /// Some message of the conversation carries `$flagged`.
     pub flagged: bool,
+    /// At least one message in scope is marked important by the server.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub important: bool,
+    /// At least one message in scope carries the junk keyword.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub junk: bool,
     /// The latest message's subject.
     pub subject: String,
     pub latest_at: UtcTimestamp,

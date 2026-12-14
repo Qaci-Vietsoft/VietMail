@@ -48,7 +48,8 @@ Thao tác trên thư được ghi cục bộ trước và đưa vào hàng đợ
 | Nhóm | Command | Kết quả |
 |---|---|---|
 | Tài khoản | `sync_now`, `resume_account` (sau khi đăng nhập lại), `remove_account {purge_local_data}`, `refresh_shared_mailboxes` | `synced` / `done` / `shared_mounted` |
-| Thư | `set_keyword`, `move_message`, `delete_message`, `add_label`, `remove_label`, `set_pinned`, `archive_message`, `report_message {kind: spam\|phishing}`, `unsubscribe`, `set_workflow` (hộp thư dùng chung) | `done` / `conflict` |
+| Thư cũ | `load_older {account, mailbox, page_size}` (IMAP, nhãn Gmail, JMAP) | `older_loaded {loaded, more_on_server}` |
+| Thư | `set_keyword`, `move_message`, `delete_message`, `add_label`, `remove_label`, `set_pinned`, `archive_message`, `report_message {kind: spam\|phishing}`, `mark_not_junk` (đặt `$notjunk`, bỏ `$junk`, Junk → Inbox; chạy được ngoại tuyến), `unsubscribe`, `set_workflow` (hộp thư dùng chung) | `done` / `conflict` |
 | Tải | `load_body`, `open_server_hit` | `body` / `message` |
 | Đọc | `read_message` (giải mã, xác minh chữ ký, hiển thị an toàn EFAIL) | `reading {view: MessageView}` |
 | In | `export_print` (không cần dịch vụ in), `print_message` (qua `PrintService`) | `print {document, html}` |
@@ -71,13 +72,16 @@ Thao tác trên thư được ghi cục bộ trước và đưa vào hàng đợ
 | Trợ lý AI — thao tác | `summarize_thread {message, language?}`, `translate_message {message, target?}`, `suggest_replies {message, language?}` | `ai_summary {summary: {summary, action_items}, messages}` / `ai_translation {translation: {text}}` / `smart_replies {suggestions}` |
 | Trợ lý AI — bản nháp | `rewrite_draft {draft, tone, audience, language?}`, `create_smart_reply_draft {message, text}` | `draft` |
 
+Khi mở hộp thư, đọc `messages` ngay và truy vấn lại trong lúc đồng bộ lần đầu. Khi cuộn hết dữ liệu cục bộ, gọi một `load_older` mỗi lần cho hộp thư trên máy chủ. Kích thước trang được giới hạn từ 1 đến 200. Lệnh lấy thư trước cửa sổ đồng bộ, bỏ qua thư đã lưu, không đổi con trỏ đồng bộ và không phát thông báo thư mới. Đọc lại `messages` sau khi nhận kết quả. Dừng khi `more_on_server` là `false`.
+
 Quy tắc Frontend phải tôn trọng:
+- Với địa chỉ `gmail.com` hoặc `googlemail.com`, nếu `organization_domains` trống, `read_message` bỏ qua riêng thông báo `ExternalSender`. Khi có tên miền tổ chức được khai báo, thông báo này áp dụng như thường lệ. Các kiểm tra giả mạo, liên kết và chuyển tiếp ra ngoài vẫn giữ nguyên.
 - **Gửi**: `send` trả `possible_missing_attachment {matched_phrase}` khi nội dung nhắc tới tệp đính kèm mà chưa đính; hỏi người dùng rồi gửi lại với `acknowledge_no_attachment: true`. Hoàn tác gửi: `undo_window` 5–30 s rồi `undo_send`.
 - **Outbox**: trạng thái `pending → dispatching → sent | failed_retryable | uncertain_needs_review`. Mục `uncertain_needs_review` không bao giờ tự gửi lại: hỏi người dùng (`resolve_review`).
 - **Bản nháp của agent**: `create_agent_draft` đặt `Draft.created_by_agent = true`; cờ giữ nguyên qua `update_draft` cho tới khi gửi. UI phải đánh dấu rõ các bản nháp này. Chỉ người dùng bấm Gửi.
 - **Ảnh từ xa**: không bao giờ tự tải. `ImageState::remote_allowed` chỉ xuất hiện khi người dùng cho phép người gửi (`allow_remote_images`), và không bao giờ cho thư trong `Junk` hay thư có phần đã giải mã.
 - **Xung đột**: `conflict` / `ConflictDetected` nghĩa là không có gì bị ghi đè; hiển thị và để người dùng chọn.
-- **Trợ lý AI (Plug-in AI, ADR-0012)**: chỉ hai cách — API key của người dùng (BYOK: `claude`, `open_ai`, `gemini`) hoặc mô hình chạy trên máy (`ollama`, `lm_studio`); **không có luồng đăng nhập OAuth tài khoản AI**. `AiProviderConfig {kind, endpoint, model, enabled}` không có trường bí mật; `api_key` (`AiApiKey`, serialize thành chuỗi rỗng, `Debug` che) chỉ vào `SecretStore` (`SecretKind::AiApiKey`). `api_key` bỏ trống giữ key cũ khi nhà cung cấp và endpoint không đổi; đổi nhà cung cấp/endpoint thì key cũ bị xóa (key không bao giờ đi theo tới host khác); chuỗi rỗng xóa key. Cloud bắt buộc `https://` và có key (`invalid_input {ai_endpoint}` / `{ai_api_key}`); local chỉ địa chỉ loopback `127.0.0.0/8`, `::1`, `localhost` (HTTP thường được phép), mọi host khác bị từ chối. URL không được có thông tin đăng nhập, query hay fragment. Model chỉ gồm `A-Z a-z 0-9 . _ - : /` (`invalid_input {ai_model}`). Chưa cấu hình, đã tắt, hoặc engine không có adapter → `capability_missing {ai_assistant}`.
+- **Trợ lý AI (Plug-in AI, ADR-0012)**: Desktop hỗ trợ liên kết `gemini_oauth` qua trình duyệt và API key tùy chọn (`claude`, `open_ai`, `deepseek`, `gemini`). Chỉ dùng endpoint chính thức. `ollama` và `lm_studio` chỉ còn cho client ngoài Desktop. Xem [điều kiện OAuth](../README.md). `AiProviderConfig {kind, endpoint, model, enabled}` không có trường bí mật; `api_key` (`AiApiKey`, serialize thành chuỗi rỗng, `Debug` che) chỉ vào `SecretStore` (`SecretKind::AiApiKey` cho BYOK, `SecretKind::GeminiGrant` cho liên kết Gemini). `api_key` bỏ trống giữ key cũ khi nhà cung cấp và endpoint không đổi; đổi nhà cung cấp/endpoint thì key cũ bị xóa (key không bao giờ đi theo tới host khác); chuỗi rỗng xóa key. Cloud bắt buộc `https://` và có key (`invalid_input {ai_endpoint}` / `{ai_api_key}`); local chỉ địa chỉ loopback `127.0.0.0/8`, `::1`, `localhost` (HTTP thường được phép), mọi host khác bị từ chối. URL không được có thông tin đăng nhập, query hay fragment. Model chỉ gồm `A-Z a-z 0-9 . _ - : /` (`invalid_input {ai_model}`). Chưa cấu hình, đã tắt, hoặc engine không có adapter → `capability_missing {ai_assistant}`.
   - Dữ liệu gửi đi chỉ là **văn bản của cây hiển thị đã làm sạch** (`DisplayBlock`: chữ, tiêu đề, danh sách, bảng; chữ của liên kết nhưng không có đích; không ảnh, HTML, script, style), bỏ ký tự điều khiển, nằm giữa `<<<VIETMAIL_UNTRUSTED_DATA>>>` … `<<<END_VIETMAIL_UNTRUSTED_DATA>>>` (chuỗi `<<<`/`>>>` trong thư bị vô hiệu hóa để thư không thể đóng khối dữ liệu). Mỗi thư ≤ 16 KiB, mỗi yêu cầu ≤ 48 KiB (hội thoại dài giữ các thư mới nhất). `summarize_thread` gom cả hội thoại chứa `message` (bỏ phần trích dẫn khi có nhiều thư).
   - **Bất biến mật mã / EFAIL**: với nhà cung cấp cloud, nếu thư — hoặc **bất kỳ thư nào trong hội thoại** — được mã hóa S/MIME / OpenPGP (cờ `encrypted`, cấu trúc MIME, hoặc có phần được giải mã khi đọc), engine dừng **trước mọi lệnh gọi mạng** với `encrypted_content_blocked_for_cloud_ai`. `rewrite_draft` cũng bị chặn cho bản nháp bật mã hóa hoặc trả lời thư mã hóa. Mô hình cục bộ được đọc thư đã giải mã (chỉ trong RAM).
   - AI **không bao giờ gửi thư**: `rewrite_draft` chỉ viết lại phần thư mới (giữ nguyên lịch sử trích dẫn `>` / "Original/Forwarded message") và lưu vào bản nháp (bản nháp đã vào Outbox → `invalid_transition`); `suggest_replies` trả tối đa 3 gợi ý ngắn, tôn trọng xưng hô tiếng Việt; `create_smart_reply_draft` tạo bản nháp `Reply` bắt đầu bằng gợi ý đã chọn (`invalid_input {ai_suggestion}` khi rỗng / > 1000 ký tự) — không có gì vào Outbox cho tới khi người dùng bấm Gửi. `language`/`target` mặc định tiếng Việt (`{"language":"vietnamese"}`, `english`, hoặc `other {code}` theo BCP 47).
@@ -124,7 +128,18 @@ Quy tắc Frontend phải tôn trọng:
 
 `threads_by_label` nhận tên hiển thị của nhãn. Với IMAP thường, tên được đổi thành keyword `vm-label-…` như khi gắn nhãn. Với Gmail/JMAP, tên được so với tên mailbox tùy chỉnh sau khi bỏ khoảng trắng hai đầu, chuyển chữ thường và chuẩn hóa Unicode NFC. Kết quả chứa cả thư cùng hội thoại trong các hộp thư hợp lệ, mỗi thư chỉ được tính một lần. Sắp xếp và ưu tiên hội thoại ghim trước khi phân trang. `total` là tổng số hội thoại khớp. Nhãn chưa tồn tại trả danh sách rỗng.
 
+`ThreadView` có hai trường boolean tùy chọn, chỉ xuất hiện trong JSON khi bằng `true`. Nếu thiếu, hiểu là `false`. Mỗi trường phản ánh ít nhất một thư trong phạm vi truy vấn có từ khóa tương ứng.
+
+| Trường | Từ khóa | Nhãn hệ thống Gmail |
+|---|---|---|
+| `important` | `$important` | `\Important` |
+| `junk` | `$junk` | `\Spam` |
+
+Desktop chỉ hiển thị `important`. Thao tác gắn cờ thay đổi `flagged` (Gmail `\Starred`) độc lập với `important`.
+
 ## 5. DomainEvent
+
+Khi IMAP IDLE báo thay đổi, engine đồng bộ nhanh `Inbox`. Lịch đồng bộ toàn bộ thư mục vẫn được giữ ngay cả khi liên tục có thông báo mới.
 
 `account_added`, `account_removed`, `sync_completed {report}`, `sync_failed {error}`, `mailboxes_changed`,
 `message_arrived`, `outbox_state_changed {item, state}`, `outbox_needs_review`, `conflict_detected`,
@@ -222,7 +237,7 @@ Khi `background = true` trên Windows, `Host` nối thông báo hệ thống và
 
 Tìm kiếm trong tệp đính kèm dùng port `vietmail_ports::AttachmentTextExtractor::extract(source, data, budget)` trả `Result<String, ErrorCode>`. `TextSource` gồm `PlainText`, `Pdf`, `Docx`, `Xlsx`. `Host` nối bộ trích xuất mặc định qua `EngineDeps.attachment_text`; khi thiếu adapter, tìm kiếm vẫn khớp theo tên tệp.
 
-Trợ lý AI dùng port bất đồng bộ `vietmail_ports::AiProvider` (`summarize`, `translate`, `rewrite`, `smart_replies`), mỗi lệnh gọi nhận `AiConnection {config, api_key}` (key `Zeroizing`, `Debug` che) nên adapter không giữ bí mật nào. `Host` nối `vietmail_net::ai::HttpAiProvider` qua `EngineDeps.ai`: Claude `POST {endpoint}/v1/messages` (`x-api-key`, `anthropic-version`), OpenAI / LM Studio `POST {endpoint}/chat/completions` (Bearer), Gemini `POST {endpoint}/v1beta/models/{model}:generateContent` (`x-goog-api-key`), Ollama `POST {endpoint}/api/chat` (`stream: false`). Client cloud `https_only`, client local `no_proxy` với `localhost` ghim vào `127.0.0.1`/`::1`; kiểm tra lại chính sách endpoint trên URL thực gửi; không theo redirect; header key đánh dấu nhạy cảm; trả lời ≤ 2 MiB, thời gian ≤ 120 s; văn bản trả về bỏ ký tự điều khiển và dấu phân cách, ≤ 32 Ki ký tự.
+Trợ lý AI dùng port bất đồng bộ `vietmail_ports::AiProvider` (`summarize`, `translate`, `rewrite`, `smart_replies`), mỗi lệnh gọi nhận `AiConnection {config, api_key}` (key `Zeroizing`, `Debug` che) nên adapter không giữ bí mật nào. `Host` nối `vietmail_net::ai::HttpAiProvider` qua `EngineDeps.ai`: Claude `POST {endpoint}/v1/messages` (`x-api-key`, `anthropic-version`), OpenAI / DeepSeek / LM Studio `POST {endpoint}/chat/completions` (Bearer), Gemini `POST {endpoint}/v1beta/models/{model}:generateContent` (`x-goog-api-key`), Ollama `POST {endpoint}/api/chat` (`stream: false`). Client cloud `https_only`, client local `no_proxy` với `localhost` ghim vào `127.0.0.1`/`::1`; kiểm tra lại chính sách endpoint trên URL thực gửi; không theo redirect; header key đánh dấu nhạy cảm; trả lời ≤ 2 MiB, thời gian ≤ 120 s; văn bản trả về bỏ ký tự điều khiển và dấu phân cách, ≤ 32 Ki ký tự.
 
 Engine chỉ trích xuất tệp an toàn từ thư không mã hóa đã tải thân. Mỗi tệp tối đa 10 MiB, với ngân sách trích xuất 500 ms, giới hạn giải nén 16 MiB và tối đa 256 Ki ký tự đầu ra. Lỗi `limit_exceeded {text_extraction}` hoặc `invalid_input {attachment_text}` khiến engine bỏ qua nội dung tệp. Chỉ mục lấy tối đa 2 MiB văn bản đính kèm mỗi thư. Văn bản trích xuất và chỉ mục được giữ trong bộ nhớ.
 

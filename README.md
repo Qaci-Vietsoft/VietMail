@@ -27,12 +27,76 @@ Toolchain được pin trong `rust-toolchain.toml` (stable MSVC). Crate nằm tr
 | L6 | `ui-egui` (bản demo desktop, binary `vietmail-desktop`: lớp egui mỏng chỉ gọi `EngineFacade`; bố cục tạm, chỉnh theo thiết kế giao diện chính thức) |
 | Apps | `vietmail-cli` (CLI headless JSON), `vietmail-mcp` (cổng MCP stdio) — xem [`docs/engine-api.md`](docs/engine-api.md) |
 
-Chạy bản demo (Windows): `cargo run -p vietmail-ui-egui --bin vietmail-desktop -- --data-dir <thư mục>`. Lần đầu,
-thư mục trống được tạo sẵn hộp thư mẫu ngoại tuyến `an.nguyen@vietsoft.vn` (hội thoại, thư lừa đảo, bản tin, tệp
-đính kèm nguy hiểm, thư rác); nút **+ Tài khoản** thêm tài khoản thật (Gmail bằng mật khẩu ứng dụng, IMAP/SMTP khác,
-Stalwart JMAP). Bỏ `--data-dir` thì dùng `%LOCALAPPDATA%\VietMail`. Bộ vẽ: `wgpu` khi có GPU, tự chuyển sang `glow`
+Chạy độc lập trên Windows bằng `cargo run -p vietmail-ui-egui --bin vietmail-desktop -- --data-dir "<thư mục>"`.
+Khi chưa có tài khoản, chọn **Đăng nhập với Google** rồi cấp quyền trong trình duyệt mặc định.
+Khi trình duyệt trả kết quả, VietMail yêu cầu Windows đưa cửa sổ ứng dụng lên trước.
+Nếu biểu tượng VietMail chỉ nhấp nháy trên thanh tác vụ, hãy bấm vào đó để quay lại.
+VietMail tự nhận địa chỉ Gmail. Chọn **Xem thử hộp thư mẫu** nếu muốn tạo dữ liệu mẫu ngoại tuyến.
+Thư mục đã có tài khoản sẽ mở lại hộp thư cũ. Dùng **+ Tài khoản** để thêm tài khoản khác.
+Khi đăng nhập lại, chọn đúng địa chỉ cũ để giữ nguyên hộp thư và thư nháp.
+
+Trong danh sách hội thoại, dấu **Quan trọng** do Gmail đồng bộ chỉ để xem.
+Thao tác gắn cờ không thay đổi dấu này. Với địa chỉ cá nhân `gmail.com` hoặc `googlemail.com`,
+VietMail chỉ hiện thông báo người gửi ngoài tổ chức khi đã cấu hình tên miền tổ chức.
+Các cảnh báo giả mạo và liên kết đáng ngờ vẫn hoạt động.
+
+Khi đóng cửa sổ soạn, chuyển sang nháp khác hoặc thoát ứng dụng theo cách thông thường,
+VietMail đợi đính kèm xong và lưu thay đổi trên máy. Nếu lưu lỗi, cửa sổ soạn vẫn mở.
+Để tiếp tục soạn, chọn thư trong **Thư nháp** rồi bấm **Sửa bản nháp**. Chức năng này
+cần bản nháp đã lưu trên máy. Hãy bấm **Lưu nháp** trước khi buộc dừng ứng dụng.
+
+Trong **Hộp thư đi**, nếu chưa xác định được thư đã gửi thành công hay chưa, hãy mở
+**Thư đã gửi** trên máy chủ và đối chiếu người nhận, tiêu đề cùng thời gian. Sau khi
+đối chiếu, đánh dấu xác nhận và chọn **Xác nhận đã gửi** hoặc **Gửi lại**. Nếu vẫn
+chưa chắc, giữ nguyên thư trong hàng đợi để tránh gửi trùng.
+
+Bên đóng gói cần cung cấp OAuth client loại Desktop. VietMail ưu tiên biến môi trường
+`VIETMAIL_GOOGLE_CLIENT_ID` và `VIETMAIL_GOOGLE_CLIENT_SECRET`, sau đó đến `google-oauth.json` trong
+thư mục dữ liệu, tệp cùng tên cạnh EXE, cuối cùng là cấu hình lúc biên dịch. Nếu thiếu cấu hình,
+hãy báo bên phát hành. Không đưa tệp thông tin đăng nhập vào Git.
+
+Trong bản Preview Windows, mỗi tài khoản thư có một cấu hình AI riêng trong **Cài đặt → AI**;
+đăng nhập Gmail không tự liên kết tài khoản AI. Bản Desktop chỉ kết nối điểm cuối chính thức của
+nhà cung cấp, không chạy mô hình cục bộ và không dùng điểm cuối tùy chỉnh, kể cả khi mở hồ sơ cũ
+(dữ liệu thư và cấu hình cũ vẫn được giữ an toàn mà không kích hoạt).
+
+Để bật **Liên kết Google Gemini**, quản trị viên tạo OAuth client loại Desktop riêng cho Gemini
+và cấu hình ba biến
+môi trường `VIETMAIL_GEMINI_CLIENT_ID`, `VIETMAIL_GEMINI_CLIENT_SECRET` và
+`VIETMAIL_GEMINI_PROJECT`. Tài khoản cần thuộc một dự án **Google Cloud** đã bật
+**Generative Language API** và có quyền sử dụng hạn mức của dự án (`serviceusage.services.use`).
+[OAuth Gemini](https://ai.google.dev/gemini-api/docs/oauth) yêu cầu hai phạm vi
+`https://www.googleapis.com/auth/cloud-platform` (quyền Google Cloud rộng) và
+`https://www.googleapis.com/auth/generative-language.retriever`. Nếu gặp
+`ACCESS_TOKEN_SCOPE_INSUFFICIENT`, liên kết lại để xem và cấp các quyền mới.
+VietMail dùng các quyền này để gọi Gemini, không yêu cầu quyền Gmail trong luồng này. Nên dùng tài khoản
+thử có quyền tối thiểu. Đăng ký Google AI cá nhân không cấp hạn mức cho dự án. Khi liên
+kết, ứng dụng gửi một yêu cầu nhỏ để kiểm tra mô hình (không kèm nội dung thư) và có thể phát sinh
+chi phí. Nếu liên kết thất bại, phân biệt lỗi làm mới quyền Google với lỗi HTTP 401/403 khi gọi
+Gemini. Khi có mã nguyên nhân được nhận diện, ví dụ `SERVICE_DISABLED` hoặc `USER_PROJECT_DENIED`,
+hãy ghi lại mã này cùng trạng thái HTTP. Nếu gặp HTTP 429, kiểm tra [hạn mức của dự án và mô hình](https://aistudio.google.com/rate-limit).
+HTTP 408/504 cho biết yêu cầu hết thời gian chờ. Với HTTP 503, thử lại sau.
+Không chia sẻ khóa, token hay tệp OAuth.
+
+Refresh token được lưu trong kho bí mật của hệ điều hành; thao tác xóa/gỡ liên kết sẽ xóa
+thông tin này cục bộ trên máy. Để thu hồi quyền phía Google, vào [kết nối tài khoản](https://myaccount.google.com/connections). Do đăng nhập ChatGPT cần phê duyệt đối tác còn Claude cần máy chủ
+backend, hiện tại ứng dụng chỉ hỗ trợ thêm **BYOK** (API key tùy chọn) cho **OpenAI**, **Claude**
+và **Gemini** qua điểm cuối chính thức. Mọi thao tác AI đọc nội dung thư đều yêu cầu người dùng xác
+nhận tường minh trước khi gửi, mặc định loại tệp đính kèm, chặn thư mã hóa S/MIME hoặc OpenPGP và
+không bao giờ tự động gửi thư.
+
+Khi chạy độc lập và bỏ `--data-dir`, VietMail dùng `%LOCALAPPDATA%\VietMail`. Bộ vẽ dùng `wgpu` khi có GPU, tự chuyển sang `glow`
 (OpenGL) trên Remote Desktop hoặc máy không có GPU; ép bằng `--renderer glow` hoặc `VIETMAIL_RENDERER=glow`
 (bản dựng chỉ có `glow`: `--no-default-features`).
+Nếu cửa sổ không mở được, hoặc không tạo được thư mục dữ liệu hay phần chạy nền, VietMail hiện hộp
+thoại lỗi tiếng Việt kèm cách xử lý, ví dụ thử bộ vẽ còn lại.
+
+Bản Preview nội bộ cho tester dựng với tính năng `preview-profile`:
+`cargo build -p vietmail-ui-egui --bin vietmail-desktop --release --locked --features preview-profile`.
+Bấm đúp EXE này sẽ mở hồ sơ riêng `%LOCALAPPDATA%\VietMail-Preview-20261214-R2`, bỏ qua `FECO_APP_DATA_DIR`
+và không chạm vào `%LOCALAPPDATA%\VietMail`. `--data-dir` (khác rỗng) vẫn được ưu tiên. Nếu không
+có `%LOCALAPPDATA%` hợp lệ, app báo lỗi và không mở. Bản dựng thường và bản chạy qua V-Launcher
+giữ nguyên hành vi. Không dùng tính năng này cho bản phát hành.
 
 Cổng chất lượng (chạy trước mỗi commit):
 

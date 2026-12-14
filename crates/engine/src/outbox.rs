@@ -100,7 +100,7 @@ impl Core {
                 }
             }
         };
-        let raw = self.secure_outgoing(&draft, self.build_draft(&draft)?)?;
+        let raw = self.secure_outgoing(&draft, self.build_outgoing(&draft)?)?;
         let mime = self.put_blob(account, &raw)?;
         let item = OutboxItem {
             id: OutboxItemId::new(),

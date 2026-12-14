@@ -174,6 +174,16 @@ impl Core {
         })
     }
 
+    /// The RFC 5322 bytes of the message actually sent. It carries its own `Message-ID`, never
+    /// the one of the copies uploaded to `Drafts`: Gmail merges messages sharing a `Message-ID`,
+    /// so the sent copy would fold into the draft (no `Sent` entry, and removing the draft
+    /// afterwards would take the sent message with it).
+    pub(crate) fn build_outgoing(&self, draft: &Draft) -> Result<Vec<u8>, ErrorCode> {
+        let mut sent = draft.clone();
+        sent.message_id = new_message_id(&domain_of(&draft.from));
+        self.build_draft(&sent)
+    }
+
     /// Persists a draft and its copy in `Drafts`, queuing the upload.
     pub(crate) fn save_draft(&self, mut draft: Draft) -> Result<Draft, ErrorCode> {
         let account = draft.account;

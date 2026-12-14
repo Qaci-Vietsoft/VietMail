@@ -358,3 +358,43 @@ async fn an_agent_draft_keeps_its_mark_through_edits_and_a_user_draft_has_none()
 
     assert!(!create(&h, a, DraftKind::New).await.created_by_agent, "a user's own draft is not marked");
 }
+
+fn header<'a>(raw: &'a str, name: &str) -> Option<&'a str> {
+    raw.lines().take_while(|l| !l.is_empty()).find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.eq_ignore_ascii_case(name).then(|| v.trim())
+    })
+}
+
+/// Gmail merges messages sharing a `Message-ID`: the sent message must not reuse the id of the
+/// copy uploaded to `Drafts`, or it folds into the draft and never shows in `Sent`. Cc and Bcc
+/// are in the envelope; Bcc stays out of the headers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sent_draft_gets_its_own_message_id_and_reaches_cc_and_bcc() {
+    let (h, server, a) = setup(Flavor::Gmail, "me@gmail.example").await;
+    let d = create(&h, a, DraftKind::New).await;
+    let content = DraftContent {
+        to: vec![EmailAddress::new("a@gmail.example")],
+        cc: vec![EmailAddress::new("c@gmail.example")],
+        bcc: vec![EmailAddress::new("hidden@gmail.example")],
+        subject: "Cc và Bcc".into(),
+        text: "body".into(),
+        ..DraftContent::default()
+    };
+    h.exec(Command::UpdateDraft { account: a, draft: d.id, content }).await;
+    h.sync(a).await;
+    send(&h, a, d.id, SendSchedule::Now).await;
+    h.exec(Command::ProcessOutbox { account: a }).await;
+
+    let submitted = server.st().submitted.clone();
+    assert_eq!(submitted.len(), 1);
+    let request = &submitted[0];
+    let rcpts: Vec<&str> = request.recipients.iter().map(|r| r.addr.as_str()).collect();
+    assert_eq!(rcpts, ["a@gmail.example", "c@gmail.example", "hidden@gmail.example"]);
+    let raw = String::from_utf8_lossy(&request.raw).replace("\r\n", "\n");
+    assert!(header(&raw, "Cc").is_some_and(|v| v.contains("c@gmail.example")));
+    assert!(header(&raw, "Bcc").is_none() && !raw.contains("hidden@gmail.example"), "Bcc never in the headers");
+    let sent_id = header(&raw, "Message-ID").unwrap().trim_matches(['<', '>']);
+    assert_ne!(sent_id, d.message_id, "the sent message must not share the draft's Message-ID");
+    assert!(draft(&h, a, d.id).await.is_none(), "the draft is gone once sent");
+}

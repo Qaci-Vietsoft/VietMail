@@ -29,7 +29,7 @@ vietmail-platform-win.workspace = true
 vietmail-host = { workspace = true, features = ["seed"] }
 # No `default_fonts`: egui's bundled fonts are OFL / Ubuntu-font licensed (not in deny.toml) and
 # lack Vietnamese letters; the Windows system fonts are used instead.
-eframe = { version = "0.38", default-features = false, features = ["glow", "accesskit"] }
+eframe = { version = "0.38", default-features = false, features = ["glow", "accesskit", "clipboard"] }
 rfd = { version = "0.18", default-features = false }
 serde.workspace = true
 serde_json.workspace = true

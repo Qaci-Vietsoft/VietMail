@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use support::{HttpRequest, Pki, listen, serve_https};
+use support::{HttpRequest, Pki, listen, read_http, serve_https, write_http};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use vietmail_core_types::{
     AccountId, EmailAddress, ErrorCode, JmapEmailId, Keyword, RequiredCapability, ServerMailboxRef, ServerMessageRef,
     UtcTimestamp,
@@ -424,4 +425,138 @@ async fn jmap_shared_rights_vacation_include_and_delayed_submission_run_over_tls
     assert!(submitted.scheduled_on_server);
     assert_eq!(submitted.submission_id.as_deref(), Some("Scheduled"));
     backend.cancel_submission(submitted.submission_id.as_deref().unwrap()).await.unwrap();
+}
+
+#[derive(Default)]
+struct JmapWireCounters {
+    tls_connections: AtomicUsize,
+    session_gets: AtomicUsize,
+    event_gets: AtomicUsize,
+    event_pings_sent: AtomicUsize,
+    api_posts: AtomicUsize,
+    method_calls: AtomicUsize,
+    email_changes_calls: AtomicUsize,
+    email_get_calls: AtomicUsize,
+}
+
+impl JmapWireCounters {
+    fn reset(&self) {
+        self.tls_connections.store(0, Ordering::SeqCst);
+        self.session_gets.store(0, Ordering::SeqCst);
+        self.event_gets.store(0, Ordering::SeqCst);
+        self.event_pings_sent.store(0, Ordering::SeqCst);
+        self.api_posts.store(0, Ordering::SeqCst);
+        self.method_calls.store(0, Ordering::SeqCst);
+        self.email_changes_calls.store(0, Ordering::SeqCst);
+        self.email_get_calls.store(0, Ordering::SeqCst);
+    }
+}
+
+/// Measures steady-state wire work of silent fallback cycles on JMAP over TLS/HTTP:
+/// each silent timeout tears down the open EventSource SSE stream (forcing a new TLS connection
+/// and `GET /jmap/events` on the next wait) and still issues a 3-call `POST /jmap/api`.
+#[tokio::test]
+async fn jmap_silent_fallback_measures_sse_churn_and_changes_polling_work() {
+    let pki = Pki::new();
+    let (listener, port) = listen().await;
+    let acceptor = pki.acceptor(&[b"http/1.1"]);
+    let counters = Arc::new(JmapWireCounters::default());
+    let c = counters.clone();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            let c = c.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else { return };
+                c.tls_connections.fetch_add(1, Ordering::SeqCst);
+                while let Some(req) = read_http(&mut tls).await {
+                    match (req.method.as_str(), req.path.split('?').next().unwrap_or_default()) {
+                        ("GET", "/jmap/session") => {
+                            c.session_gets.fetch_add(1, Ordering::SeqCst);
+                            write_http(&mut tls, 200, "application/json", session_json(port).as_bytes()).await;
+                        }
+                        ("GET", "/jmap/events") => {
+                            c.event_gets.fetch_add(1, Ordering::SeqCst);
+                            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n\r\n";
+                            let ping = "event: ping\ndata: {\"interval\":60}\n\n";
+                            let chunk = format!("{:x}\r\n{ping}\r\n", ping.len());
+                            if tls.write_all(head.as_bytes()).await.is_ok()
+                                && tls.write_all(chunk.as_bytes()).await.is_ok()
+                                && tls.flush().await.is_ok()
+                            {
+                                c.event_pings_sent.fetch_add(1, Ordering::SeqCst);
+                                let mut buf = [0_u8; 64];
+                                let _ = tls.read(&mut buf).await;
+                            }
+                            return;
+                        }
+                        ("POST", "/jmap/api") => {
+                            c.api_posts.fetch_add(1, Ordering::SeqCst);
+                            let body: Value = serde_json::from_slice(&req.body).unwrap();
+                            let calls = body["methodCalls"].as_array().unwrap();
+                            c.method_calls.fetch_add(calls.len(), Ordering::SeqCst);
+                            let responses: Vec<Value> = calls
+                                .iter()
+                                .map(|call| {
+                                    let (method, id) = (call[0].as_str().unwrap(), call[2].as_str().unwrap());
+                                    match method {
+                                        "Email/changes" => {
+                                            c.email_changes_calls.fetch_add(1, Ordering::SeqCst);
+                                            json!([method, {"oldState": "s1", "newState": "s1", "hasMoreChanges": false, "created": [], "updated": [], "destroyed": []}, id])
+                                        }
+                                        "Email/get" => {
+                                            c.email_get_calls.fetch_add(1, Ordering::SeqCst);
+                                            json!([method, {"state": "s1", "list": [], "notFound": []}, id])
+                                        }
+                                        _ => json!(["error", {"type": "unknownMethod"}, id]),
+                                    }
+                                })
+                                .collect();
+                            let payload = json!({"methodResponses": responses, "sessionState": "st"}).to_string();
+                            write_http(&mut tls, 200, "application/json", payload.as_bytes()).await;
+                        }
+                        _ => write_http(&mut tls, 404, "application/json", b"{}").await,
+                    }
+                }
+            });
+        }
+    });
+
+    let b = JmapBackend::new(JmapConfig {
+        account: AccountId::new(),
+        session_url: format!("https://localhost:{port}/jmap/session"),
+        credentials: Credentials::Password { user: "alice@company.example".into(), password: Zeroizing::new("pw".into()) },
+        http: HttpClient::new(&pki.trust(), T).unwrap(),
+        clock: Arc::new(SystemClock::new()),
+        jmap_account: None,
+    });
+
+    // Warm-up: cache session and establish the pooled API keep-alive connection.
+    let mut req = ChangesRequest {
+        scope: SyncScope::Account,
+        since: Some(SyncCursor::Jmap { state: "s1".into() }),
+        window_start: None,
+    };
+    let ChangesOutcome::Changes { changes } = b.fetch_changes(&req).await.unwrap() else { panic!() };
+    req.since = Some(changes.cursor);
+    assert_eq!(counters.session_gets.load(Ordering::SeqCst), 1);
+    assert_eq!(counters.api_posts.load(Ordering::SeqCst), 1);
+    assert_eq!(counters.method_calls.load(Ordering::SeqCst), 3);
+
+    // Measure 3 consecutive silent fallback cycles at steady state.
+    counters.reset();
+    for _ in 0..3 {
+        assert_eq!(b.wait_for_change(Duration::from_millis(40)).await.unwrap(), PushSignal::Idle);
+        let ChangesOutcome::Changes { changes } = b.fetch_changes(&req).await.unwrap() else { panic!() };
+        assert!(changes.upserted.is_empty() && changes.destroyed.is_empty());
+        req.since = Some(changes.cursor);
+    }
+    assert_eq!(counters.session_gets.load(Ordering::SeqCst), 0, "session stays cached");
+    assert_eq!(counters.event_gets.load(Ordering::SeqCst), 3, "1 new SSE GET per silent cycle");
+    assert_eq!(counters.event_pings_sent.load(Ordering::SeqCst), 3, "live SSE stream with ping is still dropped");
+    assert_eq!(counters.tls_connections.load(Ordering::SeqCst), 3, "dropping open SSE forces 1 new TLS handshake per cycle");
+    assert_eq!(counters.api_posts.load(Ordering::SeqCst), 3, "1 POST /jmap/api per silent cycle");
+    assert_eq!(counters.email_changes_calls.load(Ordering::SeqCst), 3, "1 Email/changes per silent cycle");
+    assert_eq!(counters.email_get_calls.load(Ordering::SeqCst), 6, "2 Email/get back-refs per silent cycle");
+    assert_eq!(counters.method_calls.load(Ordering::SeqCst), 9, "3 JMAP method calls per silent cycle");
 }

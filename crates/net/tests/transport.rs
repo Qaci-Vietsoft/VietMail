@@ -3,6 +3,7 @@
 
 mod support;
 
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -631,4 +632,224 @@ async fn imap_namespace_shares_become_their_own_read_only_accounts() {
     assert_eq!(smtp.matches("AUTH PLAIN").count(), 1, "{smtp}");
     assert!(smtp.contains(&format!("MAIL FROM:<me@company.example> HOLDUNTIL={}\r\n", at.to_rfc3339())), "{smtp}");
     assert!(smtp.contains("Hold this message"));
+}
+
+#[derive(Default)]
+struct ImapWireCounters {
+    connections: AtomicUsize,
+    authenticate: AtomicUsize,
+    list: AtomicUsize,
+    select: AtomicUsize,
+    idle: AtomicUsize,
+    done: AtomicUsize,
+    uid_search: AtomicUsize,
+    uid_fetch: AtomicUsize,
+}
+
+impl ImapWireCounters {
+    fn reset(&self) {
+        self.connections.store(0, Ordering::SeqCst);
+        self.authenticate.store(0, Ordering::SeqCst);
+        self.list.store(0, Ordering::SeqCst);
+        self.select.store(0, Ordering::SeqCst);
+        self.idle.store(0, Ordering::SeqCst);
+        self.done.store(0, Ordering::SeqCst);
+        self.uid_search.store(0, Ordering::SeqCst);
+        self.uid_fetch.store(0, Ordering::SeqCst);
+    }
+}
+
+/// Starts a multi-connection TLS IMAP stand-in that counts wire commands per fallback cycle.
+async fn counting_imap_server(
+    pki: &Pki,
+    condstore: bool,
+    modseq: Arc<AtomicU64>,
+) -> (u16, Arc<ImapWireCounters>) {
+    let acceptor = pki.acceptor(&[]);
+    let (listener, port) = listen().await;
+    let counters = Arc::new(ImapWireCounters::default());
+    let c = counters.clone();
+    let caps = if condstore {
+        "IMAP4rev1 AUTH=PLAIN SASL-IR IDLE CONDSTORE UIDPLUS"
+    } else {
+        "IMAP4rev1 AUTH=PLAIN SASL-IR IDLE UIDPLUS"
+    };
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            let c = c.clone();
+            let modseq = modseq.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else { return };
+                c.connections.fetch_add(1, Ordering::SeqCst);
+                let t = Transcript::default();
+                write(&mut tls, "* OK ready\r\n").await;
+                let h1 = "Subject: One\r\nFrom: a@b.example\r\n\r\n";
+                let h2 = "Subject: Two\r\nFrom: b@b.example\r\n\r\n";
+                while let Some(line) = read_line(&mut tls, &t).await {
+                    let Some((tag, cmd)) = line.split_once(' ') else { continue };
+                    let upper = cmd.to_ascii_uppercase();
+                    if upper == "IDLE" {
+                        c.idle.fetch_add(1, Ordering::SeqCst);
+                        write(&mut tls, "+ idling\r\n").await;
+                        if read_line(&mut tls, &t).await.as_deref() == Some("DONE") {
+                            c.done.fetch_add(1, Ordering::SeqCst);
+                            write(&mut tls, &format!("{tag} OK idle done\r\n")).await;
+                        } else {
+                            return;
+                        }
+                    } else if upper == "CAPABILITY" {
+                        write(&mut tls, &format!("* CAPABILITY {caps}\r\n{tag} OK done\r\n")).await;
+                    } else if upper.starts_with("AUTHENTICATE") {
+                        c.authenticate.fetch_add(1, Ordering::SeqCst);
+                        write(&mut tls, &format!("{tag} OK [CAPABILITY {caps}] signed in\r\n")).await;
+                    } else if upper.starts_with("LIST") {
+                        c.list.fetch_add(1, Ordering::SeqCst);
+                        write(&mut tls, &format!("* LIST (\\HasNoChildren) \"/\" INBOX\r\n{tag} OK listed\r\n")).await;
+                    } else if upper.starts_with("SELECT") {
+                        c.select.fetch_add(1, Ordering::SeqCst);
+                        let m = modseq.load(Ordering::SeqCst);
+                        let modseq_line = if condstore {
+                            format!("* OK [HIGHESTMODSEQ {m}] m\r\n")
+                        } else {
+                            String::new()
+                        };
+                        write(
+                            &mut tls,
+                            &format!(
+                                "* 2 EXISTS\r\n* OK [UIDVALIDITY 7] v\r\n* OK [UIDNEXT 3] n\r\n{modseq_line}{tag} OK [READ-WRITE] selected\r\n"
+                            ),
+                        )
+                        .await;
+                    } else if upper.starts_with("UID SEARCH") {
+                        c.uid_search.fetch_add(1, Ordering::SeqCst);
+                        write(&mut tls, &format!("* SEARCH 1 2\r\n{tag} OK searched\r\n")).await;
+                    } else if upper.starts_with("UID FETCH") {
+                        c.uid_fetch.fetch_add(1, Ordering::SeqCst);
+                        let m = modseq.load(Ordering::SeqCst);
+                        let untagged = if upper.contains("BODY.PEEK[HEADER]") {
+                            let ms = if condstore { format!(" MODSEQ ({m})") } else { String::new() };
+                            format!(
+                                "* 1 FETCH (UID 1 FLAGS () RFC822.SIZE 120 INTERNALDATE \"17-Jul-2026 02:44:25 +0700\"{ms} BODY[HEADER] {{{}}}\r\n{h1})\r\n\
+                                 * 2 FETCH (UID 2 FLAGS () RFC822.SIZE 80 INTERNALDATE \"18-Jul-2026 02:44:25 +0700\"{ms} BODY[HEADER] {{{}}}\r\n{h2})\r\n",
+                                h1.len(),
+                                h2.len()
+                            )
+                        } else if upper.ends_with("(UID)") {
+                            String::new()
+                        } else if upper.contains("CHANGEDSINCE") {
+                            if m > 42 {
+                                format!(
+                                    "* 1 FETCH (UID 1 FLAGS (\\Seen) RFC822.SIZE 120 INTERNALDATE \"17-Jul-2026 02:44:25 +0700\" MODSEQ ({m}))\r\n"
+                                )
+                            } else {
+                                String::new()
+                            }
+                        } else {
+                            "* 1 FETCH (UID 1 FLAGS () RFC822.SIZE 120 INTERNALDATE \"17-Jul-2026 02:44:25 +0700\")\r\n\
+                             * 2 FETCH (UID 2 FLAGS () RFC822.SIZE 80 INTERNALDATE \"18-Jul-2026 02:44:25 +0700\")\r\n"
+                                .to_owned()
+                        };
+                        write(&mut tls, &format!("{untagged}{tag} OK fetched\r\n")).await;
+                    } else if upper == "LOGOUT" {
+                        write(&mut tls, &format!("* BYE\r\n{tag} OK bye\r\n")).await;
+                        return;
+                    } else {
+                        write(&mut tls, &format!("{tag} BAD unexpected\r\n")).await;
+                    }
+                }
+            });
+        }
+    });
+    (port, counters)
+}
+
+/// Measures steady-state wire work of silent fallback cycles on CONDSTORE IMAP (e.g. Gmail/Dovecot)
+/// and verifies silent flag changes are still picked up once `HIGHESTMODSEQ` advances.
+#[tokio::test]
+async fn imap_condstore_silent_fallback_measures_idle_work_and_catches_silent_flag_change() {
+    let pki = Pki::new();
+    let modseq = Arc::new(AtomicU64::new(42));
+    let (port, counters) = counting_imap_server(&pki, true, modseq.clone()).await;
+    let inbox = MailboxId::new();
+    let b = backend(&pki, port, inbox);
+
+    // Warm-up: initial full sync + fresh IDLE session + catch-up pass.
+    let initial = ChangesRequest { scope: SyncScope::Mailbox { id: inbox }, since: None, window_start: None };
+    let ChangesOutcome::Changes { changes } = b.fetch_changes(&initial).await.unwrap() else { panic!() };
+    let mut req = ChangesRequest { scope: SyncScope::Mailbox { id: inbox }, since: Some(changes.cursor), window_start: None };
+    assert_eq!(b.wait_for_change(Duration::from_millis(25)).await.unwrap(), PushSignal::Changed);
+    let ChangesOutcome::Changes { changes } = b.fetch_changes(&req).await.unwrap() else { panic!() };
+    req.since = Some(changes.cursor);
+    assert_eq!(counters.connections.load(Ordering::SeqCst), 2, "one sync session + one IDLE session");
+
+    // Measure 3 consecutive silent fallback cycles at steady state.
+    counters.reset();
+    for _ in 0..3 {
+        assert_eq!(b.wait_for_change(Duration::from_millis(25)).await.unwrap(), PushSignal::Idle);
+        let ChangesOutcome::Changes { changes } = b.fetch_changes(&req).await.unwrap() else { panic!() };
+        assert!(changes.upserted.is_empty() && changes.destroyed.is_empty());
+        req.since = Some(changes.cursor);
+    }
+    assert_eq!(counters.connections.load(Ordering::SeqCst), 0, "both TLS sessions reused");
+    assert_eq!(counters.authenticate.load(Ordering::SeqCst), 0);
+    assert_eq!(counters.list.load(Ordering::SeqCst), 0);
+    assert_eq!(counters.idle.load(Ordering::SeqCst), 3, "1 IDLE per silent cycle");
+    assert_eq!(counters.done.load(Ordering::SeqCst), 3, "1 DONE per silent cycle");
+    assert_eq!(counters.select.load(Ordering::SeqCst), 3, "1 SELECT INBOX per silent cycle");
+    assert_eq!(counters.uid_search.load(Ordering::SeqCst), 0);
+    assert_eq!(counters.uid_fetch.load(Ordering::SeqCst), 0, "CONDSTORE UpToDate avoids UID FETCH");
+
+    // Silent flag update without IDLE push: next fallback cycle catches it via CHANGEDSINCE.
+    counters.reset();
+    modseq.store(43, Ordering::SeqCst);
+    assert_eq!(b.wait_for_change(Duration::from_millis(25)).await.unwrap(), PushSignal::Idle);
+    let ChangesOutcome::Changes { changes } = b.fetch_changes(&req).await.unwrap() else { panic!() };
+    assert_eq!(changes.upserted.len(), 1);
+    assert_eq!(changes.upserted[0].keywords.iter().map(|k| k.as_str()).collect::<Vec<_>>(), vec!["$seen"]);
+    assert_eq!(counters.select.load(Ordering::SeqCst), 1);
+    assert_eq!(counters.uid_fetch.load(Ordering::SeqCst), 2, "new-arrival probe + CHANGEDSINCE fetch");
+}
+
+/// Measures steady-state wire work of silent fallback cycles on plain IMAP without CONDSTORE:
+/// first incremental pass also triggers an expunge scan, and every steady-state cycle still
+/// rescans the full window flags (`SELECT` + `UID SEARCH` + 2× `UID FETCH` + `IDLE`/`DONE`).
+#[tokio::test]
+async fn imap_without_condstore_silent_fallback_measures_window_flag_rescan_work() {
+    let pki = Pki::new();
+    let modseq = Arc::new(AtomicU64::new(0));
+    let (port, counters) = counting_imap_server(&pki, false, modseq).await;
+    let inbox = MailboxId::new();
+    let b = backend(&pki, port, inbox);
+
+    let initial = ChangesRequest { scope: SyncScope::Mailbox { id: inbox }, since: None, window_start: None };
+    let ChangesOutcome::Changes { changes } = b.fetch_changes(&initial).await.unwrap() else { panic!() };
+    let mut req = ChangesRequest { scope: SyncScope::Mailbox { id: inbox }, since: Some(changes.cursor), window_start: None };
+    assert_eq!(b.wait_for_change(Duration::from_millis(25)).await.unwrap(), PushSignal::Changed);
+
+    // First incremental pass after Full has no `exists_after_sync` baseline yet -> includes expunge scan.
+    counters.reset();
+    let ChangesOutcome::Changes { changes } = b.fetch_changes(&req).await.unwrap() else { panic!() };
+    assert!(changes.present.is_some(), "first incremental pass runs expunge scan");
+    assert_eq!(counters.select.load(Ordering::SeqCst), 1);
+    assert_eq!(counters.uid_search.load(Ordering::SeqCst), 2, "window search + present_refs expunge scan");
+    assert_eq!(counters.uid_fetch.load(Ordering::SeqCst), 2, "new-arrival probe + window flag fetch");
+    req.since = Some(changes.cursor);
+
+    // Measure 3 consecutive steady-state silent fallback cycles (`exists_after_sync` now seeded).
+    counters.reset();
+    for _ in 0..3 {
+        assert_eq!(b.wait_for_change(Duration::from_millis(25)).await.unwrap(), PushSignal::Idle);
+        let ChangesOutcome::Changes { changes } = b.fetch_changes(&req).await.unwrap() else { panic!() };
+        assert_eq!(changes.upserted.len(), 2, "every idle pass re-fetches all window flags");
+        assert!(changes.present.is_none(), "steady-state EXISTS match skips expunge scan");
+        req.since = Some(changes.cursor);
+    }
+    assert_eq!(counters.connections.load(Ordering::SeqCst), 0, "both TLS sessions reused");
+    assert_eq!(counters.list.load(Ordering::SeqCst), 0);
+    assert_eq!(counters.idle.load(Ordering::SeqCst), 3, "1 IDLE per silent cycle");
+    assert_eq!(counters.done.load(Ordering::SeqCst), 3, "1 DONE per silent cycle");
+    assert_eq!(counters.select.load(Ordering::SeqCst), 3, "1 SELECT INBOX per silent cycle");
+    assert_eq!(counters.uid_search.load(Ordering::SeqCst), 3, "1 window UID SEARCH per silent cycle");
+    assert_eq!(counters.uid_fetch.load(Ordering::SeqCst), 6, "2 UID FETCH per silent cycle (uid_next:* + window flags)");
 }

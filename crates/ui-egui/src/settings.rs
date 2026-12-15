@@ -323,8 +323,13 @@ impl Settings {
         };
         ui.label("Chữ ký cho thư mới (đồng bộ lên máy chủ nếu hỗ trợ):");
         ui.add(TextEdit::multiline(new_message).desired_rows(4).desired_width(f32::INFINITY));
-        ui.label("Chữ ký khi trả lời / chuyển tiếp:");
-        ui.add(TextEdit::multiline(reply).desired_rows(3).desired_width(f32::INFINITY));
+        ui.label("Chữ ký khi trả lời / chuyển tiếp (đặt trên phần trích dẫn):");
+        ui.add(
+            TextEdit::multiline(reply)
+                .hint_text("Trống: dùng chữ ký thư mới")
+                .desired_rows(3)
+                .desired_width(f32::INFINITY),
+        );
         if ui.button(RichText::new("Lưu chữ ký").strong()).clicked() {
             let block =
                 |t: &str| (!t.trim().is_empty()).then(|| SignatureBlock { text: t.to_owned(), html: String::new() });

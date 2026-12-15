@@ -1,29 +1,37 @@
-//! The compose window: a draft's fields, the rich-text toolbar (format, link, table, picture,
-//! emoji, spelling), signing / encryption, attachments, scheduled send, save / send / discard.
-//! Toolbar entries carry line icons (no emoji in the chrome); the emoji picker only inserts
-//! emoji into the message text.
+//! The compose window, Gmail style: a floating window at the bottom right (minimize, maximize
+//! to a large dialog over a dimmed window, close), recipients as chips with suggestions from
+//! the people the user wrote to, a body that shows bold / italic / underline live, the
+//! signature under it and the quoted history behind "•••", and a footer with Gửi and its
+//! send-later menu, files, "…" (spelling, salutation, dictation, table, emoji, templates,
+//! security, options), the save status and the bin. Toolbar entries carry line icons (no emoji
+//! in the chrome); the emoji picker only inserts emoji into the message text.
 //!
 //! The window edits a copy of the draft's content; the engine sees it on save or send
 //! ([`Command::UpdateDraft`]), so every rule (signature, missing-attachment reminder, outbox)
-//! stays the engine's. Rich mode writes light markup ([`crate::rich`]) and sends its HTML.
+//! stays the engine's. Gửi is checked here first (recipients, sizes, a forgotten file), since
+//! the window closes as soon as the send starts. Rich mode writes light markup
+//! ([`crate::rich`]) and sends its HTML.
 //!
-//! The account's signature is shown in its own field under the body: the engine appends it
-//! after the `-- ` separator when the message is built. Leaving it untouched lets the engine
-//! swap it for the new account's one when the sending account changes.
+//! The account's signature is shown in its own field under the body: the engine puts it after
+//! the `-- ` separator, above a reply's quoted history, when the message is built. Leaving it
+//! untouched lets the engine swap it for the new account's one when the sending account changes.
 
 use std::time::{Duration, Instant};
 
+use eframe::egui::{self, Color32, Rect, Vec2};
 use vietmail_core_types::{
     AccountId, DictationChunk, DictationTarget, DraftId, EmailAddress, ErrorCode, MessageId, UtcTimestamp,
 };
 use vietmail_engine::{
-    Draft, DraftAttachment, DraftContent, SecureProtocol, SecurityOptions, SignatureBlock, insert_dictation,
+    Draft, DraftAttachment, DraftContent, DraftKind, SecureProtocol, SecurityOptions, SignatureBlock, insert_dictation,
 };
+use vietmail_ports::BlobRef;
 
 use crate::icons::{self, Icon};
-use crate::theme::{Palette, Tone};
+use crate::recipients::{self, Chip, RecipientField};
+use crate::theme::{self, Palette, Tone};
 use crate::widgets::{self, Kind};
-use crate::{rich, texts};
+use crate::{rich, send_later, texts};
 
 /// Pause after the last edit before autosaving locally.
 pub const AUTOSAVE_IDLE: Duration = Duration::from_secs(2);
@@ -120,6 +128,10 @@ pub enum ComposeIntent {
     StartDictation,
     PauseDictation,
     StopDictation,
+    /// Replace the subject, text and files with a template's ("…" › Mẫu thư).
+    UseTemplate {
+        kind: DraftKind,
+    },
 }
 
 pub(crate) struct DictationSession {
@@ -162,6 +174,143 @@ impl DictationSession {
     }
 }
 
+/// How the compose window sits on the screen.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WindowMode {
+    /// 540×520, bottom-right, over the reading pane (Gmail's docked window).
+    #[default]
+    Normal,
+    /// The title bar only, bottom-right.
+    Minimized,
+    /// A large dialog in the middle of a dimmed window.
+    Maximized,
+}
+
+/// Size of the normal window.
+pub const NORMAL_SIZE: Vec2 = Vec2::new(540.0, 520.0);
+/// Height of the title bar (all of a minimized window).
+pub const TITLE_HEIGHT: f32 = 40.0;
+const MINIMIZED_WIDTH: f32 = 300.0;
+/// Gap to the main window's edges.
+const EDGE: f32 = 16.0;
+const MAXIMIZED_MARGIN: Vec2 = Vec2::new(48.0, 32.0);
+const MAXIMIZED_WIDTH: f32 = 1100.0;
+
+/// Where the window of `mode` goes on `screen` (the main window's content area).
+#[must_use]
+pub fn frame_rect(mode: WindowMode, screen: Rect) -> Rect {
+    let fit = |want: Vec2, margin: Vec2| Vec2::new(want.x.min(screen.width() - 2.0 * margin.x), want.y.min(screen.height() - 2.0 * margin.y));
+    match mode {
+        WindowMode::Normal => {
+            let size = fit(NORMAL_SIZE, Vec2::splat(EDGE));
+            Rect::from_min_size(screen.max - Vec2::splat(EDGE) - size, size)
+        }
+        WindowMode::Minimized => {
+            let size = fit(Vec2::new(MINIMIZED_WIDTH, TITLE_HEIGHT), Vec2::splat(EDGE));
+            Rect::from_min_size(screen.max - Vec2::splat(EDGE) - size, size)
+        }
+        WindowMode::Maximized => {
+            let size = fit(Vec2::new(MAXIMIZED_WIDTH, f32::INFINITY), MAXIMIZED_MARGIN);
+            Rect::from_center_size(screen.center(), size)
+        }
+    }
+}
+
+/// Largest total of files one message may carry (Gmail's limit).
+pub const ATTACHMENT_LIMIT: u64 = 25 * 1024 * 1024;
+
+/// Bytes of a stored file.
+#[must_use]
+pub fn blob_size(blob: &BlobRef) -> u64 {
+    match blob {
+        BlobRef::Inline { bytes } => u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        BlobRef::Sha256 { size, .. } => *size,
+    }
+}
+
+/// When the files (name, bytes) add up to more than `limit`: the ones to leave out, largest
+/// first, until the rest fits.
+#[must_use]
+pub fn oversize(files: &[(&str, u64)], limit: u64) -> Option<Vec<String>> {
+    let mut total: u64 = files.iter().map(|(_, size)| *size).sum();
+    if total <= limit {
+        return None;
+    }
+    let mut by_size: Vec<&(&str, u64)> = files.iter().collect();
+    by_size.sort_by_key(|f| std::cmp::Reverse(f.1));
+    let mut out = Vec::new();
+    for (name, size) in by_size {
+        if total <= limit {
+            break;
+        }
+        total -= size;
+        out.push((*name).to_owned());
+    }
+    Some(out)
+}
+
+/// `1,5 MB`, `320 KB`.
+#[must_use]
+pub fn size_label(bytes: u64) -> String {
+    const MB: u64 = 1024 * 1024;
+    if bytes >= MB {
+        let tenths = (bytes * 10 + MB / 2) / MB;
+        format!("{},{} MB", tenths / 10, tenths % 10)
+    } else {
+        format!("{} KB", bytes.div_ceil(1024).max(1))
+    }
+}
+
+/// The phrase of a forgotten-attachment reminder, if one is due: the subject or the new text
+/// says a file is attached, none is, and the user has not said to send anyway.
+#[must_use]
+pub fn needs_attachment_prompt(subject: &str, text: &str, has_files: bool, acknowledged: bool) -> Option<String> {
+    if has_files || acknowledged {
+        return None;
+    }
+    vietmail_model::attachment_mention(subject, text)
+}
+
+/// What the compose window needs from the app each frame.
+pub struct ComposeEnv<'a> {
+    /// The accounts the draft may move to (id, address).
+    pub accounts: &'a [(AccountId, String)],
+    /// "Dùng mẫu": the templates offered, by name.
+    pub templates: &'a [(String, DraftKind)],
+    pub now: UtcTimestamp,
+    pub(crate) dictation: Option<&'a DictationSession>,
+    /// The account can send large files as download links.
+    pub cloud_upload: bool,
+    /// Files are being dragged over the window.
+    pub dragging_files: bool,
+}
+
+/// The recipient field a suggestion list belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Field {
+    To,
+    Cc,
+    Bcc,
+}
+
+/// The "Chọn ngày giờ…" calendar of the send-later menu (Vietnam time).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Picker {
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+}
+
+impl Picker {
+    /// Tomorrow 8:00.
+    fn starting(now: UtcTimestamp) -> Self {
+        let t = send_later::local(crate::reading::SnoozeChoice::Tomorrow.wake_at(now));
+        Self { year: t.year, month: t.month, day: t.day, hour: 8, minute: 0 }
+    }
+}
+
 /// An open draft.
 pub struct Compose {
     pub account: AccountId,
@@ -169,18 +318,28 @@ pub struct Compose {
     /// The draft's row in Thư nháp, if created locally.
     pub(crate) message: Option<MessageId>,
     pub from: String,
-    pub to: String,
-    pub cc: String,
-    pub bcc: String,
+    pub to: RecipientField,
+    pub cc: RecipientField,
+    pub bcc: RecipientField,
+    /// The Cc and Bcc rows are shown ("Cc Bcc" pressed, or the draft has some).
+    pub show_cc: bool,
     pub subject: String,
+    /// The text written for this message (above the signature).
     pub text: String,
+    /// The quoted history of a reply or forward, below the signature (hidden behind "•••").
+    pub history: String,
+    show_history: bool,
     /// The signature's plain text, editable; empty sends no signature.
     pub signature: String,
     /// Kept as the engine made it (an untouched rich body keeps its HTML).
     base: DraftContent,
     pub attachments: Vec<DraftAttachment>,
-    /// The engine's reminder, waiting for the user's answer.
+    /// A reminder (forgotten attachment) waiting for the user's answer.
     pub reminder: Option<String>,
+    /// What "Vẫn gửi" sends once the reminder is answered.
+    pending_send: Option<ComposeIntent>,
+    /// Why Gửi did nothing (no recipient, a wrong address, files too large).
+    pub blocked: Option<String>,
     pub hint: Option<String>,
     pub busy: bool,
     pub by_agent: bool,
@@ -191,11 +350,18 @@ pub struct Compose {
     caret: Option<(DictationTarget, usize)>,
     link_url: String,
     pub security: SecurityOptions,
-    /// `dd/mm/yyyy hh:mm`, Vietnam time.
-    send_at: String,
     /// "Trả lời trực tiếp tới" (`Reply-To`), comma separated.
     pub reply_to: String,
     pub read_receipt: bool,
+    pub mode: WindowMode,
+    /// The people the user wrote to, ranked ([`vietmail_engine::Query::Correspondents`]).
+    pub people: Vec<EmailAddress>,
+    /// The field whose suggestions are shown, and the highlighted one.
+    suggesting: Option<(Field, usize)>,
+    /// Where the suggestion list was drawn last frame (a click on it must not commit the text).
+    suggest_rect: Option<Rect>,
+    picker: Option<Picker>,
+    picker_error: Option<&'static str>,
     /// The content as the engine first gave it (includes auto signature and reply quote).
     opened: DraftContent,
     /// Whether this window created the draft (`new_draft`), rather than reopening an existing one.
@@ -236,22 +402,34 @@ impl Compose {
     #[must_use]
     pub fn from_draft_as(draft: &Draft, fresh: bool) -> Self {
         let c = &draft.content;
+        // The blank lines above the quote go with it, so the editor starts on the first line.
+        let cut = vietmail_model::compose::history_start(&c.text)
+            .map(|at| c.text.get(..at).unwrap_or_default().trim_end().len());
+        let (text, history) = match cut {
+            Some(at) => (c.text.get(..at).unwrap_or_default(), c.text.get(at..).unwrap_or_default()),
+            None => (c.text.as_str(), ""),
+        };
         let mut compose = Self {
             account: draft.account,
             draft: draft.id,
             message: draft.message,
             from: draft.from.addr.clone(),
-            to: join(&c.to),
-            cc: join(&c.cc),
-            bcc: join(&c.bcc),
+            to: RecipientField::from_list(&c.to),
+            cc: RecipientField::from_list(&c.cc),
+            bcc: RecipientField::from_list(&c.bcc),
+            show_cc: !c.cc.is_empty() || !c.bcc.is_empty(),
             subject: c.subject.clone(),
-            text: c.text.clone(),
+            text: text.to_owned(),
+            history: history.to_owned(),
+            show_history: false,
             signature: c.signature.as_ref().map(|s| s.text.clone()).unwrap_or_default(),
-            reply_to: join(&c.reply_to),
+            reply_to: c.reply_to.iter().map(recipients::display).collect::<Vec<_>>().join(", "),
             read_receipt: c.request_read_receipt,
             base: c.clone(),
             attachments: c.attachments.clone(),
             reminder: None,
+            pending_send: None,
+            blocked: None,
             hint: None,
             busy: false,
             by_agent: draft.created_by_agent,
@@ -260,7 +438,12 @@ impl Compose {
             caret: None,
             link_url: "https://".into(),
             security: c.security,
-            send_at: String::new(),
+            mode: WindowMode::Normal,
+            people: Vec::new(),
+            suggesting: None,
+            suggest_rect: None,
+            picker: None,
+            picker_error: None,
             opened: DraftContent::default(),
             fresh,
             saved: DraftContent::default(),
@@ -388,24 +571,39 @@ impl Compose {
         self.queued_intent = None;
     }
 
+    /// The whole body text: what was written, then the quoted history.
+    #[must_use]
+    pub fn body_text(&self) -> String {
+        if self.history.is_empty()
+            || self.text.is_empty()
+            || self.text.ends_with('\n')
+            || self.history.starts_with(['\r', '\n'])
+        {
+            format!("{}{}", self.text, self.history)
+        } else {
+            format!("{}\n\n{}", self.text, self.history)
+        }
+    }
+
     /// The content to save: the fields edited here over what the engine gave.
     #[must_use]
     pub fn content(&self) -> DraftContent {
         let mut c = self.base.clone();
-        c.to = split(&self.to);
-        c.cc = split(&self.cc);
-        c.bcc = split(&self.bcc);
+        c.to = self.to.addresses();
+        c.cc = self.cc.addresses();
+        c.bcc = self.bcc.addresses();
         c.subject.clone_from(&self.subject);
+        let text = self.body_text();
         c.html = match (self.rich, &self.base.html) {
             // An untouched rich body (a forwarded message's HTML) is kept as the engine made it.
-            (true, Some(html)) if self.text == self.base.text => Some(html.clone()),
-            (true, _) => Some(rich::to_html(&self.text)),
+            (true, Some(html)) if text == self.base.text => Some(html.clone()),
+            (true, _) => Some(rich::to_html(&text)),
             (false, _) => None,
         };
-        c.text.clone_from(&self.text);
+        c.text = text;
         c.attachments.clone_from(&self.attachments);
         c.security = self.security;
-        c.reply_to = split(&self.reply_to);
+        c.reply_to = recipients::split_entries(&self.reply_to);
         c.request_read_receipt = self.read_receipt;
         c.signature = self.signature_block();
         c
@@ -422,328 +620,751 @@ impl Compose {
         (!text.trim().is_empty()).then(|| SignatureBlock { text: text.to_owned(), html: String::new() })
     }
 
-    fn wrap(&mut self, before: &str, after: &str) {
-        self.text = rich::wrap(&self.text, self.selection, before, after);
-        self.rich = true;
+    /// "Dùng mẫu": the template's subject (when it has one), text and files replace the ones
+    /// written; recipients it names are added; the quoted history and the signature stay.
+    pub fn use_template(&mut self, template: &DraftContent) {
+        if !template.subject.trim().is_empty() {
+            self.subject.clone_from(&template.subject);
+        }
+        self.text.clone_from(&template.text);
+        self.rich |= template.html.is_some();
+        for (field, list) in [(&mut self.to, &template.to), (&mut self.cc, &template.cc)] {
+            for a in list {
+                field.push(a.clone());
+            }
+        }
+        self.show_cc |= !template.cc.is_empty();
+        self.attachments.extend(template.attachments.iter().cloned());
+        self.selection = None;
     }
 
-    fn toolbar(&mut self, ui: &mut eframe::egui::Ui, intent: &mut Option<ComposeIntent>) -> bool {
-        use eframe::egui::{self, RichText};
+    /// The text still typed in the recipient fields becomes chips.
+    fn commit_recipients(&mut self) -> bool {
+        let to = self.to.commit();
+        let cc = self.cc.commit();
+        let bcc = self.bcc.commit();
+        to || cc || bcc
+    }
+
+    /// Files over [`ATTACHMENT_LIMIT`] (the ones to leave out), if any.
+    #[must_use]
+    pub fn oversize(&self) -> Option<Vec<String>> {
+        let files: Vec<(&str, u64)> = self.attachments.iter().map(|a| (a.filename.as_str(), blob_size(&a.blob))).collect();
+        oversize(&files, ATTACHMENT_LIMIT)
+    }
+
+    /// Why the message cannot be sent as it is: no recipient, an address that cannot be right
+    /// (a red chip), or files over the size limit.
+    #[must_use]
+    pub fn send_blocker(&self) -> Option<String> {
+        let fields = [&self.to, &self.cc, &self.bcc];
+        if fields.iter().all(|f| f.is_empty()) {
+            return Some(texts::compose::NO_RECIPIENT.to_owned());
+        }
+        if let Some(addr) = fields.iter().find_map(|f| f.first_invalid()) {
+            return Some(texts::compose::bad_address(&addr));
+        }
+        self.oversize().map(|files| texts::compose::too_large(&files))
+    }
+
+    /// Whether anything goes with the message as a file.
+    fn has_files(&self) -> bool {
+        !self.attachments.is_empty() || !self.base.cloud_links.is_empty() || self.forwarded
+    }
+
+    /// Gửi or a scheduled send was pressed: checks the recipients, the size and a forgotten
+    /// attachment first; returns the intent to run, or `None` when the window shows why not.
+    fn try_send(&mut self, intent: ComposeIntent) -> Option<ComposeIntent> {
+        self.commit_recipients();
+        self.suggesting = None;
+        if let Some(why) = self.send_blocker() {
+            self.blocked = Some(why);
+            if self.to.first_invalid().is_some() || self.cc.first_invalid().is_some() || self.bcc.first_invalid().is_some() {
+                self.show_cc |= !self.cc.chips.is_empty() || !self.bcc.chips.is_empty();
+            }
+            return None;
+        }
+        self.blocked = None;
+        let acknowledged = matches!(intent, ComposeIntent::Send { acknowledge: true });
+        if let Some(phrase) = needs_attachment_prompt(&self.subject, &self.text, self.has_files(), acknowledged) {
+            self.reminder = Some(texts::error(&ErrorCode::PossibleMissingAttachment { matched_phrase: phrase }));
+            self.pending_send = Some(intent);
+            return None;
+        }
+        self.reminder = None;
+        self.pending_send = None;
+        Some(intent)
+    }
+
+    /// The body editor's widget id (to give the focus back after a toolbar button).
+    fn body_id(&self) -> egui::Id {
+        egui::Id::unique(("compose-body", self.draft))
+    }
+
+    /// Puts the focus back in the body with `chars` selected.
+    fn focus_body(&self, ctx: &egui::Context, chars: (usize, usize)) {
+        use egui::text::{CCursor, CCursorRange};
+        let id = self.body_id();
+        let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+        state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(chars.0), CCursor::new(chars.1))));
+        state.store(ctx, id);
+        ctx.memory_mut(|m| m.request_focus(id));
+    }
+
+    /// B / I / U: wraps or unwraps the selection and keeps it selected.
+    fn format(&mut self, ctx: &egui::Context, marker: &str) {
+        let (text, selection) = rich::toggle(&self.text, self.selection, marker);
+        self.text = text;
+        self.selection = Some(selection);
+        self.rich = true;
+        self.focus_body(ctx, selection);
+    }
+
+    /// Inserts `insert` at the caret (or the end), rich mode on.
+    fn insert(&mut self, ctx: &egui::Context, insert: &str) {
+        let at = self.selection.map_or_else(|| self.text.chars().count(), |(_, end)| end);
+        self.text = rich::wrap(&self.text, Some((at, at)), insert, "");
+        let caret = at + insert.chars().count();
+        self.selection = Some((caret, caret));
+        self.focus_body(ctx, (caret, caret));
+    }
+
+    /// Draws the window; returns what the user asked for.
+    pub fn show(&mut self, ctx: &egui::Context, open: &mut bool, env: &ComposeEnv<'_>) -> Option<ComposeIntent> {
+        let mut intent = None;
         let mut edited = false;
-        ui.horizontal_wrapped(|ui| {
-            if ui.checkbox(&mut self.rich, "Định dạng").on_hover_text("Gửi kèm bản HTML có định dạng").changed() {
-                edited = true;
+        let rect = frame_rect(self.mode, ctx.content_rect());
+        let id = egui::Id::unique(("compose-window", self.draft));
+        let style = ctx.global_style();
+        let frame = egui::Frame::window(&style).inner_margin(0).corner_radius(theme::radius(theme::R_SM));
+        if self.mode == WindowMode::Maximized {
+            let modal = egui::Modal::new(id.with("maximized")).frame(frame).show(ctx, |ui| self.frame_contents(ui, rect, open, env, &mut intent, &mut edited));
+            if modal.should_close() {
+                self.mode = WindowMode::Normal;
             }
-            if ui.button(RichText::new("B").strong()).on_hover_text("Đậm: **chữ**").clicked() {
-                self.wrap("**", "**");
-                edited = true;
-            }
-            if ui.button(RichText::new("I").italics()).on_hover_text("Nghiêng: *chữ*").clicked() {
-                self.wrap("*", "*");
-                edited = true;
-            }
-            if ui.button("• Danh sách").clicked() {
-                self.text.push_str("\n- ");
-                self.rich = true;
-                edited = true;
-            }
-            sticky_menu(ui, (icons::atom(Icon::Link, 16.0), "Liên kết"), |ui| {
-                let (_, enter) = popup_field(ui, egui::TextEdit::singleline(&mut self.link_url).desired_width(240.0));
-                if ui.button("Chèn liên kết cho chữ đã chọn").clicked() || enter {
-                    let url = format!("]({})", self.link_url.trim());
-                    self.wrap("[", &url);
-                    edited = true;
-                    ui.close();
-                }
+        } else {
+            egui::Area::new(id).fixed_pos(rect.min).order(egui::Order::Middle).constrain(false).show(ctx, |ui| {
+                frame.show(ui, |ui| self.frame_contents(ui, rect, open, env, &mut intent, &mut edited));
             });
-            if ui.button((icons::atom(Icon::Table, 16.0), "Bảng")).clicked() {
-                self.text.push_str(rich::TABLE_TEMPLATE);
-                self.rich = true;
-                edited = true;
+        }
+        if edited {
+            self.blocked = None;
+            self.touch(Instant::now());
+        }
+        intent
+    }
+
+    /// The window's contents at its exact size, with the drop overlay over them.
+    fn frame_contents(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        open: &mut bool,
+        env: &ComposeEnv<'_>,
+        intent: &mut Option<ComposeIntent>,
+        edited: &mut bool,
+    ) {
+        ui.set_min_size(rect.size());
+        ui.set_max_size(rect.size());
+        self.contents(ui, open, env, intent, edited);
+        if env.dragging_files && self.mode != WindowMode::Minimized {
+            drop_overlay(ui, ui.min_rect());
+        }
+    }
+
+    fn contents(
+        &mut self,
+        ui: &mut egui::Ui,
+        open: &mut bool,
+        env: &ComposeEnv<'_>,
+        intent: &mut Option<ComposeIntent>,
+        edited: &mut bool,
+    ) {
+        self.title_bar(ui, open);
+        if self.mode == WindowMode::Minimized || !*open {
+            return;
+        }
+        let locked = self.busy || self.queued_intent.is_some();
+        // Read-only while an explicit save or send is running, so nothing typed meanwhile is
+        // lost when the window closes or the engine's copy replaces it, and while dictating
+        // (only the dictation controls stay live). Background autosave never locks typing.
+        let frozen = env.dictation.is_some() || locked;
+        let pad = egui::Margin::symmetric(12, 4);
+        let none = egui::Frame::NONE.inner_margin(pad);
+        egui::Panel::top(("compose-head", self.draft)).resizable(false).show_separator_line(false).frame(none).show(
+            ui,
+            |ui| {
+                if frozen {
+                    ui.disable();
+                }
+                self.head(ui, env, intent, edited);
+            },
+        );
+        egui::Panel::bottom(("compose-foot", self.draft))
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 12, top: 4, bottom: 10 }))
+            .show(ui, |ui| {
+                if frozen {
+                    ui.disable();
+                }
+                self.footer(ui, env, locked, intent);
+            });
+        egui::Panel::bottom(("compose-tools", self.draft))
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(none)
+            .show(ui, |ui| self.tools(ui, env, frozen, intent, edited));
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            if frozen {
+                ui.disable();
             }
-            if ui.button((icons::atom(Icon::Image, 16.0), "Ảnh")).on_hover_text("Đính kèm ảnh").clicked() {
-                *intent = Some(ComposeIntent::AttachFiles { images: true });
-            }
-            ui.menu_button((icons::atom(Icon::Smile, 16.0), "Biểu tượng"), |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.set_max_width(200.0);
-                    for e in rich::EMOJI {
-                        if ui.button(e).clicked() {
-                            self.text = rich::wrap(&self.text, self.selection.map(|(_, end)| (end, end)), e, "");
-                            edited = true;
-                            ui.close();
+            egui::Frame::NONE.inner_margin(pad).show(ui, |ui| self.body(ui, env, edited));
+        });
+    }
+
+    /// The dark title bar: the subject (or "Thư mới"), minimize, maximize / restore, close. A
+    /// click on the bar minimizes the window or opens it again.
+    fn title_bar(&mut self, ui: &mut egui::Ui, open: &mut bool) {
+        use egui::{Align, Layout, Sense, UiBuilder};
+        let p = Palette::get(ui);
+        let width = ui.available_width();
+        let (bar, response) = ui.allocate_exact_size(Vec2::new(width, TITLE_HEIGHT), Sense::click());
+        let bg = if p.dark { Color32::from_rgb(0x2b, 0x30, 0x38) } else { Color32::from_rgb(0x40, 0x44, 0x4b) };
+        let r = theme::radius(theme::R_SM);
+        let rounding = if self.mode == WindowMode::Minimized { r } else { egui::CornerRadius { sw: 0, se: 0, ..r } };
+        ui.painter().rect_filled(bar, rounding, bg);
+        let title = if self.subject.trim().is_empty() { texts::compose::NEW_MESSAGE } else { self.subject.trim() };
+        let mut buttons = ui.new_child(UiBuilder::new().max_rect(bar.shrink2(Vec2::new(8.0, 4.0))).layout(Layout::right_to_left(Align::Center)));
+        buttons.visuals_mut().override_text_color = Some(Color32::WHITE);
+        let mut mode = self.mode;
+        if title_button(&mut buttons, Icon::Close, texts::compose::CLOSE) {
+            *open = false;
+        }
+        let (icon, tip) = if self.mode == WindowMode::Maximized {
+            (Icon::Restore, texts::compose::RESTORE)
+        } else {
+            (Icon::Maximize, texts::compose::MAXIMIZE)
+        };
+        if title_button(&mut buttons, icon, tip) {
+            mode = if self.mode == WindowMode::Maximized { WindowMode::Normal } else { WindowMode::Maximized };
+        }
+        let min_tip = if self.mode == WindowMode::Minimized { texts::compose::RESTORE } else { texts::compose::MINIMIZE };
+        if title_button(&mut buttons, Icon::Minimize, min_tip) {
+            mode = if self.mode == WindowMode::Minimized { WindowMode::Normal } else { WindowMode::Minimized };
+        }
+        let room = buttons.available_width() - 8.0;
+        let text = widgets::one_line(ui, title, egui::FontId::new(theme::SIZE_BODY, theme::bold_family()), Color32::WHITE, room);
+        ui.painter().galley(egui::pos2(bar.left() + 14.0, bar.center().y - text.size().y / 2.0), text, Color32::WHITE);
+        if mode == self.mode && response.clicked() {
+            mode = if self.mode == WindowMode::Minimized { WindowMode::Normal } else { WindowMode::Minimized };
+        }
+        self.mode = mode;
+    }
+
+    /// From (with two accounts or more), the recipients and the subject.
+    fn head(&mut self, ui: &mut egui::Ui, env: &ComposeEnv<'_>, intent: &mut Option<ComposeIntent>, edited: &mut bool) {
+        use egui::{RichText, TextEdit};
+        ui.spacing_mut().item_spacing.y = 2.0;
+        if recipients::shows_from(env.accounts.len()) {
+            ui.horizontal(|ui| {
+                field_label(ui, texts::compose::FROM);
+                egui::ComboBox::from_id_salt(("compose-from", self.draft)).selected_text(&self.from).show_ui(ui, |ui| {
+                    for (id, addr) in env.accounts {
+                        if ui.selectable_label(*id == self.account, addr).clicked() && *id != self.account {
+                            *intent = Some(ComposeIntent::ChangeFrom { to: *id });
                         }
                     }
                 });
             });
-            if ui.button((icons::atom(Icon::Check, 16.0), "Chính tả")).clicked() {
-                *intent = Some(ComposeIntent::SpellCheck);
-            }
             ui.separator();
-            sticky_menu(ui, (icons::atom(Icon::Lock, 16.0), "Bảo mật"), |ui| {
-                edited |= ui.radio_value(&mut self.security.protocol, None, "Không").changed();
-                edited |= ui.radio_value(&mut self.security.protocol, Some(SecureProtocol::Smime), "S/MIME").changed();
-                edited |=
-                    ui.radio_value(&mut self.security.protocol, Some(SecureProtocol::OpenPgp), "OpenPGP").changed();
-                ui.add_enabled_ui(self.security.protocol.is_some(), |ui| {
-                    edited |= ui.checkbox(&mut self.security.sign, "Ký số").changed();
-                    edited |= ui.checkbox(&mut self.security.encrypt, "Mã hóa").changed();
+        }
+        *edited |= self.recipient_row(ui, Field::To);
+        if self.show_cc {
+            ui.separator();
+            *edited |= self.recipient_row(ui, Field::Cc);
+            ui.separator();
+            *edited |= self.recipient_row(ui, Field::Bcc);
+        }
+        ui.separator();
+        let mut preview = env.dictation.filter(|s| s.target == DictationTarget::Subject).and_then(|s| s.preview.clone());
+        let output = TextEdit::singleline(preview.as_mut().unwrap_or(&mut self.subject))
+            .hint_text(texts::compose::SUBJECT)
+            .frame(egui::Frame::NONE)
+            .desired_width(f32::INFINITY)
+            .show(ui);
+        if env.dictation.is_none() {
+            *edited |= output.response.changed();
+            if output.response.has_focus()
+                && let Some(range) = output.cursor_range
+            {
+                self.caret = Some((DictationTarget::Subject, range.primary.index.0));
+            }
+        }
+        ui.separator();
+        if self.by_agent {
+            widgets::banner(ui, Tone::Wait, Some(Icon::Sparkles), |ui| ui.label(RichText::new(texts::compose::BY_AGENT).small()));
+        }
+    }
+
+    fn field(&mut self, which: Field) -> &mut RecipientField {
+        match which {
+            Field::To => &mut self.to,
+            Field::Cc => &mut self.cc,
+            Field::Bcc => &mut self.bcc,
+        }
+    }
+
+    /// One recipient row: label, chips, the text being typed, and the suggestion list under it.
+    /// Returns whether the field changed.
+    #[allow(clippy::too_many_lines)] // chips, keys, suggestions and the Cc/Bcc link of one row
+    fn recipient_row(&mut self, ui: &mut egui::Ui, which: Field) -> bool {
+        use egui::{Key, Modifiers, TextEdit};
+        let label = match which {
+            Field::To => texts::compose::TO,
+            Field::Cc => "Cc",
+            Field::Bcc => "Bcc",
+        };
+        let input_id = egui::Id::unique(("compose-recipient", self.draft, label));
+        let has_focus = ui.memory(|m| m.has_focus(input_id));
+        // Suggestions for the text typed in this field, if its list is open.
+        let others: [&RecipientField; 3] = [&self.to, &self.cc, &self.bcc];
+        let query = match which {
+            Field::To => &self.to.input,
+            Field::Cc => &self.cc.input,
+            Field::Bcc => &self.bcc.input,
+        };
+        let hits: Vec<EmailAddress> =
+            recipients::suggest(&self.people, query, &others, recipients::SUGGESTIONS).into_iter().cloned().collect();
+        let open_here = self.suggesting.filter(|(f, _)| *f == which).map(|(_, i)| i.min(hits.len().saturating_sub(1)));
+        let mut changed = false;
+        let mut picked = None;
+        // Keys the list takes while it is open (before the text field sees them).
+        if has_focus && let Some(i) = open_here.filter(|_| !hits.is_empty()) {
+            let (down, up, enter, esc) = ui.input_mut(|inp| {
+                (
+                    inp.consume_key(Modifiers::NONE, Key::ArrowDown),
+                    inp.consume_key(Modifiers::NONE, Key::ArrowUp),
+                    inp.consume_key(Modifiers::NONE, Key::Enter) || inp.consume_key(Modifiers::NONE, Key::Tab),
+                    inp.consume_key(Modifiers::NONE, Key::Escape),
+                )
+            });
+            if down {
+                self.suggesting = Some((which, (i + 1) % hits.len()));
+            } else if up {
+                self.suggesting = Some((which, (i + hits.len() - 1) % hits.len()));
+            } else if enter {
+                picked = hits.get(i).cloned();
+            } else if esc {
+                self.suggesting = None;
+            }
+        }
+        if has_focus && self.field(which).input.is_empty() && ui.input(|i| i.key_pressed(Key::Backspace)) {
+            changed |= self.field(which).pop_last().is_some();
+        }
+        let mut input_rect = None;
+        let mut lost_focus = false;
+        let mut show_cc = false;
+        ui.horizontal(|ui| {
+            field_label(ui, label);
+            let link_room = if which == Field::To && !self.show_cc { 64.0 } else { 0.0 };
+            let width = (ui.available_width() - link_room).max(120.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(width, 0.0),
+                egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+                |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                    let field = self.field(which);
+                    let mut remove = None;
+                    let mut edit = None;
+                    for (i, chip) in field.chips.iter().enumerate() {
+                        let (body, x) = chip_widget(ui, chip);
+                        if x {
+                            remove = Some(i);
+                        } else if body.double_clicked() {
+                            edit = Some(i);
+                        }
+                    }
+                    if let Some(i) = remove {
+                        field.remove(i);
+                        changed = true;
+                    }
+                    if let Some(i) = edit {
+                        field.edit(i);
+                        ui.memory_mut(|m| m.request_focus(input_id));
+                        changed = true;
+                    }
+                    let hint = if field.chips.is_empty() { texts::compose::RECIPIENTS_HINT } else { "" };
+                    let response = ui.add(
+                        TextEdit::singleline(&mut field.input)
+                            .id(input_id)
+                            .frame(egui::Frame::NONE)
+                            .hint_text(hint)
+                            .desired_width(ui.available_width().max(120.0)),
+                    );
+                    if response.changed() {
+                        changed = true;
+                        changed |= field.commit_separated();
+                    }
+                    lost_focus = response.lost_focus();
+                    input_rect = Some(response.rect);
+                },
+            );
+            if which == Field::To && !self.show_cc {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    show_cc = ui.link(texts::compose::CC_BCC).on_hover_text(texts::compose::CC_BCC_HINT).clicked();
+                });
+            }
+        });
+        if show_cc {
+            self.show_cc = true;
+        }
+        let pointer_on_list = self
+            .suggest_rect
+            .zip(ui.ctx().pointer_latest_pos())
+            .is_some_and(|(rect, pos)| rect.contains(pos) && self.suggesting.is_some_and(|(f, _)| f == which));
+        // Leaving the field turns what was typed into chips (unless the click is on the list).
+        if lost_focus && !pointer_on_list {
+            changed |= self.field(which).commit();
+            if self.suggesting.is_some_and(|(f, _)| f == which) {
+                self.suggesting = None;
+            }
+        }
+        let typing = ui.memory(|m| m.has_focus(input_id)) && !self.field(which).input.trim().is_empty();
+        if typing && self.suggesting.is_none_or(|(f, _)| f != which) {
+            self.suggesting = Some((which, 0));
+        } else if !typing && !pointer_on_list && self.suggesting.is_some_and(|(f, _)| f == which) {
+            self.suggesting = None;
+        }
+        // The list under the field.
+        if let (Some((f, highlight)), Some(rect)) = (self.suggesting, input_rect)
+            && f == which
+            && !hits.is_empty()
+        {
+            let area = egui::Area::new(input_id.with("suggest"))
+                .fixed_pos(rect.left_bottom() + Vec2::new(0.0, 2.0))
+                .order(egui::Order::Foreground)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_min_width(300.0);
+                        for (i, person) in hits.iter().enumerate() {
+                            let text = match person.name.as_deref() {
+                                Some(name) if !name.trim().is_empty() => format!("{name}  ·  {}", person.addr),
+                                _ => person.addr.clone(),
+                            };
+                            if ui.selectable_label(i == highlight.min(hits.len() - 1), text).clicked() {
+                                picked = Some(person.clone());
+                            }
+                        }
+                    });
+                });
+            self.suggest_rect = Some(area.response.rect);
+        } else if self.suggesting.is_none() {
+            self.suggest_rect = None;
+        }
+        if let Some(person) = picked {
+            self.field(which).pick(person);
+            self.suggesting = None;
+            self.suggest_rect = None;
+            ui.memory_mut(|m| m.request_focus(input_id));
+            changed = true;
+        }
+        changed
+    }
+
+    /// The dictation controls, banners over the toolbar, then the toolbar: B, I, U, list, link.
+    /// `frozen`: everything but the dictation controls is read-only.
+    fn tools(
+        &mut self,
+        ui: &mut egui::Ui,
+        env: &ComposeEnv<'_>,
+        frozen: bool,
+        intent: &mut Option<ComposeIntent>,
+        edited: &mut bool,
+    ) {
+        use egui::RichText;
+        if let Some(session) = env.dictation {
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(!session.pending && !session.polling, |ui| {
+                    if session.paused {
+                        if ui.button((icons::atom(Icon::Mic, 16.0), "Tiếp tục đọc chính tả")).clicked() {
+                            *intent = Some(ComposeIntent::StartDictation);
+                        }
+                    } else if ui.button("Tạm dừng").clicked() {
+                        *intent = Some(ComposeIntent::PauseDictation);
+                    }
+                    if ui.button("Dừng đọc chính tả").clicked() {
+                        *intent = Some(ComposeIntent::StopDictation);
+                    }
+                });
+                if session.pending {
+                    ui.spinner();
+                }
+            });
+        }
+        if frozen {
+            ui.disable();
+        }
+        if let Some(why) = self.blocked.clone() {
+            widgets::banner(ui, Tone::Bad, Some(Icon::Alert), |ui| ui.label(why));
+        }
+        if let Some(files) = self.oversize()
+            && self.blocked.is_none()
+        {
+            widgets::banner(ui, Tone::Wait, Some(Icon::Paperclip), |ui| {
+                ui.label(texts::compose::too_large(&files));
+                if env.cloud_upload && ui.button(texts::compose::AS_LINKS).clicked() {
+                    *intent = Some(ComposeIntent::ConvertToLinks);
+                }
+            });
+        }
+        if let Some(reminder) = self.reminder.clone() {
+            widgets::banner(ui, Tone::Wait, Some(Icon::Paperclip), |ui| {
+                ui.label(RichText::new(reminder).strong());
+                ui.horizontal(|ui| {
+                    if ui.button(texts::compose::SEND_ANYWAY).clicked() {
+                        let next = match self.pending_send.take() {
+                            Some(ComposeIntent::SendAt { at }) => ComposeIntent::SendAt { at },
+                            _ => ComposeIntent::Send { acknowledge: true },
+                        };
+                        self.reminder = None;
+                        *intent = Some(next);
+                    }
+                    if ui.button(texts::compose::BACK_TO_ATTACH).clicked() {
+                        self.reminder = None;
+                        self.pending_send = None;
+                    }
                 });
             });
-            sticky_menu(ui, (icons::atom(Icon::Sliders, 16.0), "Tuỳ chọn"), |ui| {
-                edited |= ui
-                    .checkbox(&mut self.read_receipt, "Yêu cầu xác nhận đã đọc")
-                    .on_hover_text("Người nhận được hỏi có gửi xác nhận hay không; nhiều người sẽ không gửi.")
-                    .changed();
-                ui.label("Trả lời trực tiếp tới");
-                let field = egui::TextEdit::singleline(&mut self.reply_to)
-                    .hint_text("trống: trả lời về địa chỉ gửi")
-                    .desired_width(260.0);
-                let (resp, enter) = popup_field(ui, field);
-                edited |= resp.changed();
-                if ui.button("Xong").clicked() || enter {
+        }
+        if let Some(hint) = self.hint.clone() {
+            widgets::banner(ui, Tone::Info, Some(Icon::Info), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(hint);
+                    if ui.small_button(texts::compose::DISMISS).clicked() {
+                        self.hint = None;
+                    }
+                });
+            });
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let ctx = ui.ctx().clone();
+            if tool_button(ui, RichText::new("B").family(theme::bold_family()), texts::compose::BOLD) {
+                self.format(&ctx, "**");
+                *edited = true;
+            }
+            if tool_button(ui, RichText::new("I").italics(), texts::compose::ITALIC) {
+                self.format(&ctx, "*");
+                *edited = true;
+            }
+            if tool_button(ui, RichText::new("U").underline(), texts::compose::UNDERLINE) {
+                self.format(&ctx, "__");
+                *edited = true;
+            }
+            if widgets::icon_button(ui, Icon::List, texts::compose::LIST, 28.0).clicked() {
+                let caret = self.selection.map_or_else(|| self.text.chars().count(), |(_, end)| end);
+                let (text, caret) = rich::bullet(&self.text, caret);
+                self.text = text;
+                self.rich = true;
+                self.selection = Some((caret, caret));
+                self.focus_body(&ctx, (caret, caret));
+                *edited = true;
+            }
+            sticky_menu(ui, icons::atom(Icon::Link, 16.0), |ui| {
+                ui.label(texts::compose::LINK_PROMPT);
+                let (_, enter) = popup_field(ui, egui::TextEdit::singleline(&mut self.link_url).desired_width(240.0));
+                if ui.button(texts::compose::LINK_INSERT).clicked() || enter {
+                    let url = self.link_url.trim().to_owned();
+                    match self.selection.filter(|(s, e)| s < e) {
+                        Some(_) => {
+                            let (start, end) = self.selection.unwrap_or_default();
+                            self.text = rich::wrap(&self.text, self.selection, "[", &format!("]({url})"));
+                            self.selection = Some((start + 1, end + 1));
+                        }
+                        None => self.insert(&ctx, &format!("[{url}]({url})")),
+                    }
+                    self.rich = true;
+                    *edited = true;
                     ui.close();
                 }
             });
         });
-        edited
     }
 
-    /// Draws the window; returns what the user asked for. `accounts` are the accounts the draft
-    /// may move to (id, address).
-    pub fn show(
-        &mut self,
-        ctx: &eframe::egui::Context,
-        open: &mut bool,
-        accounts: &[(AccountId, String)],
-    ) -> Option<ComposeIntent> {
-        self.show_with_dictation(ctx, open, accounts, None)
-    }
-
-    pub(crate) fn show_with_dictation(
-        &mut self,
-        ctx: &eframe::egui::Context,
-        open: &mut bool,
-        accounts: &[(AccountId, String)],
-        dictation: Option<&DictationSession>,
-    ) -> Option<ComposeIntent> {
-        use eframe::egui::{self, RichText, TextEdit};
-        let mut intent = None;
-        let mut edited = false;
-        let locked = self.busy || self.queued_intent.is_some();
-        // Never larger than the window (960×720 and up).
-        let screen = ctx.content_rect();
-        let size = [(screen.width() - 48.0).clamp(360.0, 680.0), (screen.height() - 96.0).clamp(320.0, 560.0)];
-        egui::Window::new("Soạn thư").open(open).default_size(size).resizable(true).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if let Some(session) = dictation {
-                    ui.add_enabled_ui(!session.pending && !session.polling, |ui| {
-                        if session.paused {
-                            if ui.button((icons::atom(Icon::Mic, 16.0), "Tiếp tục đọc chính tả")).clicked() {
-                                intent = Some(ComposeIntent::StartDictation);
-                            }
-                        } else if ui.button("Tạm dừng đọc chính tả").clicked() {
-                            intent = Some(ComposeIntent::PauseDictation);
-                        }
-                        if ui.button("Dừng đọc chính tả").clicked() {
-                            intent = Some(ComposeIntent::StopDictation);
-                        }
-                    });
-                    if session.pending {
-                        ui.spinner();
-                    }
-                } else if ui
-                    .add_enabled(!locked, egui::Button::new((icons::atom(Icon::Mic, 16.0), "Đọc chính tả")))
+    /// The body, the signature under it, the quoted history behind "•••", and the files.
+    fn body(&mut self, ui: &mut egui::Ui, env: &ComposeEnv<'_>, edited: &mut bool) {
+        use egui::{RichText, TextEdit};
+        let id = self.body_id();
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            let mut preview = env.dictation.filter(|s| s.target == DictationTarget::Body).and_then(|s| s.preview.clone());
+            let rich_view = self.rich && preview.is_none();
+            let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
+                let job = rich_job(ui, buf.as_str(), wrap_width);
+                ui.fonts_mut(|f| f.layout_job(job))
+            };
+            let mut edit = TextEdit::multiline(preview.as_mut().unwrap_or(&mut self.text))
+                .id(id)
+                .frame(egui::Frame::NONE)
+                .hint_text(texts::compose::BODY_HINT)
+                .desired_width(f32::INFINITY)
+                .desired_rows(8)
+                .lock_focus(true);
+            if rich_view {
+                edit = edit.layouter(&mut layouter);
+            }
+            let output = edit.show(ui);
+            if env.dictation.is_none() {
+                *edited |= output.response.changed();
+                if output.response.has_focus()
+                    && let Some(range) = output.cursor_range
+                {
+                    let r = range.as_sorted_char_range();
+                    self.selection = Some((r.start.0, r.end.0));
+                    self.caret = Some((DictationTarget::Body, range.primary.index.0));
+                }
+            }
+            // The signature: edited here for this message only; the engine puts it above the
+            // quoted history when sending.
+            ui.add_space(6.0);
+            ui.label(RichText::new("--").weak());
+            *edited |= ui
+                .add(
+                    TextEdit::multiline(&mut self.signature)
+                        .frame(egui::Frame::NONE)
+                        .hint_text(texts::compose::SIGNATURE_HINT)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(1),
+                )
+                .on_hover_text(texts::compose::SIGNATURE_TIP)
+                .changed();
+            if !self.history.is_empty() {
+                ui.add_space(4.0);
+                if ui
+                    .small_button("•••")
+                    .on_hover_text(if self.show_history { texts::compose::HIDE_HISTORY } else { texts::compose::SHOW_HISTORY })
                     .clicked()
                 {
-                    intent = Some(ComposeIntent::StartDictation);
+                    self.show_history = !self.show_history;
                 }
-            });
-            // Read-only while an explicit save or send is running, so nothing typed meanwhile is
-            // lost when the window closes or the engine's copy replaces it. Background autosave
-            // never locks typing.
-            if dictation.is_some() || locked {
-                ui.disable();
+                if self.show_history {
+                    *edited |= ui
+                        .add(TextEdit::multiline(&mut self.history).frame(egui::Frame::NONE).desired_width(f32::INFINITY))
+                        .changed();
+                }
             }
-            egui::Grid::new("compose-fields").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                ui.label("Từ");
-                egui::ComboBox::from_id_salt("compose-from").selected_text(&self.from).show_ui(ui, |ui| {
-                    for (id, addr) in accounts {
-                        if ui.selectable_label(*id == self.account, addr).clicked() && *id != self.account {
-                            intent = Some(ComposeIntent::ChangeFrom { to: *id });
+            if !self.attachments.is_empty() || !self.base.cloud_links.is_empty() || self.uploads > 0 {
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    let mut remove = None;
+                    for (i, a) in self.attachments.iter().enumerate() {
+                        let text = format!("{}  ({})", a.filename, size_label(blob_size(&a.blob)));
+                        if ui
+                            .button((icons::atom(Icon::Paperclip, 14.0), text, icons::atom(Icon::Close, 12.0)))
+                            .on_hover_text(texts::compose::REMOVE_FILE)
+                            .clicked()
+                        {
+                            remove = Some(i);
+                        }
+                    }
+                    if let Some(i) = remove {
+                        self.attachments.remove(i);
+                        *edited = true;
+                    }
+                    if self.uploads > 0 {
+                        ui.spinner();
+                    }
+                });
+                for link in &self.base.cloud_links {
+                    ui.horizontal(|ui| {
+                        let muted = ui.visuals().weak_text_color();
+                        icons::show(ui, Icon::Link, 14.0, muted);
+                        ui.label(RichText::new(format!("{} — {}", link.filename, link.url)).weak());
+                    });
+                }
+            }
+        });
+    }
+
+    /// Gửi with its send-later menu, files, pictures, "…", the save status and the bin.
+    #[allow(clippy::too_many_lines)] // one row of controls, each with its own small menu
+    fn footer(&mut self, ui: &mut egui::Ui, env: &ComposeEnv<'_>, locked: bool, intent: &mut Option<ComposeIntent>) {
+        use egui::RichText;
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(!locked, |ui| {
+                ui.spacing_mut().item_spacing.x = 1.0;
+                if widgets::button(ui, Kind::Primary, Some(Icon::Send), texts::compose::SEND, 34.0).clicked() {
+                    *intent = self.try_send(ComposeIntent::Send { acknowledge: false });
+                }
+                sticky_menu(ui, icons::atom(Icon::ChevronDown, 16.0), |ui| {
+                    ui.set_min_width(260.0);
+                    ui.label(RichText::new(texts::compose::SCHEDULE).strong());
+                    for (label, at) in send_later::quick_times(env.now) {
+                        let text = format!("{label} · {}", texts::date_time(at));
+                        if ui.add(egui::Button::new((icons::atom(Icon::Clock, 14.0), text)).frame(false)).clicked() {
+                            *intent = self.try_send(ComposeIntent::SendAt { at });
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    match self.picker {
+                        None => {
+                            let pick = egui::Button::new((icons::atom(Icon::Calendar, 14.0), texts::compose::PICK_TIME)).frame(false);
+                            if ui.add(pick).clicked() {
+                                self.picker = Some(Picker::starting(env.now));
+                                self.picker_error = None;
+                            }
+                        }
+                        Some(mut picker) => {
+                            if let Some(at) = calendar(ui, &mut picker, env.now) {
+                                match send_later::at_local(picker.year, picker.month, picker.day, picker.hour, picker.minute) {
+                                    Some(at_time) if at && send_later::validate_pick(at_time, env.now).is_none() => {
+                                        *intent = self.try_send(ComposeIntent::SendAt { at: at_time });
+                                        self.picker = None;
+                                        ui.close();
+                                        return;
+                                    }
+                                    Some(at_time) if at => self.picker_error = send_later::validate_pick(at_time, env.now),
+                                    _ => {}
+                                }
+                            }
+                            if let Some(err) = self.picker_error {
+                                ui.label(RichText::new(err).color(Palette::get(ui).danger).small());
+                            }
+                            self.picker = Some(picker);
                         }
                     }
                 });
-                ui.end_row();
-                for (label, value) in [("Đến", &mut self.to), ("Cc", &mut self.cc), ("Bcc", &mut self.bcc)] {
-                    ui.label(label);
-                    edited |= ui
-                        .add(
-                            TextEdit::singleline(value)
-                                .hint_text("địa chỉ, cách nhau bằng dấu phẩy")
-                                .desired_width(f32::INFINITY),
-                        )
-                        .changed();
-                    ui.end_row();
-                }
-                ui.label("Tiêu đề");
-                let mut preview =
-                    dictation.filter(|s| s.target == DictationTarget::Subject).and_then(|s| s.preview.clone());
-                let output = TextEdit::singleline(preview.as_mut().unwrap_or(&mut self.subject))
-                    .desired_width(f32::INFINITY)
-                    .show(ui);
-                if dictation.is_none() {
-                    edited |= output.response.changed();
-                    if output.response.has_focus()
-                        && let Some(range) = output.cursor_range
-                    {
-                        self.caret = Some((DictationTarget::Subject, range.primary.index.0));
-                    }
-                }
-                ui.end_row();
             });
-            if self.by_agent {
-                widgets::banner(ui, Tone::Wait, Some(Icon::Sparkles), |ui| {
-                    ui.label("Bản nháp do trợ lý AI tạo: hãy đọc kỹ trước khi gửi.")
-                });
-            }
+            ui.add_space(8.0);
+            ui.add_enabled_ui(!locked, |ui| {
+                if widgets::icon_button(ui, Icon::Paperclip, texts::compose::ATTACH, 30.0).clicked() {
+                    *intent = Some(ComposeIntent::AttachFiles { images: false });
+                }
+                if widgets::icon_button(ui, Icon::Image, texts::compose::ATTACH_IMAGE, 30.0).clicked() {
+                    *intent = Some(ComposeIntent::AttachFiles { images: true });
+                }
+                self.more_menu(ui, env, intent);
+            });
             if self.security.protocol.is_some() && (self.security.sign || self.security.encrypt) {
                 let what = match (self.security.sign, self.security.encrypt) {
                     (true, true) => "ký số và mã hóa",
                     (true, false) => "ký số",
                     _ => "mã hóa",
                 };
-                widgets::banner(ui, Tone::Info, Some(Icon::Lock), |ui| {
-                    ui.label(format!("Thư sẽ được {what} khi gửi."))
-                });
+                icons::show(ui, Icon::Lock, 16.0, Palette::get(ui).ok_fg).on_hover_text(format!("Thư sẽ được {what} khi gửi."));
             }
-            ui.separator();
-            edited |= self.toolbar(ui, &mut intent);
-            ui.horizontal_wrapped(|ui| {
-                if ui.button((icons::atom(Icon::Paperclip, 16.0), "Đính kèm tệp")).clicked() {
-                    intent = Some(ComposeIntent::AttachFiles { images: false });
-                }
-                let mut remove = None;
-                for (i, a) in self.attachments.iter().enumerate() {
-                    if ui
-                        .button((
-                            icons::atom(Icon::Paperclip, 14.0),
-                            a.filename.as_str(),
-                            icons::atom(Icon::Close, 12.0),
-                        ))
-                        .on_hover_text("Bỏ tệp này")
-                        .clicked()
-                    {
-                        remove = Some(i);
-                    }
-                }
-                if let Some(i) = remove {
-                    self.attachments.remove(i);
-                    edited = true;
-                }
-                if !self.attachments.is_empty()
-                    && ui
-                        .small_button((icons::atom(Icon::Outbox, 14.0), "Tệp lớn thành liên kết"))
-                        .on_hover_text("Tải tệp lớn lên lưu trữ đám mây của tổ chức")
-                        .clicked()
-                {
-                    intent = Some(ComposeIntent::ConvertToLinks);
-                }
-            });
-            for link in &self.base.cloud_links {
-                ui.horizontal(|ui| {
-                    let muted = ui.visuals().weak_text_color();
-                    icons::show(ui, Icon::Link, 14.0, muted);
-                    ui.label(RichText::new(format!("{} — {}", link.filename, link.url)).weak());
-                });
-            }
-            ui.add_space(4.0);
-            // Room below the body for the signature field, the reminder and the buttons.
-            let body_height = (ui.available_height() - 170.0).max(120.0);
-            egui::ScrollArea::vertical().max_height(body_height).show(ui, |ui| {
-                let mut preview =
-                    dictation.filter(|s| s.target == DictationTarget::Body).and_then(|s| s.preview.clone());
-                let output = TextEdit::multiline(preview.as_mut().unwrap_or(&mut self.text))
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(14)
-                    .show(ui);
-                if dictation.is_none() {
-                    edited |= output.response.changed();
-                    if output.response.has_focus()
-                        && let Some(range) = output.cursor_range
-                    {
-                        let r = range.as_sorted_char_range();
-                        self.selection = Some((r.start.0, r.end.0));
-                        self.caret = Some((DictationTarget::Body, range.primary.index.0));
-                    }
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Chữ ký").strong());
-                ui.label(
-                    RichText::new("(tự thêm sau dấu \"-- \" khi gửi; sửa ở đây chỉ áp dụng cho thư này)")
-                        .weak()
-                        .small(),
-                );
-            });
-            edited |= ui
-                .add(
-                    TextEdit::multiline(&mut self.signature)
-                        .hint_text("Chưa có chữ ký: đặt trong Cài đặt › Chữ ký")
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(2),
-                )
-                .changed();
-            if let Some(reminder) = self.reminder.clone() {
-                widgets::banner(ui, Tone::Wait, Some(Icon::Paperclip), |ui| {
-                    ui.label(RichText::new(reminder).strong());
-                    ui.horizontal(|ui| {
-                        if ui.button("Vẫn gửi không có tệp").clicked() {
-                            intent = Some(ComposeIntent::Send { acknowledge: true });
-                        }
-                        if ui.button("Quay lại đính kèm").clicked() {
-                            self.reminder = None;
-                        }
-                    });
-                });
-            }
-            if let Some(hint) = &self.hint {
-                ui.label(RichText::new(hint).italics());
-            }
-            ui.separator();
-            ui.horizontal_wrapped(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_enabled_ui(!locked, |ui| {
-                    if widgets::button(ui, Kind::Primary, Some(Icon::Send), "Gửi", 32.0).clicked() {
-                        intent = Some(ComposeIntent::Send { acknowledge: false });
-                    }
-                    sticky_menu(ui, (icons::atom(Icon::Clock, 16.0), "Hẹn giờ"), |ui| {
-                        ui.label("Gửi lúc (giờ Việt Nam):");
-                        let field =
-                            TextEdit::singleline(&mut self.send_at).hint_text("dd/mm/yyyy hh:mm").desired_width(140.0);
-                        let (_, enter) = popup_field(ui, field);
-                        if ui.button("Hẹn gửi").clicked() || enter {
-                            match texts::parse_local_time(&self.send_at) {
-                                Some(at) => intent = Some(ComposeIntent::SendAt { at }),
-                                None => self.hint = Some("Thời điểm chưa đúng dạng dd/mm/yyyy hh:mm.".into()),
-                            }
-                            ui.close();
-                        }
-                    });
-                    if ui.button("Lưu làm mẫu").clicked() {
-                        intent = Some(ComposeIntent::SaveTemplate);
-                    }
-                    if ui.button("Kiểm tra lời chào").clicked() {
-                        intent = Some(ComposeIntent::CheckSalutation);
-                    }
-                    if widgets::icon_button(ui, Icon::Trash, texts::compose::DISCARD, 32.0).clicked() {
-                        intent = Some(ComposeIntent::Discard);
+                    if widgets::icon_button(ui, Icon::Trash, texts::compose::DISCARD, 30.0).clicked() {
+                        *intent = Some(ComposeIntent::Discard);
                     }
                 });
                 if locked || self.uploads > 0 {
                     ui.spinner();
                 }
                 if self.closing {
-                    ui.label(RichText::new(texts::compose::SAVING_BEFORE_CLOSE).weak());
+                    ui.label(RichText::new(texts::compose::SAVING_BEFORE_CLOSE).weak().small());
                 } else if self.autosaving {
                     ui.label(RichText::new(texts::compose::AUTOSAVING).weak().small());
                 } else if self.autosave_error {
@@ -754,11 +1375,258 @@ impl Compose {
                 }
             });
         });
+    }
+
+    /// "…": spelling, salutation, dictation, table, emoji, templates, security, options.
+    fn more_menu(&mut self, ui: &mut egui::Ui, env: &ComposeEnv<'_>, intent: &mut Option<ComposeIntent>) {
+        let ctx = ui.ctx().clone();
+        let mut edited = false;
+        sticky_menu(ui, icons::atom(Icon::More, 18.0), |ui| {
+            ui.set_min_width(220.0);
+            if widgets::menu_item(ui, Icon::Check, texts::compose::SPELLING).clicked() {
+                *intent = Some(ComposeIntent::SpellCheck);
+                ui.close();
+            }
+            if widgets::menu_item(ui, Icon::Pen, texts::compose::SALUTATION).clicked() {
+                *intent = Some(ComposeIntent::CheckSalutation);
+                ui.close();
+            }
+            if env.dictation.is_none() && widgets::menu_item(ui, Icon::Mic, texts::compose::DICTATE).clicked() {
+                *intent = Some(ComposeIntent::StartDictation);
+                ui.close();
+            }
+            ui.separator();
+            if widgets::menu_item(ui, Icon::Table, texts::compose::TABLE).clicked() {
+                self.insert(&ctx, rich::TABLE_TEMPLATE);
+                self.rich = true;
+                edited = true;
+                ui.close();
+            }
+            ui.menu_button((icons::atom(Icon::Smile, 16.0), texts::compose::EMOJI), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.set_max_width(200.0);
+                    for e in rich::EMOJI {
+                        if ui.button(e).clicked() {
+                            self.insert(&ctx, e);
+                            edited = true;
+                            ui.close();
+                        }
+                    }
+                });
+            });
+            ui.menu_button((icons::atom(Icon::Template, 16.0), texts::compose::TEMPLATES), |ui| {
+                if widgets::menu_item(ui, Icon::Plus, texts::compose::SAVE_TEMPLATE).clicked() {
+                    *intent = Some(ComposeIntent::SaveTemplate);
+                    ui.close();
+                }
+                if !env.templates.is_empty() {
+                    ui.separator();
+                    ui.label(egui::RichText::new(texts::compose::USE_TEMPLATE).weak());
+                    for (name, kind) in env.templates {
+                        if widgets::menu_item(ui, Icon::Template, name).clicked() {
+                            *intent = Some(ComposeIntent::UseTemplate { kind: kind.clone() });
+                            ui.close();
+                        }
+                    }
+                }
+            });
+            ui.separator();
+            ui.menu_button((icons::atom(Icon::Lock, 16.0), texts::compose::SECURITY), |ui| {
+                edited |= ui.radio_value(&mut self.security.protocol, None, "Không").changed();
+                edited |= ui.radio_value(&mut self.security.protocol, Some(SecureProtocol::Smime), "S/MIME").changed();
+                edited |= ui.radio_value(&mut self.security.protocol, Some(SecureProtocol::OpenPgp), "OpenPGP").changed();
+                ui.add_enabled_ui(self.security.protocol.is_some(), |ui| {
+                    edited |= ui.checkbox(&mut self.security.sign, "Ký số").changed();
+                    edited |= ui.checkbox(&mut self.security.encrypt, "Mã hóa").changed();
+                });
+            });
+            ui.menu_button((icons::atom(Icon::Sliders, 16.0), texts::compose::OPTIONS), |ui| {
+                edited |= ui
+                    .checkbox(&mut self.read_receipt, "Yêu cầu xác nhận đã đọc")
+                    .on_hover_text("Người nhận được hỏi có gửi xác nhận hay không; nhiều người sẽ không gửi.")
+                    .changed();
+                let mut plain = !self.rich;
+                if ui.checkbox(&mut plain, texts::compose::PLAIN_TEXT).on_hover_text(texts::compose::PLAIN_TEXT_TIP).changed() {
+                    self.rich = !plain;
+                    edited = true;
+                }
+                ui.label("Trả lời trực tiếp tới");
+                let field = egui::TextEdit::singleline(&mut self.reply_to)
+                    .hint_text("trống: trả lời về địa chỉ gửi")
+                    .desired_width(260.0);
+                edited |= ui.add(field).changed();
+            });
+        });
         if edited {
+            self.blocked = None;
             self.touch(Instant::now());
         }
-        intent
     }
+}
+
+/// The month calendar and hour / minute of "Chọn ngày giờ…"; `Some(true)` when "Hẹn gửi" was
+/// pressed, `Some(false)` when something changed.
+fn calendar(ui: &mut egui::Ui, picker: &mut Picker, now: UtcTimestamp) -> Option<bool> {
+    use egui::RichText;
+    let today = send_later::local(now);
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        let past = (picker.year, picker.month) <= (today.year, today.month);
+        if ui.add_enabled(!past, egui::Button::new("‹")).clicked() {
+            (picker.year, picker.month) = send_later::shift_month(picker.year, picker.month, false);
+            changed = true;
+        }
+        ui.label(RichText::new(format!("Tháng {}/{}", picker.month, picker.year)).strong());
+        if ui.button("›").clicked() {
+            (picker.year, picker.month) = send_later::shift_month(picker.year, picker.month, true);
+            changed = true;
+        }
+    });
+    egui::Grid::new("compose-calendar").spacing([2.0, 2.0]).show(ui, |ui| {
+        for name in ["T2", "T3", "T4", "T5", "T6", "T7", "CN"] {
+            ui.label(RichText::new(name).weak().small());
+        }
+        ui.end_row();
+        for week in send_later::month_grid(picker.year, picker.month) {
+            if week.iter().all(Option::is_none) {
+                continue;
+            }
+            for day in week {
+                match day {
+                    Some(d) => {
+                        let d = u32::from(d);
+                        let past = (picker.year, picker.month, d) < (today.year, today.month, today.day);
+                        let selected = d == picker.day;
+                        let button = egui::Button::selectable(selected, format!("{d:>2}")).min_size(Vec2::new(28.0, 22.0));
+                        if ui.add_enabled(!past, button).clicked() {
+                            picker.day = d;
+                            changed = true;
+                        }
+                    }
+                    None => {
+                        ui.label("");
+                    }
+                }
+            }
+            ui.end_row();
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("Lúc");
+        egui::ComboBox::from_id_salt("compose-hour").width(52.0).selected_text(format!("{:02}", picker.hour)).show_ui(ui, |ui| {
+            for h in 0..24 {
+                changed |= ui.selectable_value(&mut picker.hour, h, format!("{h:02}")).changed();
+            }
+        });
+        ui.label(":");
+        egui::ComboBox::from_id_salt("compose-minute")
+            .width(52.0)
+            .selected_text(format!("{:02}", picker.minute))
+            .show_ui(ui, |ui| {
+                for m in (0..60).step_by(5) {
+                    changed |= ui.selectable_value(&mut picker.minute, m, format!("{m:02}")).changed();
+                }
+            });
+    });
+    // The month changed under a day it does not have (31 → 30).
+    if send_later::at_local(picker.year, picker.month, picker.day, 0, 0).is_none() {
+        picker.day = 1;
+    }
+    let schedule = widgets::button(ui, Kind::Primary, Some(Icon::Clock), texts::compose::SCHEDULE_SEND, 30.0).clicked();
+    (schedule || changed).then_some(schedule)
+}
+
+/// A label in front of a field row, the same width for all.
+fn field_label(ui: &mut egui::Ui, text: &str) {
+    let muted = Palette::get(ui).muted_fg;
+    ui.add_sized(Vec2::new(44.0, 22.0), egui::Label::new(egui::RichText::new(text).color(muted)));
+}
+
+/// A recipient chip: its label (hover: the address) and an ×; returns the label's response
+/// and whether × was pressed.
+fn chip_widget(ui: &mut egui::Ui, chip: &Chip) -> (egui::Response, bool) {
+    use egui::{RichText, Sense};
+    let p = Palette::get(ui);
+    let (bg, fg) = if chip.valid { (p.muted, p.heading) } else { p.tone(Tone::Bad) };
+    egui::Frame::new()
+        .fill(bg)
+        .corner_radius(theme::radius(theme::R_PILL))
+        .inner_margin(egui::Margin { left: 10, right: 4, top: 2, bottom: 2 })
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.horizontal(|ui| {
+                let tip = if chip.valid { chip.addr.addr.clone() } else { texts::compose::bad_chip(&chip.addr.addr) };
+                let body = ui.add(egui::Label::new(RichText::new(chip.label()).color(fg)).sense(Sense::click())).on_hover_text(tip);
+                let x = ui
+                    .add(egui::Button::new(icons::atom(Icon::Close, 10.0)).frame(false).small())
+                    .on_hover_text(texts::compose::REMOVE_RECIPIENT)
+                    .clicked();
+                (body, x)
+            })
+            .inner
+        })
+        .inner
+}
+
+/// A button of the dark title bar; returns whether it was clicked.
+fn title_button(ui: &mut egui::Ui, icon: Icon, tooltip: &str) -> bool {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::click());
+    if response.hovered() {
+        ui.painter().rect_filled(rect, theme::radius(theme::R_SM), Color32::from_white_alpha(36));
+    }
+    icons::paint(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(16.0)), icon, Color32::WHITE);
+    response.on_hover_text(tooltip).clicked()
+}
+
+/// A text-styled toolbar button (B, I, U) with a tooltip.
+fn tool_button(ui: &mut egui::Ui, text: egui::RichText, tooltip: &str) -> bool {
+    ui.add(egui::Button::new(text.size(15.0)).frame(false).min_size(Vec2::splat(28.0))).on_hover_text(tooltip).clicked()
+}
+
+/// "Thả tệp để đính kèm" over the window while files are dragged over it.
+fn drop_overlay(ui: &egui::Ui, rect: Rect) {
+    let p = Palette::get(ui);
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("compose-drop")));
+    painter.rect_filled(rect, theme::radius(theme::R_SM), p.brand_tint_bg.gamma_multiply(0.92));
+    painter.rect_stroke(rect.shrink(4.0), theme::radius(theme::R_SM), egui::Stroke::new(2.0, p.brand), egui::StrokeKind::Inside);
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        texts::compose::DROP_FILES,
+        egui::FontId::new(16.0, theme::bold_family()),
+        p.brand_tint_fg,
+    );
+}
+
+/// The body's text with the markup shown live: bold, italic, underline, links in the link
+/// colour, the `**` `*` `__` markers hidden.
+fn rich_job(ui: &egui::Ui, text: &str, wrap_width: f32) -> egui::text::LayoutJob {
+    use egui::text::{LayoutJob, TextFormat};
+    let body = egui::TextStyle::Body.resolve(ui.style());
+    let color = ui.visuals().text_color();
+    let link = Palette::get(ui).link;
+    let mut job = LayoutJob::default();
+    for (range, style) in rich::runs(text) {
+        let mut format = TextFormat::simple(body.clone(), color);
+        if style.marker {
+            format.font_id = egui::FontId::new(1.0, body.family.clone());
+            format.color = Color32::TRANSPARENT;
+        } else {
+            if style.bold {
+                format.font_id = egui::FontId::new(body.size, theme::bold_family());
+            }
+            format.italics = style.italic;
+            if style.link {
+                format.color = link;
+            }
+            if style.underline || style.link {
+                format.underline = egui::Stroke::new(1.0, format.color);
+            }
+        }
+        job.append(text.get(range).unwrap_or_default(), 0.0, format);
+    }
+    job.wrap.max_width = wrap_width;
+    job
 }
 
 /// A menu that stays open while the user clicks inside it (text fields, radio buttons,
@@ -787,36 +1655,6 @@ fn popup_field(ui: &mut eframe::egui::Ui, field: eframe::egui::TextEdit<'_>) -> 
     }
     let enter = response.lost_focus() && ui.input(|i| i.key_pressed(eframe::egui::Key::Enter));
     (response, enter)
-}
-
-fn join(list: &[EmailAddress]) -> String {
-    list.iter()
-        .map(|a| match &a.name {
-            Some(name) if !name.is_empty() => format!("{name} <{}>", a.addr),
-            _ => a.addr.clone(),
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// `Tên <a@b>, c@d` → addresses (a name is kept when written as `Name <addr>`).
-fn split(field: &str) -> Vec<EmailAddress> {
-    field
-        .split([',', ';'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| match s.rsplit_once('<') {
-            Some((name, rest)) => {
-                let mut a = EmailAddress::new(rest.trim_end_matches('>').trim());
-                let name = name.trim().trim_matches('"').trim();
-                if !name.is_empty() {
-                    a.name = Some(name.to_owned());
-                }
-                a
-            }
-            None => EmailAddress::new(s),
-        })
-        .collect()
 }
 
 /// A content type from a file name, for attachments picked from disk.
@@ -898,8 +1736,8 @@ mod tests {
         let mut c = Compose::from_draft(&draft);
         assert!(!c.has_unsaved_changes(), "as opened");
 
-        c.bcc = "kiem.toan@vietsoft.vn".into();
-        assert!(c.has_unsaved_changes(), "Bcc");
+        c.bcc.input = "kiem.toan@vietsoft.vn".into();
+        assert!(c.has_unsaved_changes(), "Bcc still being typed counts");
         c.saving = Some(c.content());
         c.busy = true;
         assert!(c.pending());
@@ -926,14 +1764,110 @@ mod tests {
     }
 
     #[test]
-    fn recipient_fields_keep_names_and_skip_blanks() {
-        let list = split("Trần Thị Bình <binh.tran@vietsoft.vn>; ; an@x.vn,\"Lê Minh\" <minh@y.vn>");
-        assert_eq!(list.len(), 3);
-        assert_eq!(list[0].name.as_deref(), Some("Trần Thị Bình"));
-        assert_eq!(list[0].addr, "binh.tran@vietsoft.vn");
-        assert_eq!(list[1].addr, "an@x.vn");
-        assert_eq!(list[2].name.as_deref(), Some("Lê Minh"));
-        assert_eq!(split(&join(&list)), list);
+    fn recipient_chips_round_trip_names_and_show_cc_when_present() {
+        let mut draft = draft_with(None);
+        draft.content.to = vec![EmailAddress::with_name("Trần Thị Bình", "binh.tran@vietsoft.vn"), EmailAddress::new("sai@")];
+        let c = Compose::from_draft(&draft);
+        assert_eq!(c.to.chips.len(), 2);
+        assert!(!c.to.chips[1].valid, "a stored wrong address shows red");
+        assert_eq!(c.content().to, draft.content.to, "names kept, nothing lost");
+        assert!(!c.show_cc && !c.has_unsaved_changes());
+        draft.content.bcc = vec![EmailAddress::new("kiem.toan@vietsoft.vn")];
+        assert!(Compose::from_draft(&draft).show_cc, "a draft with Bcc opens with the Cc/Bcc rows");
+    }
+
+    #[test]
+    fn a_reply_keeps_its_quote_apart_and_round_trips() {
+        let mut reply = draft_with(Some(SignatureBlock { text: "An".into(), html: String::new() }));
+        reply.content.text = "\r\n\r\n> Anh gửi lịch họp\n> Thân\n".into();
+        let mut c = Compose::from_draft_as(&reply, true);
+        assert_eq!((c.text.as_str(), c.history.as_str()), ("", "\r\n\r\n> Anh gửi lịch họp\n> Thân\n"));
+        assert!(c.is_untouched(), "the split joins back exactly");
+        c.text = "Đã nhận".into();
+        assert_eq!(c.content().text, "Đã nhận\r\n\r\n> Anh gửi lịch họp\n> Thân\n");
+        // A history without the blank lines still gets them when text is written above it.
+        c.history = "> Anh gửi\n".into();
+        assert_eq!(c.body_text(), "Đã nhận\n\n> Anh gửi\n");
+        // The attachment reminder reads only the new text, not the quote.
+        assert_eq!(needs_attachment_prompt("", &c.text, false, false), None);
+    }
+
+    #[test]
+    fn the_window_fits_the_screen_in_every_mode() {
+        for (w, h) in [(1282.0, 686.0), (960.0, 640.0), (1920.0, 1080.0)] {
+            let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(w, h));
+            let normal = frame_rect(WindowMode::Normal, screen);
+            assert!(screen.contains_rect(normal), "{w}×{h}");
+            assert!(normal.width() <= NORMAL_SIZE.x && normal.height() <= NORMAL_SIZE.y);
+            assert_eq!(normal.right_bottom(), screen.right_bottom() - Vec2::splat(16.0), "docked bottom-right");
+            let min = frame_rect(WindowMode::Minimized, screen);
+            assert!(screen.contains_rect(min) && (min.height() - TITLE_HEIGHT).abs() < f32::EPSILON);
+            let max = frame_rect(WindowMode::Maximized, screen);
+            assert!(screen.contains_rect(max) && max.width() > normal.width() && max.height() > normal.height());
+            assert!((max.center() - screen.center()).length() < 0.5, "centred");
+        }
+        // The normal window always leaves room for the footer under the fields at 686 px.
+        let small = frame_rect(WindowMode::Normal, Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1282.0, 686.0)));
+        assert!((small.height() - NORMAL_SIZE.y).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn send_is_blocked_without_recipients_with_a_red_chip_or_too_large_files() {
+        let mut c = Compose::from_draft(&draft_with(None));
+        assert_eq!(c.send_blocker().as_deref(), Some(texts::compose::NO_RECIPIENT));
+        c.to.input = "binh@vietsoft.vn, abc@".into();
+        assert_eq!(c.send_blocker(), Some(texts::compose::bad_address("abc@")), "text not yet a chip counts");
+        c.to.commit();
+        c.to.remove(1);
+        assert_eq!(c.send_blocker(), None);
+        c.bcc.push(EmailAddress::new("an@x"));
+        assert_eq!(c.send_blocker(), Some(texts::compose::bad_address("an@x")));
+        c.bcc.remove(0);
+        let big = |name: &str, mb: u64| DraftAttachment {
+            filename: name.into(),
+            content_type: "application/pdf".into(),
+            blob: BlobRef::Sha256 { hash: vietmail_ports::BlobHash([0; 32]), size: mb * 1024 * 1024 },
+        };
+        c.attachments = vec![big("a.pdf", 10), big("b.pdf", 20)];
+        assert_eq!(c.send_blocker(), Some(texts::compose::too_large(&["b.pdf".into()])));
+        // try_send shows why and sends nothing.
+        assert_eq!(c.try_send(ComposeIntent::Send { acknowledge: false }), None);
+        assert!(c.blocked.is_some());
+        c.attachments.pop();
+        assert_eq!(c.try_send(ComposeIntent::Send { acknowledge: false }), Some(ComposeIntent::Send { acknowledge: false }));
+        assert!(c.blocked.is_none());
+    }
+
+    #[test]
+    fn oversize_names_the_largest_files_until_the_rest_fits() {
+        const MB: u64 = 1024 * 1024;
+        assert_eq!(oversize(&[("a", 10 * MB), ("b", 15 * MB)], ATTACHMENT_LIMIT), None, "25 MB exactly fits");
+        assert_eq!(oversize(&[("a", 30 * MB)], ATTACHMENT_LIMIT), Some(vec!["a".to_owned()]));
+        assert_eq!(
+            oversize(&[("a", 9 * MB), ("b", 12 * MB), ("c", 11 * MB)], ATTACHMENT_LIMIT),
+            Some(vec!["b".to_owned()])
+        );
+        assert_eq!(size_label(1_572_864), "1,5 MB");
+        assert_eq!(size_label(1000), "1 KB");
+    }
+
+    #[test]
+    fn the_attachment_reminder_asks_once_before_sending() {
+        assert_eq!(needs_attachment_prompt("", "Em gửi kèm báo cáo", false, false).as_deref(), Some("gửi kèm"));
+        assert_eq!(needs_attachment_prompt("", "Em gửi kèm báo cáo", true, false), None, "a file is attached");
+        assert_eq!(needs_attachment_prompt("", "Em gửi kèm báo cáo", false, true), None, "send anyway");
+        assert_eq!(needs_attachment_prompt("", "Chào anh", false, false), None);
+
+        let mut c = Compose::from_draft(&draft_with(None));
+        c.to.push(EmailAddress::new("binh@vietsoft.vn"));
+        c.text = "Em đính kèm hợp đồng.".into();
+        let at = UtcTimestamp::from_millis(1_800_000_000_000);
+        // A scheduled send asks too, and "Vẫn gửi" keeps the schedule.
+        assert_eq!(c.try_send(ComposeIntent::SendAt { at }), None);
+        assert!(c.reminder.is_some());
+        assert_eq!(c.pending_send, Some(ComposeIntent::SendAt { at }));
+        assert_eq!(c.try_send(ComposeIntent::Send { acknowledge: true }), Some(ComposeIntent::Send { acknowledge: true }));
+        assert!(c.reminder.is_none() && c.pending_send.is_none());
     }
 
     #[test]
@@ -978,7 +1912,8 @@ mod tests {
 
         // Edit, autosave, then delete back to the original content -> still Discard.
         let t0 = Instant::now();
-        c.text = "Chào chị,\n\n> Nội dung gốc".into();
+        // The quote is kept apart (`history`): only the new text is edited.
+        c.text = "Chào chị,".into();
         c.touch(t0);
         assert!(!c.is_untouched() && c.has_unsaved_changes());
         assert_eq!(close_action(c.fresh, c.is_untouched(), c.has_unsaved_changes()), CloseAction::SaveAndClose);
@@ -989,7 +1924,7 @@ mod tests {
         assert!(!c.has_unsaved_changes() && c.saved_at.is_some() && c.needs_sync_kick);
         assert_eq!(close_action(c.fresh, c.is_untouched(), c.has_unsaved_changes()), CloseAction::Close);
 
-        c.text = "\n\n> Nội dung gốc".into();
+        c.text = String::new();
         assert!(c.is_untouched() && c.has_unsaved_changes());
         assert_eq!(close_action(c.fresh, c.is_untouched(), c.has_unsaved_changes()), CloseAction::Discard);
 

@@ -4,9 +4,11 @@
 //! Every change goes through the ordinary message commands, so it is applied locally at once
 //! and queued in `pending-ops` like a change made by hand.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use vietmail_core_types::{AccountId, EmailAddress, ErrorCode, InputField, Keyword, MailboxId, MailboxRole, MessageId, RuleId};
+use vietmail_core_types::{
+    AccountId, EmailAddress, ErrorCode, InputField, Keyword, MailboxId, MailboxRole, MessageId, RuleId, UtcTimestamp,
+};
 use vietmail_model::{
     Action, Condition, Focus, FocusSignals, MatchMode, QuickAction, QuickStep, Rule, RuleField, SweepMode, TextOp, classify,
     sweep_targets, validate_quick_steps,
@@ -27,6 +29,16 @@ fn bad_input() -> ErrorCode {
 
 fn keyword(k: &str) -> Result<Keyword, ErrorCode> {
     Keyword::new(k).map_err(|_| ErrorCode::InvalidInput { field: InputField::Keyword })
+}
+
+/// Most people [`Query::Correspondents`](crate::Query::Correspondents) returns.
+pub(crate) const MAX_CORRESPONDENTS: usize = 500;
+
+/// One person the user wrote to, as [`Core::scan_correspondents`] counts them.
+struct Correspondent {
+    address: EmailAddress,
+    count: u32,
+    last: UtcTimestamp,
 }
 
 /// Decides the tab of each inbox message for one query.
@@ -147,18 +159,59 @@ impl Core {
     /// wrote to (the recipients of `Sent`, the senders of messages answered).
     pub(crate) fn focus_context(&self, account: AccountId) -> Result<FocusContext, ErrorCode> {
         let overrides: Vec<(String, Focus)> = self.setting(account, FOCUS_OVERRIDES)?.unwrap_or_default();
-        let mut correspondents = HashSet::new();
+        let correspondents = self.scan_correspondents(account)?.into_iter().map(|c| c.address.key()).collect();
+        Ok(FocusContext { overrides, correspondents })
+    }
+
+    /// Everyone the user wrote to: the `To`/`Cc` of `Sent` and the senders of answered `Inbox`
+    /// messages, one entry per address ([`EmailAddress::key`]) with the latest display name seen,
+    /// how many messages involved it and when the latest one was. Unranked.
+    fn scan_correspondents(&self, account: AccountId) -> Result<Vec<Correspondent>, ErrorCode> {
+        let mut people: HashMap<String, Correspondent> = HashMap::new();
+        let mut note = |a: &EmailAddress, at: UtcTimestamp| {
+            let key = a.key();
+            if !key.contains('@') {
+                return;
+            }
+            let entry = people
+                .entry(key)
+                .or_insert_with(|| Correspondent { address: EmailAddress::new(a.addr.trim()), count: 0, last: at });
+            entry.count += 1;
+            let name = a.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
+            if (at >= entry.last || entry.address.name.is_none())
+                && let Some(name) = name
+            {
+                entry.address.name = Some(name.to_owned());
+            }
+            entry.last = entry.last.max(at);
+        };
         if let Ok(sent) = self.mailbox_by_role(account, MailboxRole::Sent) {
             for m in self.messages_in(account, sent.id)? {
-                correspondents.extend(m.to.iter().chain(&m.cc).map(|a| a.addr.trim().to_ascii_lowercase()));
+                for a in m.to.iter().chain(&m.cc) {
+                    note(a, m.received_at);
+                }
             }
         }
         if let Ok(inbox) = self.mailbox_by_role(account, MailboxRole::Inbox) {
             for m in self.messages_in(account, inbox.id)?.iter().filter(|m| m.keywords.iter().any(|k| k.as_str() == Keyword::ANSWERED)) {
-                correspondents.extend(m.from.iter().map(|a| a.addr.trim().to_ascii_lowercase()));
+                for a in &m.from {
+                    note(a, m.received_at);
+                }
             }
         }
-        Ok(FocusContext { overrides, correspondents })
+        Ok(people.into_values().collect())
+    }
+
+    /// [`Query::Correspondents`](crate::Query::Correspondents): the people the user wrote to,
+    /// most frequent first, then most recent, own addresses left out, at most
+    /// [`MAX_CORRESPONDENTS`].
+    pub(crate) fn query_correspondents(&self, account: AccountId) -> Result<QueryResult, ErrorCode> {
+        let own = self.record(account)?.address.key();
+        let mut people = self.scan_correspondents(account)?;
+        people.retain(|c| c.address.key() != own);
+        people.sort_by(|a, b| b.count.cmp(&a.count).then(b.last.cmp(&a.last)).then_with(|| a.address.key().cmp(&b.address.key())));
+        people.truncate(MAX_CORRESPONDENTS);
+        Ok(QueryResult::Correspondents { people: people.into_iter().map(|c| c.address).collect() })
     }
 
     /// "Always move this sender to …"; `None` lets the classification decide again.

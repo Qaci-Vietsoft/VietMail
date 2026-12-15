@@ -132,3 +132,35 @@ async fn colleagues_are_focused_newsletters_are_other_and_the_user_can_move_a_se
     assert!(focused.contains(&"Siêu sale".to_owned()) && focused.contains(&"Sale cuối tuần".to_owned()), "{focused:?}");
     assert!(tab(&h, a, Focus::Other).await.is_empty());
 }
+
+/// Gợi ý người nhận khi soạn thư: người từng được gửi thư hoặc được trả lời, hay liên lạc nhất trước.
+#[tokio::test(flavor = "multi_thread")]
+async fn correspondents_are_the_people_written_to_ranked_by_count_then_recency() {
+    let (h, server, a) = setup().await;
+    let sent = |to: &str, id: &str, ms: i64| {
+        server.deliver(mail(ME, to, "Gửi đi", id, "x"), &["Sent"], at(ms));
+    };
+    sent("Trần Bình <binh@company.example>", "s1@c", T0 - 5 * DAY_MS);
+    sent("Bình Trần <BINH@company.example>", "s2@c", T0 - DAY_MS);
+    sent("le.minh@company.example", "s3@c", T0 - 2 * HOUR_MS);
+    sent("an@partner.example", "s4@c", T0 - 3 * DAY_MS);
+    sent("an@partner.example", "s5@c", T0 - 4 * DAY_MS);
+    sent(ME, "s6@c", T0 - HOUR_MS);
+    // Answered mail counts its sender; unanswered mail does not.
+    server.deliver(mail("Khách <khach@shop.example>", ME, "Hỏi giá", "k1@shop", "?"), &["Inbox"], at(T0 - HOUR_MS));
+    server.deliver(mail("spam@shop.example", ME, "Quảng cáo", "q1@shop", "!"), &["Inbox"], at(T0 - HOUR_MS));
+    h.sync(a).await;
+    let inbox = h.role(a, MailboxRole::Inbox);
+    let asked = h.by_subject(a, inbox, "Hỏi giá").id;
+    h.exec(Command::SetKeyword { account: a, message: asked, keyword: Keyword::new(Keyword::ANSWERED).unwrap(), set: true }).await;
+
+    let QueryResult::Correspondents { people } = h.query(Query::Correspondents { account: a }).await else { panic!() };
+    let addrs: Vec<String> = people.iter().map(EmailAddress::key).collect();
+    assert_eq!(
+        addrs,
+        ["binh@company.example", "an@partner.example", "khach@shop.example", "le.minh@company.example"],
+        "two messages first (the more recent of them first), then one each by recency; own address left out"
+    );
+    assert_eq!(people[0].name.as_deref(), Some("Bình Trần"), "the latest name seen");
+    assert_eq!(people[2].name.as_deref(), Some("Khách"));
+}

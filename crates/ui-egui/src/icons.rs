@@ -64,6 +64,10 @@ pub enum Icon {
     File,
     ArrowLeft,
     Template,
+    Minimize,
+    Maximize,
+    Restore,
+    List,
 }
 
 /// A path in the 24×24 grid.
@@ -401,6 +405,29 @@ fn parts(icon: Icon) -> Vec<Part> {
             line(&[(8.0, 12.0), (16.0, 12.0)]),
             line(&[(8.0, 16.0), (12.0, 16.0)]),
         ],
+        Icon::Minimize => vec![line(&[(6.0, 17.0), (18.0, 17.0)])],
+        // Two arrows pointing out to opposite corners ("open in full").
+        Icon::Maximize => vec![
+            line(&[(14.0, 4.0), (20.0, 4.0), (20.0, 10.0)]),
+            line(&[(20.0, 4.0), (13.0, 11.0)]),
+            line(&[(10.0, 20.0), (4.0, 20.0), (4.0, 14.0)]),
+            line(&[(4.0, 20.0), (11.0, 13.0)]),
+        ],
+        // The same arrows pointing in ("close full screen").
+        Icon::Restore => vec![
+            line(&[(14.0, 4.0), (14.0, 10.0), (20.0, 10.0)]),
+            line(&[(14.0, 10.0), (20.0, 4.0)]),
+            line(&[(4.0, 14.0), (10.0, 14.0), (10.0, 20.0)]),
+            line(&[(10.0, 14.0), (4.0, 20.0)]),
+        ],
+        Icon::List => vec![
+            Part::Dot(pos2(5.0, 6.0), 1.2),
+            line(&[(9.0, 6.0), (20.0, 6.0)]),
+            Part::Dot(pos2(5.0, 12.0), 1.2),
+            line(&[(9.0, 12.0), (20.0, 12.0)]),
+            Part::Dot(pos2(5.0, 18.0), 1.2),
+            line(&[(9.0, 18.0), (20.0, 18.0)]),
+        ],
     }
 }
 
@@ -473,7 +500,7 @@ pub fn logo(painter: &egui::Painter, rect: Rect) {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 57] = [
+    const ALL: [Icon; 61] = [
         Icon::Pen,
         Icon::Inbox,
         Icon::Star,
@@ -531,6 +558,10 @@ mod tests {
         Icon::File,
         Icon::ArrowLeft,
         Icon::Template,
+        Icon::Minimize,
+        Icon::Maximize,
+        Icon::Restore,
+        Icon::List,
     ];
 
     #[test]

@@ -581,6 +581,9 @@ pub enum Query {
     /// Account-wide conversations containing a message with this label, outside Junk and Trash.
     ThreadsByLabel { account: AccountId, label: String, sort: ThreadSort, pinned_first: bool, page: Page },
     QuickSteps { account: AccountId },
+    /// The people the user wrote to (`To`/`Cc` of `Sent`, senders of answered `Inbox` mail),
+    /// for recipient suggestions in the compose window: most frequent first, then most recent.
+    Correspondents { account: AccountId },
     /// The account's sender-checking settings, defaults filled in.
     SecurityPolicy { account: AccountId },
     /// The built-in Vietnamese student templates and their quick-fill fields.
@@ -770,6 +773,8 @@ pub enum QueryResult {
     AutoReply { reply: Option<AutoReply>, available: bool },
     ForwardingAlerts { alerts: Vec<ForwardingAlert> },
     AiSettings { config: Option<AiProviderConfig>, has_api_key: bool },
+    /// Ranked, one entry per address, with the latest display name seen; at most 500.
+    Correspondents { people: Vec<EmailAddress> },
 }
 
 /// One account with its live status.

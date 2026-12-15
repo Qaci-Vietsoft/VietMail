@@ -43,7 +43,7 @@ storage · net · platform-win  (nối bởi composition root: crates/host)
 
 ## 3. Command (thay đổi trạng thái)
 
-Thao tác trên thư được ghi cục bộ trước và đưa vào hàng đợi `pending-ops` (idempotent), nên dùng được khi offline; thư mục và bộ lọc cần mạng với tài khoản đã gắn máy chủ. Tài khoản chưa gắn máy chủ (hộp thư mẫu ngoại tuyến) tạo / đổi tên / chuyển / xóa thư mục và lưu mẫu (`save_template`, tạo thư mục `Templates` cục bộ) ngay trên máy; thư mục chỉ có cục bộ (không có tham chiếu máy chủ) luôn được sửa cục bộ và không bị đồng bộ xóa. Thư mục hệ thống vẫn bị từ chối (`system_folder_protected`), tên trùng cùng cấp trả `invalid_input {mailbox}`. Mẫu không mang chữ ký: thư tạo từ mẫu nhận chữ ký của tài khoản gửi như thư mới.
+Thao tác trên thư được ghi cục bộ trước và đưa vào hàng đợi `pending-ops` (idempotent), nên dùng được khi offline; thư mục và bộ lọc cần mạng với tài khoản đã gắn máy chủ. Tài khoản chưa gắn máy chủ (hộp thư mẫu ngoại tuyến) tạo / đổi tên / chuyển / xóa thư mục và lưu mẫu (`save_template`, tạo thư mục `Templates` cục bộ) ngay trên máy; thư mục chỉ có cục bộ (không có tham chiếu máy chủ) luôn được sửa cục bộ và không bị đồng bộ xóa. Thư mục hệ thống vẫn bị từ chối (`system_folder_protected`), tên trùng cùng cấp trả `invalid_input {mailbox}`. Mẫu không mang chữ ký: thư tạo từ mẫu nhận chữ ký của tài khoản gửi như thư mới. Thư trả lời / chuyển tiếp nhận chữ ký trả lời; chưa đặt thì dùng chữ ký thư mới. Khi gửi, chữ ký (sau `-- `) và khối liên kết tệp nằm **trên** phần trích dẫn (dòng `>` cuối thư, hoặc từ dòng `-----Original Message-----` / `---------- Forwarded message ----------`), như Gmail; bản HTML đặt chữ ký trước `<blockquote>` cuối thư.
 
 | Nhóm | Command | Kết quả |
 |---|---|---|
@@ -106,6 +106,7 @@ Quy tắc Frontend phải tôn trọng:
 | `threads {account, mailbox, sort, pinned_first, page, focus?}` | `threads {threads, total}` | `sort`: `date_desc`, `date_asc`, `sender`, `subject`; `focus` (`focused`/`other`) chỉ áp cho `Inbox` |
 | `threads_by_label {account, label, sort, pinned_first, page}` (`Query::ThreadsByLabel`) | `threads {threads, total}` | Lấy hội thoại có ít nhất một thư mang nhãn. Loại thư thuộc Trash/Junk hoặc có cờ `$junk`. |
 | `quick_steps {account}` | `quick_steps {steps}` | |
+| `correspondents {account}` | `correspondents {people: [EmailAddress]}` | Người dùng từng viết thư cho (`To`/`Cc` trong Đã gửi, người gửi thư Hộp thư đến đã trả lời), mỗi địa chỉ một lần với tên gần nhất, xếp theo số lần rồi lần gần nhất, bỏ địa chỉ của chính tài khoản, tối đa 500. Dùng cho gợi ý người nhận khi soạn |
 | `e_invoices {account, message}` | `e_invoices {invoices: [{index, name, summary?, error?, certificate_checks?}]}` | Tệp `.xml` đính kèm đọc như hóa đơn điện tử (TT78/NĐ123); thư mã hóa hoặc chưa tải thân: rỗng |
 | `e_invoice_report {account, messages, format: csv\|json}` | `e_invoice_report {text}` | Bảng kê các hóa đơn đọc được; CSV có BOM UTF-8, ô bắt đầu bằng `= + - @` được vô hiệu hóa công thức |
 | `message`, `draft`, `drafts`, `outbox`, `signatures`, `templates`, `label_names` | tương ứng | |

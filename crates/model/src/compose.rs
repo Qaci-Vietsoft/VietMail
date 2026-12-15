@@ -48,6 +48,35 @@ pub fn unquoted_text(body: &str) -> String {
     out
 }
 
+/// `text` folded for loose matching: lower case, no diacritics, `đ` → `d` (`Bình` → `binh`).
+#[must_use]
+pub fn fold_for_match(text: &str) -> String {
+    text.to_lowercase().nfd().filter(|c| !is_combining_mark(*c)).map(|c| if c == 'đ' { 'd' } else { c }).collect()
+}
+
+/// Where the quoted history of a reply or forward starts in `body` (a byte offset at a line
+/// start): the first `-----Original Message-----` / `---------- Forwarded message ----------`
+/// line, else the first line of the trailing run of `>`-quoted (and blank) lines. `None` when
+/// the body has no such history. The signature goes above it, as in Gmail.
+#[must_use]
+pub fn history_start(body: &str) -> Option<usize> {
+    let mut offset = 0;
+    let mut quoted_run = None;
+    for line in body.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if is_history_marker(trimmed) {
+            return Some(offset);
+        }
+        if trimmed.starts_with('>') {
+            quoted_run.get_or_insert(offset);
+        } else if !trimmed.trim().is_empty() {
+            quoted_run = None;
+        }
+        offset += line.len();
+    }
+    quoted_run
+}
+
 fn is_history_marker(line: &str) -> bool {
     if !line.starts_with('-') {
         return false;
@@ -172,6 +201,27 @@ impl Folded {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn history_starts_at_the_trailing_quote_or_the_first_marker() {
+        let reply = "Chào chị,\r\n\r\n> Anh gửi lịch họp\r\n>\r\n> Thân\r\n";
+        assert_eq!(history_start(reply), reply.find("> Anh"));
+        // A quote in the middle of the new text is not the history.
+        let mid = "Chị viết:\n> câu này\nEm trả lời ở đây.\n";
+        assert_eq!(history_start(mid), None);
+        assert_eq!(history_start("\r\n\r\n> chỉ có trích dẫn\r\n"), Some(4));
+        let fwd = "Gửi anh xem.\n---------- Forwarded message ----------\nTừ: a@b.vn\n> x\nchữ\n";
+        assert_eq!(history_start(fwd), fwd.find("----------"));
+        assert_eq!(history_start("Thư mới, không trích dẫn."), None);
+        assert_eq!(history_start(""), None);
+    }
+
+    #[test]
+    fn folding_for_match_drops_case_and_vietnamese_marks() {
+        assert_eq!(fold_for_match("Trần Thị Bình"), "tran thi binh");
+        assert_eq!(fold_for_match("ĐỖ Đức"), "do duc");
+        assert_eq!(fold_for_match("an@x.vn"), "an@x.vn");
+    }
 
     #[test]
     fn vietnamese_and_english_phrases_are_found_as_written() {

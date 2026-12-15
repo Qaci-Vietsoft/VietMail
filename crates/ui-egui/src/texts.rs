@@ -540,6 +540,84 @@ pub mod compose {
     pub const EDIT: &str = "Sửa bản nháp";
     pub const DRAFT_NOTE: &str = "Đây là bản nháp chưa gửi.";
 
+    // The window.
+    pub const NEW_MESSAGE: &str = "Thư mới";
+    pub const MINIMIZE: &str = "Thu nhỏ";
+    pub const MAXIMIZE: &str = "Phóng to";
+    pub const RESTORE: &str = "Khôi phục";
+    pub const CLOSE: &str = "Lưu và đóng";
+    pub const DROP_FILES: &str = "Thả tệp vào đây để đính kèm";
+    pub const BY_AGENT: &str = "Bản nháp do trợ lý AI tạo: hãy đọc kỹ trước khi gửi.";
+
+    // Fields.
+    pub const FROM: &str = "Từ";
+    pub const TO: &str = "Đến";
+    pub const SUBJECT: &str = "Tiêu đề";
+    pub const RECIPIENTS_HINT: &str = "Người nhận";
+    pub const CC_BCC: &str = "Cc Bcc";
+    pub const CC_BCC_HINT: &str = "Thêm người nhận Cc (đồng gửi) và Bcc (gửi ẩn danh)";
+    pub const REMOVE_RECIPIENT: &str = "Bỏ người nhận này";
+    pub const BODY_HINT: &str = "Nội dung thư";
+    pub const SIGNATURE_HINT: &str = "Chữ ký (đặt sẵn trong Cài đặt › Chữ ký)";
+    pub const SIGNATURE_TIP: &str = "Chữ ký của thư này: sửa ở đây không đổi chữ ký đã lưu.";
+    pub const SHOW_HISTORY: &str = "Hiện nội dung đã trích dẫn";
+    pub const HIDE_HISTORY: &str = "Ẩn nội dung đã trích dẫn";
+    pub const REMOVE_FILE: &str = "Bỏ tệp này";
+
+    // Toolbar.
+    pub const BOLD: &str = "Đậm";
+    pub const ITALIC: &str = "Nghiêng";
+    pub const UNDERLINE: &str = "Gạch chân";
+    pub const LIST: &str = "Danh sách";
+    pub const LINK_PROMPT: &str = "Địa chỉ liên kết";
+    pub const LINK_INSERT: &str = "Chèn liên kết";
+
+    // Footer and "…".
+    pub const SEND: &str = "Gửi";
+    pub const SCHEDULE: &str = "Hẹn giờ gửi";
+    pub const PICK_TIME: &str = "Chọn ngày giờ…";
+    pub const SCHEDULE_SEND: &str = "Hẹn gửi";
+    pub const ATTACH: &str = "Đính kèm tệp";
+    pub const ATTACH_IMAGE: &str = "Đính kèm ảnh";
+    pub const SPELLING: &str = "Kiểm tra chính tả";
+    pub const SALUTATION: &str = "Kiểm tra lời chào";
+    pub const DICTATE: &str = "Đọc chính tả";
+    pub const TABLE: &str = "Chèn bảng";
+    pub const EMOJI: &str = "Biểu tượng cảm xúc";
+    pub const TEMPLATES: &str = "Mẫu thư";
+    pub const SAVE_TEMPLATE: &str = "Lưu thư này làm mẫu";
+    pub const USE_TEMPLATE: &str = "Dùng mẫu (thay tiêu đề, nội dung, tệp)";
+    pub const SECURITY: &str = "Bảo mật";
+    pub const OPTIONS: &str = "Tuỳ chọn";
+    pub const PLAIN_TEXT: &str = "Văn bản thuần (không định dạng)";
+    pub const PLAIN_TEXT_TIP: &str = "Gửi không kèm bản HTML: đậm, nghiêng, gạch chân, danh sách và liên kết không áp dụng.";
+
+    // Before sending.
+    pub const NO_RECIPIENT: &str = "Thêm ít nhất một người nhận.";
+    pub const SEND_ANYWAY: &str = "Vẫn gửi không có tệp";
+    pub const BACK_TO_ATTACH: &str = "Quay lại đính kèm";
+    pub const AS_LINKS: &str = "Gửi tệp lớn dạng liên kết";
+    pub const DISMISS: &str = "Ẩn";
+    pub const TEMPLATE_USED: &str = "Đã dùng mẫu thư.";
+
+    /// A red chip's tooltip.
+    #[must_use]
+    pub fn bad_chip(addr: &str) -> String {
+        format!("Địa chỉ \"{addr}\" chưa đúng")
+    }
+
+    /// Gửi refused: a recipient address cannot be right.
+    #[must_use]
+    pub fn bad_address(addr: &str) -> String {
+        format!("Địa chỉ \"{addr}\" chưa đúng: sửa hoặc xóa thẻ màu đỏ.")
+    }
+
+    /// Gửi refused: the files are over 25 MB; `files` are the ones to leave out.
+    #[must_use]
+    pub fn too_large(files: &[String]) -> String {
+        format!("Tệp quá lớn để gửi (tối đa 25 MB cho cả thư): bỏ bớt {} rồi gửi lại.", files.join(", "))
+    }
+
     /// A file whose upload finished after its draft was closed or replaced.
     #[must_use]
     pub fn attachment_dropped(filename: &str) -> String {

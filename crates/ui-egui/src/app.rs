@@ -114,6 +114,12 @@ pub enum Tag {
     /// Scheduled send accepted.
     Scheduled,
     TemplateSaved,
+    /// A template copied for the open draft (`"…" › Mẫu thư › Dùng mẫu`).
+    TemplateLoaded {
+        draft: DraftId,
+    },
+    /// The people the user wrote to, for recipient suggestions.
+    Correspondents(AccountId),
     /// The engine gave back the open draft changed (new sender, cloud links): show it.
     Reopened {
         toast: String,
@@ -632,6 +638,9 @@ pub struct DesktopApp {
     /// Forwarding outside the organisation waiting for the user's decision.
     alerts: Vec<ForwardingAlert>,
     compose: Option<Compose>,
+    /// Recipient suggestions per account ([`Query::Correspondents`]), refreshed when a compose
+    /// window opens.
+    correspondents: HashMap<AccountId, Vec<vietmail_core_types::EmailAddress>>,
     /// Drafts whose compose window closed immediately on Gửi while `Command::Send` commits.
     sending_drafts: HashMap<DraftId, Compose>,
     /// Draft rows hidden from the list while their 5-second discard undo toast or discard job runs.
@@ -762,6 +771,7 @@ impl DesktopApp {
             show_snoozed: false,
             alerts: Vec::new(),
             compose: None,
+            correspondents: HashMap::new(),
             sending_drafts: HashMap::new(),
             hidden_drafts: HashSet::new(),
             pending_discards: 0,
@@ -1797,6 +1807,21 @@ impl DesktopApp {
                 self.toast(format!("Đã hẹn gửi lúc {at}. Có thể hủy trong Hộp thư đi."), false);
                 self.dirty = true;
             }
+            (Tag::Correspondents(account), Done::Query(QueryResult::Correspondents { people })) => {
+                if let Some(c) = self.compose.as_mut().filter(|c| c.account == account) {
+                    c.people.clone_from(&people);
+                }
+                self.correspondents.insert(account, people);
+            }
+            (Tag::TemplateLoaded { draft }, Done::Command(CommandResult::Draft { draft: template })) => {
+                if let Some(c) = self.compose.as_mut().filter(|c| c.draft == draft) {
+                    c.busy = false;
+                    c.use_template(&template.content);
+                    c.touch(Instant::now());
+                    self.toast(texts::compose::TEMPLATE_USED, false);
+                }
+                self.compose_settled();
+            }
             (Tag::TemplateSaved, _) => {
                 if let Some(c) = &mut self.compose {
                     c.busy = false;
@@ -1808,14 +1833,21 @@ impl DesktopApp {
             (Tag::Reopened { toast }, Done::Command(CommandResult::Draft { draft })) => {
                 // Stored by the engine: a window closed meanwhile stays closed.
                 let closing = self.compose.as_ref().is_some_and(|c| c.closing);
-                self.compose = (!closing).then(|| Compose::from_draft(&draft));
+                let mode = self.compose.as_ref().map(|c| c.mode).unwrap_or_default();
+                self.compose = (!closing).then(|| {
+                    let mut c = Compose::from_draft(&draft);
+                    c.mode = mode;
+                    c
+                });
+                self.load_correspondents();
                 self.toast(toast, false);
                 self.dirty = true;
             }
             (Tag::Spelling, Done::Query(QueryResult::SpellCheck { subject, body })) => {
                 if let Some(c) = &mut self.compose {
                     c.stored();
-                    let found: Vec<String> = [(&c.subject, &subject), (&c.text, &body)]
+                    let text = c.body_text();
+                    let found: Vec<String> = [(&c.subject, &subject), (&text, &body)]
                         .into_iter()
                         .flat_map(|(text, list)| {
                             list.iter().map(move |d| {
@@ -2050,6 +2082,7 @@ impl DesktopApp {
             | Tag::Spelling
             | Tag::Scheduled
             | Tag::TemplateSaved
+            | Tag::TemplateLoaded { .. }
             | Tag::Reopened { .. }
             | Tag::OpenDraft { .. } => {
                 if let Some(c) = &mut self.compose {
@@ -2148,6 +2181,18 @@ impl DesktopApp {
             return;
         }
         self.compose = Some(Compose::from_draft_as(draft, fresh));
+        self.load_correspondents();
+    }
+
+    /// Gives the open compose window the suggestions known for its account and asks the engine
+    /// for a fresh list.
+    fn load_correspondents(&mut self) {
+        let Some(c) = &mut self.compose else { return };
+        let account = c.account;
+        if let Some(people) = self.correspondents.get(&account) {
+            c.people.clone_from(people);
+        }
+        self.query(Tag::Correspondents(account), Query::Correspondents { account });
     }
 
     /// Opens the saved draft whose copy in Thư nháp is `message` (also after a restart: the
@@ -2717,6 +2762,19 @@ impl DesktopApp {
                         Err(e) => self.toast(format!("Không đọc được {filename}: {e}"), true),
                     }
                 }
+            }
+            ComposeIntent::UseTemplate { kind } => {
+                // The engine copies the template into a throw-away draft (files and all); the
+                // window takes its subject, text and files and the copy is discarded.
+                c.busy = true;
+                self.bridge.run(Tag::TemplateLoaded { draft }, move |host| async move {
+                    let engine = host.engine();
+                    let made = engine.execute(Command::CreateDraft { account, kind }).await?;
+                    if let CommandResult::Draft { draft: copy } = &made {
+                        engine.execute(Command::DiscardDraft { account, draft: copy.id }).await?;
+                    }
+                    Ok(Done::Command(made))
+                });
             }
             ComposeIntent::CheckSalutation => {
                 c.busy = true;
@@ -4724,15 +4782,63 @@ impl DesktopApp {
         }
     }
 
+    /// The templates "…" › Mẫu thư offers: the student ones, then the account's own.
+    fn template_choices(&self) -> Vec<(String, DraftKind)> {
+        let student = self.templates.iter().map(|t| {
+            (t.name.clone(), DraftKind::StudentTemplate { template: t.id.clone(), fields: std::collections::BTreeMap::new() })
+        });
+        let own = self.user_templates.iter().map(|t| {
+            let name = if t.subject.is_empty() { "(không tiêu đề)".to_owned() } else { t.subject.clone() };
+            (name, DraftKind::FromTemplate { template: t.id })
+        });
+        student.chain(own).collect()
+    }
+
+    /// Files dropped on the app while a compose window is open are attached to it (a minimized
+    /// window opens again).
+    fn drop_files_on_compose(&mut self, ctx: &egui::Context) {
+        let Some(c) = &mut self.compose else { return };
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if dropped.is_empty() || c.busy || c.closing {
+            return;
+        }
+        if c.mode == crate::compose::WindowMode::Minimized {
+            c.mode = crate::compose::WindowMode::Normal;
+        }
+        let (account, draft) = (c.account, c.draft);
+        for file in dropped {
+            let path = file.path();
+            let filename = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            match std::fs::read(path) {
+                Ok(data) => self.attach(account, draft, filename, data),
+                Err(e) => self.toast(format!("Không đọc được {filename}: {e}"), true),
+            }
+        }
+    }
+
     /// The windows over the main screen (compose, add account, outbox, settings…) and toasts.
     fn windows(&mut self, ctx: &egui::Context) {
         let ctx = ctx.clone();
+        self.drop_files_on_compose(&ctx);
+        let templates = if self.compose.is_some() { self.template_choices() } else { Vec::new() };
         if let Some(compose) = &mut self.compose {
             let mut open = true;
             let senders: Vec<(AccountId, String)> =
                 self.accounts.iter().map(|a| (a.record.id, a.record.address.addr.clone())).collect();
-            let dictation = self.speech.dictation.as_ref().filter(|s| s.draft == compose.draft);
-            let intent = compose.show_with_dictation(&ctx, &mut open, &senders, dictation);
+            let cloud_upload = self
+                .accounts
+                .iter()
+                .find(|a| a.record.id == compose.account)
+                .is_some_and(|a| a.record.capabilities.cloud_upload_limit.is_some());
+            let env = crate::compose::ComposeEnv {
+                accounts: &senders,
+                templates: &templates,
+                now: self.clock.now_utc(),
+                dictation: self.speech.dictation.as_ref().filter(|s| s.draft == compose.draft),
+                cloud_upload,
+                dragging_files: ctx.input(|i| !i.raw.hovered_files.is_empty()),
+            };
+            let intent = compose.show(&ctx, &mut open, &env);
             if !open {
                 // Closing discards untouched fresh drafts or stores edits with sync kick.
                 self.close_compose();
@@ -4985,9 +5091,10 @@ mod tests {
         fn fill(&mut self) {
             let draft = self.compose().draft;
             let c = self.compose();
-            c.to = "Trần Thị Bình <binh.tran@vietsoft.vn>".into();
-            c.cc = "le.minh@vietsoft.vn".into();
-            c.bcc = "kiem.toan@vietsoft.vn".into();
+            c.to.push(vietmail_core_types::EmailAddress::with_name("Trần Thị Bình", "binh.tran@vietsoft.vn"));
+            c.cc.push(vietmail_core_types::EmailAddress::new("le.minh@vietsoft.vn"));
+            // Still being typed (not a chip yet) when saved: kept all the same.
+            c.bcc.input = "kiem.toan@vietsoft.vn".into();
             c.subject = "Báo cáo quý IV".into();
             c.text = "Chào chị Bình,\nEm gửi báo cáo đính kèm.".into();
             let account = self.account;
@@ -5064,14 +5171,14 @@ mod tests {
         let mut rig = Rig::open(dir.path());
         rig.new_draft();
         let c = rig.compose();
-        c.cc = "le.minh@vietsoft.vn".into();
+        c.cc.push(vietmail_core_types::EmailAddress::new("le.minh@vietsoft.vn"));
         // A draft the engine does not know: the save fails.
         c.draft = DraftId::new();
         rig.app.close_compose();
         rig.until(|app| app.compose.as_ref().is_some_and(|c| !c.busy));
         let c = rig.compose();
         assert!(!c.closing && c.has_unsaved_changes());
-        assert_eq!(c.cc, "le.minh@vietsoft.vn");
+        assert_eq!(c.cc.addresses(), [vietmail_core_types::EmailAddress::new("le.minh@vietsoft.vn")]);
     }
 
     #[test]
@@ -6116,7 +6223,7 @@ mod tests {
         rig.app.toasts.clear();
 
         let c = rig.compose();
-        c.to = "binh.tran@vietsoft.vn".into();
+        c.to.push(vietmail_core_types::EmailAddress::new("binh.tran@vietsoft.vn"));
         c.subject = "Tự động lưu".into();
         c.text = "Nội dung vừa gõ xong.".into();
         c.touch(Instant::now().checked_sub(crate::compose::AUTOSAVE_IDLE).unwrap());
@@ -6185,7 +6292,7 @@ mod tests {
         let draft = rig.new_draft();
 
         let c = rig.compose();
-        c.to = "binh.tran@vietsoft.vn".into();
+        c.to.push(vietmail_core_types::EmailAddress::new("binh.tran@vietsoft.vn"));
         c.subject = "Báo cáo".into();
         c.text = "Nội dung cũ".into();
         c.touch(Instant::now().checked_sub(crate::compose::AUTOSAVE_IDLE).unwrap());

@@ -31,11 +31,44 @@ fn draft_key(id: DraftId) -> String {
 /// Heading of the cloud-link block written into the message.
 const LINKS_HEADING: &str = "Tệp đính kèm qua liên kết:";
 
-/// The body as sent: the user's text, the cloud links, then the signature block.
+/// Where the trailing top-level `<blockquote>` of `html` starts, when the HTML ends with it
+/// (the quoted history of a reply written in the compose window).
+fn trailing_blockquote(html: &str) -> Option<usize> {
+    let lower = html.to_ascii_lowercase();
+    let (mut depth, mut i) = (0usize, 0usize);
+    let (mut start, mut end) = (None, None);
+    while let Some(rest) = lower.get(i..) {
+        let Some(at) = rest.find("<blockquote").into_iter().chain(rest.find("</blockquote")).min() else { break };
+        let pos = i + at;
+        if lower.get(pos..).is_some_and(|r| r.starts_with("</")) {
+            depth = depth.saturating_sub(1);
+            let close = lower.get(pos..).and_then(|r| r.find('>')).map_or(lower.len(), |gt| pos + gt + 1);
+            if depth == 0 {
+                end = Some(close);
+            }
+            i = close;
+        } else {
+            if depth == 0 {
+                start = Some(pos);
+                end = None;
+            }
+            depth += 1;
+            i = pos + 1;
+        }
+    }
+    let trimmed = html.trim_end().len();
+    start.filter(|_| depth == 0 && end == Some(trimmed))
+}
+
+/// The body as sent: the user's text, the cloud links, the signature block, then the quoted
+/// history of a reply or forward (signature above it, as in Gmail).
 fn body_with_signature(content: &DraftContent, utc_offset_minutes: i32) -> Body {
     let sig = content.signature.as_ref().filter(|s| !s.text.is_empty() || !s.html.is_empty());
     let links = &content.cloud_links;
-    let mut text = content.text.clone();
+    let adds = sig.is_some() || !links.is_empty();
+    let history = vietmail_model::compose::history_start(&content.text).filter(|_| adds);
+    let new_text = history.and_then(|at| content.text.get(..at)).unwrap_or(&content.text);
+    let mut text = if history.is_some() { new_text.trim_end().to_owned() } else { content.text.clone() };
     if !links.is_empty() {
         text.push_str("\r\n\r\n");
         text.push_str(LINKS_HEADING);
@@ -46,10 +79,23 @@ fn body_with_signature(content: &DraftContent, utc_offset_minutes: i32) -> Body 
     if let Some(s) = sig {
         text = format!("{text}\r\n\r\n{SIG_SEPARATOR}\r\n{}", s.text);
     }
+    if let Some(quoted) = history.and_then(|at| content.text.get(at..)) {
+        text.push_str("\r\n\r\n");
+        text.push_str(quoted);
+    }
     match &content.html {
         None => Body::Plain { text },
-        Some(html) => {
-            let mut html = html.clone();
+        Some(full) => {
+            // The HTML's history: its trailing quote, or all of it when nothing new was written
+            // above the quote (an untouched forward keeps the original message's HTML).
+            let split = history.and_then(|_| {
+                trailing_blockquote(full).or_else(|| new_text.trim().is_empty().then_some(0))
+            });
+            let (head, tail) = match split {
+                Some(at) => (full.get(..at).unwrap_or_default(), full.get(at..)),
+                None => (full.as_str(), None),
+            };
+            let mut html = head.to_owned();
             if !links.is_empty() {
                 html.push_str(&format!("<p>{LINKS_HEADING}</p><ul>"));
                 for l in links {
@@ -66,6 +112,10 @@ fn body_with_signature(content: &DraftContent, utc_offset_minutes: i32) -> Body 
                 Some(s) if !s.html.is_empty() => html = format!("{html}<br><br>{SIG_SEPARATOR}<br>{}", s.html),
                 Some(s) => html = format!("{html}<br><br>{SIG_SEPARATOR}<br>{}", escape_html(&s.text)),
                 None => {}
+            }
+            if let Some(tail) = tail {
+                html.push_str("<br>");
+                html.push_str(tail);
             }
             Body::Rich { text, html }
         }
@@ -131,7 +181,8 @@ impl Core {
 
     fn signature_for(&self, account: AccountId, is_reply: bool) -> Result<Option<SignatureBlock>, ErrorCode> {
         let s = self.signatures(account)?;
-        Ok(if is_reply { s.reply_forward } else { s.new_message })
+        // No reply signature set: replies and forwards get the new-message one.
+        Ok(if is_reply { s.reply_forward.or(s.new_message) } else { s.new_message })
     }
 
     /// The RFC 5322 bytes of a draft.
@@ -655,5 +706,55 @@ impl Core {
         self.commit(account, txn)?;
         self.kick(account);
         Ok(CommandResult::Message { message })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn content(text: &str, html: Option<&str>, sig: Option<&str>) -> DraftContent {
+        DraftContent {
+            text: text.into(),
+            html: html.map(Into::into),
+            signature: sig.map(|s| SignatureBlock { text: s.into(), html: String::new() }),
+            ..DraftContent::default()
+        }
+    }
+
+    #[test]
+    fn the_signature_goes_above_a_reply_quote_and_after_new_text_otherwise() {
+        let reply = content("Đã nhận.\r\n\r\n> Họp lúc 9h\n> Thân\n", None, Some("Nam Trần"));
+        assert_eq!(
+            body_with_signature(&reply, 420),
+            Body::Plain { text: "Đã nhận.\r\n\r\n-- \r\nNam Trần\r\n\r\n> Họp lúc 9h\n> Thân\n".into() }
+        );
+        // Nothing typed yet: the signature still sits above the quote.
+        let empty = content("\r\n\r\n> Họp lúc 9h\n", None, Some("Nam"));
+        assert_eq!(body_with_signature(&empty, 420), Body::Plain { text: "\r\n\r\n-- \r\nNam\r\n\r\n> Họp lúc 9h\n".into() });
+        // A new message, and a reply without a signature, are unchanged.
+        let new = content("Chào anh", None, Some("Nam"));
+        assert_eq!(body_with_signature(&new, 420), Body::Plain { text: "Chào anh\r\n\r\n-- \r\nNam".into() });
+        let bare = content("Ok\r\n\r\n> x\n", None, None);
+        assert_eq!(body_with_signature(&bare, 420), Body::Plain { text: "Ok\r\n\r\n> x\n".into() });
+    }
+
+    #[test]
+    fn the_html_signature_goes_before_the_trailing_quote_or_an_untouched_forward() {
+        let reply = content(
+            "Đã nhận.\n\n> Họp\n",
+            Some("<p>Đã nhận.</p><blockquote>Họp<blockquote>cũ</blockquote></blockquote>"),
+            Some("Nam"),
+        );
+        let Body::Rich { html, .. } = body_with_signature(&reply, 420) else { panic!() };
+        assert_eq!(html, "<p>Đã nhận.</p><br><br>-- <br>Nam<br><blockquote>Họp<blockquote>cũ</blockquote></blockquote>");
+        // A quote in the middle of the HTML is not history: the signature is appended.
+        let mid = content("A\n> b\nC", Some("<p>A</p><blockquote>b</blockquote><p>C</p>"), Some("Nam"));
+        let Body::Rich { html, .. } = body_with_signature(&mid, 420) else { panic!() };
+        assert!(html.ends_with("<p>C</p><br><br>-- <br>Nam"), "{html}");
+        // An untouched inline forward: nothing new above the quote, the original HTML follows.
+        let fwd = content("\r\n\r\n> gốc\n", Some("<div>gốc</div>"), Some("Nam"));
+        let Body::Rich { html, .. } = body_with_signature(&fwd, 420) else { panic!() };
+        assert_eq!(html, "<br><br>-- <br>Nam<br><div>gốc</div>");
     }
 }

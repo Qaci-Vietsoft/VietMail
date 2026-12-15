@@ -142,6 +142,23 @@ async fn the_signature_follows_the_action_and_the_sending_account_unless_edited(
     assert_eq!(kept.content.signature, Some(sig("Thân, Nam")));
 }
 
+/// compose-automation › Chưa đặt chữ ký trả lời: thư trả lời và chuyển tiếp dùng chữ ký thư mới.
+#[tokio::test(flavor = "multi_thread")]
+async fn replies_fall_back_to_the_new_message_signature() {
+    let (h, server, a) = setup(Flavor::Jmap, "me@company.example").await;
+    server.deliver(mail("boss@company.example", "me@company.example", "Lịch họp", "lh@c", "Họp lúc 9h"), &["Inbox"], at(T0 - HOUR_MS));
+    h.sync(a).await;
+    h.exec(Command::SetSignatures { account: a, signatures: Signatures { new_message: Some(sig("Nam")), reply_forward: None } }).await;
+    let original = h.by_subject(a, h.role(a, MailboxRole::Inbox), "Lịch họp");
+    let reply = create(&h, a, DraftKind::Reply { message: original.id, all: false }).await;
+    assert_eq!(reply.content.signature, Some(sig("Nam")));
+    let forward = create(&h, a, DraftKind::Forward { message: original.id, as_attachment: false }).await;
+    assert_eq!(forward.content.signature, Some(sig("Nam")));
+    h.exec(Command::SetSignatures { account: a, signatures: Signatures { new_message: None, reply_forward: None } }).await;
+    let none = create(&h, a, DraftKind::Reply { message: original.id, all: false }).await;
+    assert_eq!(none.content.signature, None);
+}
+
 /// compose-automation › Đồng bộ chữ ký mặc định lên Stalwart.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_default_signature_pair_is_pushed_through_identity_set() {

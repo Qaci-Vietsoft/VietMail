@@ -194,17 +194,8 @@ impl Host {
         #[cfg(windows)]
         let notifier = background.then(|| {
             use vietmail_platform_win::notifier::ToastNotifier;
-            use vietmail_ports::NotificationKind;
-
-            let render = Arc::new(|notice: &vietmail_ports::Notification| {
-                let body = match notice.kind {
-                    NotificationKind::NewMail { count } => format!("Bạn có {count} thư mới."),
-                    NotificationKind::AuthRequired => "Hãy đăng nhập lại để đồng bộ thư.".to_owned(),
-                    NotificationKind::OutboxNeedsReview => "Có thư trong Hộp thư đi cần bạn xem lại.".to_owned(),
-                };
-                ("VietMail".to_owned(), body)
-            });
-            Arc::new(ToastNotifier::new("VietSoft.VietMail", render)) as Arc<dyn vietmail_ports::Notifier>
+            let render = Arc::new(render_notification);
+            Arc::new(ToastNotifier::new(vietmail_platform_win::notifier::APP_ID, render)) as Arc<dyn vietmail_ports::Notifier>
         });
         #[cfg(windows)]
         let print_service = background.then(|| {
@@ -460,6 +451,36 @@ fn resolve_data_dir(feco_dir: Option<OsString>, local_app_data: Option<OsString>
         return dir.into();
     }
     local_app_data.map_or_else(|| PathBuf::from("VietMail"), |dir| PathBuf::from(dir).join("VietMail"))
+}
+
+#[cfg(any(windows, test))]
+fn render_notification(notice: &vietmail_ports::Notification) -> (String, String) {
+    use vietmail_ports::NotificationKind;
+    let body = match &notice.kind {
+        NotificationKind::NewMail { count, address, sender, subject, .. } => {
+            let account = address.as_ref().map_or_else(String::new, |a| format!(" · {a}"));
+            if *count == 1 {
+                let from = sender.as_deref().filter(|s| !s.is_empty()).unwrap_or("Không rõ người gửi");
+                let title = subject.as_deref().filter(|s| !s.is_empty()).unwrap_or("(Không có tiêu đề)");
+                return (format!("{from}{account}"), title.to_owned());
+            }
+            return (format!("VietMail{account}"), format!("Bạn có {count} thư mới."));
+        }
+        NotificationKind::AuthRequired => "Hãy đăng nhập lại để đồng bộ thư.".to_owned(),
+        NotificationKind::OutboxNeedsReview => "Có thư trong Hộp thư đi cần bạn xem lại.".to_owned(),
+    };
+    ("VietMail".to_owned(), body)
+}
+
+#[test]
+fn grouped_notification_names_the_account() {
+    let n = vietmail_ports::Notification {
+        account: None,
+        kind: vietmail_ports::NotificationKind::NewMail {
+            count: 3, address: Some("one@example.org".into()), message: None, sender: None, subject: None,
+        },
+    };
+    assert_eq!(render_notification(&n), ("VietMail · one@example.org".into(), "Bạn có 3 thư mới.".into()));
 }
 
 #[cfg(test)]

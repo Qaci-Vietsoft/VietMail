@@ -59,7 +59,17 @@ pub trait BrowserLauncher: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum NotificationKind {
-    NewMail { count: u32 },
+    NewMail {
+        count: u32,
+        #[serde(default)]
+        address: Option<String>,
+        #[serde(default)]
+        message: Option<vietmail_core_types::MessageId>,
+        #[serde(default)]
+        sender: Option<String>,
+        #[serde(default)]
+        subject: Option<String>,
+    },
     AuthRequired,
     OutboxNeedsReview,
 }

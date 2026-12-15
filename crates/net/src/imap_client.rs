@@ -269,6 +269,15 @@ impl ImapClient {
     /// # Errors
     /// `capability_missing { push }` without IDLE; transport errors.
     pub async fn idle(&mut self, timeout: Duration) -> Result<PushSignal, ErrorCode> {
+        let (_tx, mut stop) = tokio::sync::oneshot::channel();
+        self.idle_until(timeout, &mut stop).await
+    }
+
+    pub(crate) async fn idle_until(
+        &mut self,
+        timeout: Duration,
+        stop: &mut tokio::sync::oneshot::Receiver<()>,
+    ) -> Result<PushSignal, ErrorCode> {
         if !self.caps.has("IDLE") {
             return Err(ErrorCode::CapabilityMissing { capability: RequiredCapability::Push });
         }
@@ -306,7 +315,11 @@ impl ImapClient {
                 break;
             }
             let mut buf = [0_u8; 4096];
-            match self.conn.recv_within(&mut buf, left).await? {
+            let received = tokio::select! {
+                _ = &mut *stop => break,
+                result = self.conn.recv_within(&mut buf, left) => result?,
+            };
+            match received {
                 Some(n) => self.reader.push(buf.get(..n).unwrap_or_default()),
                 None => break,
             }

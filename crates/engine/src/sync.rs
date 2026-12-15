@@ -88,10 +88,20 @@ impl Core {
         }
         let mut report = SyncReport::default();
         for scope in self.scopes(&rec, depth)? {
-            let pass = self.pull_scope(&rec, backend, scope).await?;
+            let pass = self.pull_scope(&rec, backend, scope.clone()).await?;
             report.new_messages += pass.report.new_messages;
             report.updated_messages += pass.report.updated_messages;
             report.removed_messages += pass.report.removed_messages;
+            if !pass.full && !pass.arrived.is_empty() && self.notifier.is_some()
+                && match scope {
+                    SyncScope::Account => true,
+                    SyncScope::Mailbox { id } => self.mailbox(account, id).is_ok_and(|m| m.role == Some(MailboxRole::Inbox)),
+                }
+            {
+                // The cursor and mappings are committed before any user-visible toast.
+                // Failure of another folder or a queued write must not hide this delivery.
+                let _ = self.notify_arrivals(&rec, &pass.arrived);
+            }
             for message in pass.arrived {
                 self.emit(DomainEvent::MessageArrived { account, message });
             }
@@ -104,6 +114,44 @@ impl Core {
         report.ops_pending = u32::try_from(self.blocking(|| self.store.pending_ops(account))?.len()).unwrap_or(u32::MAX);
         self.after_sync_housekeeping(account)?;
         Ok(report)
+    }
+
+    fn notify_arrivals(&self, rec: &AccountRecord, ids: &[MessageId]) -> Result<(), ErrorCode> {
+        let boxes = self.mailboxes(rec.id)?;
+        let Some(inbox) = boxes.iter().find(|b| b.role == Some(MailboxRole::Inbox)) else { return Ok(()) };
+        let mut candidates = Vec::new();
+        for &id in ids {
+            let Some(m) = self.blocking(|| self.store.message(rec.id, id))? else { continue };
+            if m.mailboxes.contains(&inbox.id)
+                && !m.keywords.iter().any(|k| k.as_str() == vietmail_core_types::Keyword::SEEN)
+                && !m.from.iter().any(|from| from.same_mailbox(&rec.address))
+                && !boxes.iter().any(|b| m.mailboxes.contains(&b.id)
+                    && matches!(b.role, Some(MailboxRole::Sent | MailboxRole::Trash | MailboxRole::Junk | MailboxRole::Drafts)))
+            {
+                candidates.push(m);
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let focus = self.focus_context(rec.id)?;
+        candidates.retain(|m| focus.focus_of(m) == vietmail_model::Focus::Focused);
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let single = match candidates.as_slice() {
+            [one] => Some(one),
+            _ => None,
+        };
+        let multiple_accounts = self.blocking(|| self.store.accounts())?.len() > 1;
+        self.notify(rec.id, vietmail_ports::NotificationKind::NewMail {
+            count: u32::try_from(candidates.len()).unwrap_or(u32::MAX),
+            address: multiple_accounts.then(|| rec.address.addr.clone()),
+            message: single.map(|m| m.id),
+            sender: single.and_then(|m| m.from.first()).map(|a| a.addr.clone()),
+            subject: single.map(|m| m.subject.clone()),
+        });
+        Ok(())
     }
 
     /// JMAP syncs the whole account at once; IMAP one mailbox at a time, only the Inbox on a

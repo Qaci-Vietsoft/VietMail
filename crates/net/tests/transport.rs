@@ -251,6 +251,7 @@ async fn idle_catches_changes_at_both_handshakes_and_reconnects_after_cancellati
                         continue;
                     }
                     if round == 4 {
+                        assert_eq!(read_line(&mut tls, &t).await.as_deref(), Some("DONE"));
                         ready.notify_one();
                         assert!(read_line(&mut tls, &t).await.is_none());
                         break;
@@ -281,7 +282,7 @@ async fn idle_catches_changes_at_both_handshakes_and_reconnects_after_cancellati
     // Server-initiated completion leaves the connection ready for another IDLE without DONE.
     assert_eq!(b.wait_for_change(T).await.unwrap(), PushSignal::Idle);
     tokio::select! {
-        result = b.wait_for_change(T) => panic!("unexpected IDLE result {result:?}"),
+        result = b.wait_for_change(Duration::ZERO) => panic!("unexpected IDLE result {result:?}"),
         () = waiting.notified() => {}
     }
     assert_eq!(b.wait_for_change(Duration::ZERO).await.unwrap(), PushSignal::Changed);
@@ -808,12 +809,12 @@ async fn imap_condstore_silent_fallback_measures_idle_work_and_catches_silent_fl
     assert_eq!(changes.upserted.len(), 1);
     assert_eq!(changes.upserted[0].keywords.iter().map(|k| k.as_str()).collect::<Vec<_>>(), vec!["$seen"]);
     assert_eq!(counters.select.load(Ordering::SeqCst), 1);
-    assert_eq!(counters.uid_fetch.load(Ordering::SeqCst), 2, "new-arrival probe + CHANGEDSINCE fetch");
+    assert_eq!(counters.uid_fetch.load(Ordering::SeqCst), 1, "only CHANGEDSINCE fetch");
 }
 
 /// Measures steady-state wire work of silent fallback cycles on plain IMAP without CONDSTORE:
-/// first incremental pass also triggers an expunge scan, and every steady-state cycle still
-/// rescans the full window flags (`SELECT` + `UID SEARCH` + 2× `UID FETCH` + `IDLE`/`DONE`).
+/// every cycle, including the first incremental pass, still
+/// rescans the full window flags (`SELECT` + `UID SEARCH` + `UID FETCH` + `IDLE`/`DONE`).
 #[tokio::test]
 async fn imap_without_condstore_silent_fallback_measures_window_flag_rescan_work() {
     let pki = Pki::new();
@@ -827,13 +828,13 @@ async fn imap_without_condstore_silent_fallback_measures_window_flag_rescan_work
     let mut req = ChangesRequest { scope: SyncScope::Mailbox { id: inbox }, since: Some(changes.cursor), window_start: None };
     assert_eq!(b.wait_for_change(Duration::from_millis(25)).await.unwrap(), PushSignal::Changed);
 
-    // First incremental pass after Full has no `exists_after_sync` baseline yet -> includes expunge scan.
+    // Full established the expunge baseline.
     counters.reset();
     let ChangesOutcome::Changes { changes } = b.fetch_changes(&req).await.unwrap() else { panic!() };
-    assert!(changes.present.is_some(), "first incremental pass runs expunge scan");
+    assert!(changes.present.is_none(), "unchanged count skips expunge scan");
     assert_eq!(counters.select.load(Ordering::SeqCst), 1);
-    assert_eq!(counters.uid_search.load(Ordering::SeqCst), 2, "window search + present_refs expunge scan");
-    assert_eq!(counters.uid_fetch.load(Ordering::SeqCst), 2, "new-arrival probe + window flag fetch");
+    assert_eq!(counters.uid_search.load(Ordering::SeqCst), 1, "only window search");
+    assert_eq!(counters.uid_fetch.load(Ordering::SeqCst), 1, "only window flag fetch");
     req.since = Some(changes.cursor);
 
     // Measure 3 consecutive steady-state silent fallback cycles (`exists_after_sync` now seeded).
@@ -851,5 +852,74 @@ async fn imap_without_condstore_silent_fallback_measures_window_flag_rescan_work
     assert_eq!(counters.done.load(Ordering::SeqCst), 3, "1 DONE per silent cycle");
     assert_eq!(counters.select.load(Ordering::SeqCst), 3, "1 SELECT INBOX per silent cycle");
     assert_eq!(counters.uid_search.load(Ordering::SeqCst), 3, "1 window UID SEARCH per silent cycle");
-    assert_eq!(counters.uid_fetch.load(Ordering::SeqCst), 6, "2 UID FETCH per silent cycle (uid_next:* + window flags)");
+    assert_eq!(counters.uid_fetch.load(Ordering::SeqCst), 3, "only window flags per cycle");
+}
+
+#[tokio::test]
+async fn interrupts_during_connect_or_between_waits_do_not_end_the_next_idle() {
+    let pki = Pki::new();
+    let (port, counters) = counting_imap_server(&pki, false, Arc::new(AtomicU64::new(0))).await;
+    let b = backend(&pki, port, MailboxId::new());
+    let mut opening = b.wait_for_change(T);
+    tokio::select! {
+        biased;
+        result = &mut opening => panic!("unexpected connect result {result:?}"),
+        () = std::future::ready(()) => assert!(b.interrupt_idle()),
+    }
+    assert_eq!(opening.await.unwrap(), PushSignal::Changed);
+
+    for round in 1..=2 {
+        if round == 2 {
+            assert!(!b.interrupt_idle(), "no active wait between IDLE commands");
+        }
+        let mut wait = b.wait_for_change(T);
+        // Poll through transmission of IDLE. A stale interrupt would send DONE
+        // as soon as the continuation arrived, without waiting for a new kick.
+        let check = async {
+            while counters.idle.load(Ordering::SeqCst) < round {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        tokio::select! {
+            result = &mut wait => panic!("stale interrupt ended IDLE: {result:?}"),
+            () = check => {}
+        }
+        assert_eq!(counters.done.load(Ordering::SeqCst), round - 1);
+        assert!(b.interrupt_idle());
+        assert_eq!(wait.await.unwrap(), PushSignal::Idle);
+    }
+    assert_eq!(counters.done.load(Ordering::SeqCst), 2);
+    assert_eq!(counters.connections.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn local_kicks_finish_idle_without_reauthenticating_and_initial_page_seeds_count() {
+    let pki = Pki::new();
+    let (port, counters) = counting_imap_server(&pki, false, Arc::new(AtomicU64::new(0))).await;
+    let inbox = MailboxId::new();
+    let b = backend(&pki, port, inbox);
+    let mut req = ChangesRequest { scope: SyncScope::Mailbox { id: inbox }, since: None, window_start: None };
+    let (ChangesOutcome::Changes { changes }, None) = b.initial_page(&req, None).await.unwrap() else { panic!() };
+    req.since = Some(changes.cursor);
+    assert_eq!(b.wait_for_change(T).await.unwrap(), PushSignal::Changed);
+    counters.reset();
+    for i in 1..=3 {
+        let kick = async {
+            while counters.idle.load(Ordering::SeqCst) < i {
+                tokio::task::yield_now().await;
+            }
+            assert!(b.interrupt_idle());
+        };
+        let (signal, ()) = tokio::time::timeout(T, async { tokio::join!(b.wait_for_change(T), kick) }).await.unwrap();
+        assert_eq!(signal.unwrap(), PushSignal::Idle);
+        assert_eq!(counters.done.load(Ordering::SeqCst), i);
+    }
+    let ChangesOutcome::Changes { changes } = b.fetch_changes(&req).await.unwrap() else { panic!() };
+    assert!(changes.present.is_none());
+    assert_eq!(counters.connections.load(Ordering::SeqCst), 0);
+    assert_eq!(counters.authenticate.load(Ordering::SeqCst), 0);
+    assert_eq!(counters.select.load(Ordering::SeqCst), 1);
+    assert_eq!(counters.uid_search.load(Ordering::SeqCst), 1);
+    assert_eq!(counters.uid_fetch.load(Ordering::SeqCst), 1);
 }

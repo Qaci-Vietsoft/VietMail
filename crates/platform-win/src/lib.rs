@@ -26,6 +26,8 @@ pub mod credential_manager;
 #[cfg(windows)]
 pub mod motw;
 #[cfg(windows)]
+pub mod instance;
+#[cfg(windows)]
 pub mod notifier;
 #[cfg(windows)]
 pub mod print;

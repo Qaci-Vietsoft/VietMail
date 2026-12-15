@@ -301,6 +301,12 @@ pub trait MailBackend: Send + Sync {
     }
     /// Shared accounts the user may mount.
     async fn shared_accounts(&self) -> Result<Vec<RemoteSharedAccount>, ErrorCode>;
+    /// Request a clean end to the current push wait. If true, keep polling it
+    /// through the acknowledgement while processing the local change.
+    fn interrupt_idle(&self) -> bool {
+        false
+    }
+
     /// Blocks until the server pushes a change (IMAP IDLE / JMAP EventSource) or `timeout`.
     async fn wait_for_change(&self, timeout: Duration) -> Result<PushSignal, ErrorCode>;
 

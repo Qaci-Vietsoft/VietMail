@@ -551,3 +551,56 @@ async fn first_sync_downloads_the_newest_batch_first() {
     assert!(matches!(state.raw_batches[0][0], vietmail_core_types::ServerMessageRef::Imap { uid: 51, .. }));
     assert!(matches!(state.raw_batches[1][0], vietmail_core_types::ServerMessageRef::Imap { uid: 1, .. }));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_mail_notifies_once_for_focused_unread_inbox_arrivals_across_restarts() {
+    use vietmail_ports::NotificationKind::NewMail;
+    let h = Harness::new();
+    let me = "me@gmail.example";
+    let server = FakeServer::new(Flavor::Gmail, me);
+    let deliver = |from: &str, subject: &str, boxes: &[&str]| {
+        server.deliver(mail(from, me, subject, &format!("{subject}@example.org"), "body"), boxes, at(T0))
+    };
+    let from = "person@example.org";
+    deliver(from, "old", &["INBOX"]);
+    let a = h.add(me, ProviderKind::Gmail, &server).await;
+    h.sync(a).await;
+    assert!(h.notes.kinds().is_empty());
+    deliver(me, "mine", &["INBOX"]);
+    deliver(from, "sent", &["INBOX", "[Gmail]/Sent Mail"]);
+    deliver(from, "junk", &["INBOX", "[Gmail]/Spam"]);
+    deliver(from, "trash", &["INBOX", "[Gmail]/Trash"]);
+    let seen = deliver(from, "read", &["INBOX"]);
+    server.touch_keywords(seen, &[Keyword::SEEN], &[]);
+    let promo = String::from_utf8(mail("ads@example.org", me, "sale", "sale@x", "body")).unwrap()
+        .replace("Subject:", "Precedence: bulk\r\nList-Unsubscribe: <https://shop.example/u>\r\nSubject:");
+    server.deliver(promo.into_bytes(), &["INBOX"], at(T0));
+    deliver(from, "single", &["INBOX"]);
+    h.sync(a).await;
+    let message = h.by_subject(a, h.role(a, MailboxRole::Inbox), "single");
+    assert_eq!(h.notes.kinds(), vec![NewMail {
+        count: 1, address: None, message: Some(message.id), sender: Some(from.into()), subject: Some("single".into()),
+    }]);
+    let inbox = h.role(a, MailboxRole::Inbox);
+    let trash = h.role(a, MailboxRole::Trash);
+    let id = message.id;
+    h.exec(Command::ArchiveMessage { account: a, message: id }).await;
+    h.sync(a).await;
+    h.exec(Command::UnarchiveMessage { account: a, message: id }).await;
+    h.sync(a).await;
+    h.sync(a).await;
+    for (from, to) in [(inbox, trash), (trash, inbox)] {
+        h.exec(Command::MoveMessage { account: a, message: id, from, to }).await;
+        h.sync(a).await;
+        h.sync(a).await;
+    }
+    assert_eq!(h.notes.kinds().len(), 1, "undo must not announce a second arrival");
+    let record = h.store.accounts().unwrap().remove(0);
+    let h = h.restart().await;
+    deliver(from, "two", &["INBOX"]);
+    deliver(from, "three", &["INBOX"]);
+    h.attach(record, &server).await;
+    h.sync(a).await;
+    h.sync(a).await;
+    assert!(matches!(h.notes.kinds().as_slice(), [NewMail { count: 2, message: None, .. }]));
+}

@@ -79,6 +79,7 @@ pub struct ImapSmtpBackend {
     cfg: ImapConfig,
     session: Mutex<Option<Session>>,
     idle: Mutex<Option<Session>>,
+    stop_idle: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 struct Session {
@@ -119,7 +120,7 @@ impl ImapSmtpBackend {
 
     #[must_use]
     pub fn new(cfg: ImapConfig) -> Self {
-        Self { cfg, session: Mutex::new(None), idle: Mutex::new(None) }
+        Self { cfg, session: Mutex::new(None), idle: Mutex::new(None), stop_idle: std::sync::Mutex::new(None) }
     }
 
     async fn open(&self) -> Result<Session, ErrorCode> {
@@ -436,18 +437,25 @@ impl ImapSmtpBackend {
                     },
                     _ => info.cursor()?,
                 };
+                if !more {
+                    s.exists_after_sync.insert((name.clone(), uidvalidity), info.exists);
+                }
                 ChangeSet { upserted, destroyed: Vec::new(), cursor, has_more: more, present: None }
             }
             MailboxSyncPlan::Incremental { new_from, changed_since } => {
-                let set = UidSet::from_onwards(new_from);
-                let cmd = s.client.encoder().uid_fetch(&set, "(UID)", None, false);
-                let out = s.client.ok(cmd).await?;
-                let mut fresh: Vec<u32> = out
-                    .untagged
-                    .iter()
-                    .filter_map(|u| if let Untagged::Fetch(f) = u { f.uid } else { None })
-                    .filter(|&u| u >= new_from)
-                    .collect();
+                let mut fresh: Vec<u32> = if info.uid_next == Some(new_from) {
+                    Vec::new()
+                } else {
+                    let set = UidSet::from_onwards(new_from);
+                    let cmd = s.client.encoder().uid_fetch(&set, "(UID)", None, false);
+                    let out = s.client.ok(cmd).await?;
+                    out
+                        .untagged
+                        .iter()
+                        .filter_map(|u| if let Untagged::Fetch(f) = u { f.uid } else { None })
+                        .filter(|&u| u >= new_from)
+                        .collect()
+                };
                 fresh.sort_unstable();
                 let (batch, more) = split_batch(&fresh);
                 let (fetched, _) = self.fetch_meta(s, &UidSet::from_uids(batch), scope, true, None).await?;
@@ -727,7 +735,11 @@ impl MailBackend for ImapSmtpBackend {
                     Some(_) => return Ok((ChangesOutcome::ResyncRequired, None)),
                     None => {
                         let criteria: Vec<_> = window.map(SearchCriterion::After).into_iter().collect();
-                        (info.cursor()?, Self::search_uids(s, &criteria).await?)
+                        // Keep the count from the SELECT that supplied the cursor, even
+                        // if new mail arrives while subsequent pages are being read.
+                        let snapshot = (info.cursor()?, Self::search_uids(s, &criteria).await?);
+                        s.exists_after_sync.insert((name.clone(), validity), info.exists);
+                        snapshot
                     }
                 };
                 let page = newest_uids(&mut uids);
@@ -989,7 +1001,17 @@ impl MailBackend for ImapSmtpBackend {
         Ok(Arc::new(Self::new(ImapConfig { shared_root: Some(shared.account_id.clone()), ..self.cfg.clone() })))
     }
 
+    fn interrupt_idle(&self) -> bool {
+        let stop = self.stop_idle.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        stop.is_some_and(|tx| tx.send(()).is_ok())
+    }
+
     async fn wait_for_change(&self, timeout: Duration) -> Result<PushSignal, ErrorCode> {
+        // The account loop has one current wait. Register before the first await so a
+        // kick during setup or the IDLE handshake reaches this wait only. Completion
+        // drops its receiver even when SELECT or a server response won the race.
+        let (tx, mut stop) = tokio::sync::oneshot::channel();
+        *self.stop_idle.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx);
         let mut guard = self.idle.lock().await;
         // A local kick can cancel this future mid-IDLE. Only cache a session again once
         // the server has acknowledged DONE, so a cancelled command cannot poison reuse.
@@ -1000,7 +1022,10 @@ impl MailBackend for ImapSmtpBackend {
         };
         if !s.client.capabilities().has("IDLE") {
             *guard = Some(s);
-            tokio::time::sleep(timeout).await;
+            tokio::select! {
+                () = tokio::time::sleep(timeout) => {}
+                _ = stop => {}
+            }
             return Ok(PushSignal::Idle);
         }
         let signal = if fresh {
@@ -1008,7 +1033,7 @@ impl MailBackend for ImapSmtpBackend {
             // Catch up on changes between the last sync and this new subscription.
             PushSignal::Changed
         } else {
-            s.client.idle(timeout).await?
+            s.client.idle_until(timeout, &mut stop).await?
         };
         *guard = Some(s);
         Ok(signal)

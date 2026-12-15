@@ -142,8 +142,11 @@ async fn account_loop(core: Arc<Core>, account: AccountId, backend: Arc<dyn Mail
         }
         // A quick pass must not restart the full mailbox refresh interval.
         let remaining = core.config.push_timeout.saturating_sub(last_full.elapsed());
+        let timeout = remaining.min(INBOX_INTERVAL);
+        let push = Arc::clone(&backend);
+        let mut wait = Box::pin(async move { push.wait_for_change(timeout).await });
         let quick = tokio::select! {
-            r = backend.wait_for_change(remaining.min(INBOX_INTERVAL)) => match r {
+            r = &mut wait => match r {
                 Ok(_) => true,
                 Err(e) => {
                     core.on_server_error(account, &e);
@@ -152,7 +155,21 @@ async fn account_loop(core: Arc<Core>, account: AccountId, backend: Arc<dyn Mail
                     false
                 }
             },
-            () = kick.notified() => true,
+            () = kick.notified() => {
+                if backend.interrupt_idle() {
+                    // The command connection can sync immediately. Drain the independent
+                    // IDLE connection under its mutex; never lose a change racing DONE.
+                    let wake = Arc::clone(&kick);
+                    tokio::spawn(async move {
+                        if !matches!(tokio::time::timeout(INBOX_INTERVAL, wait).await,
+                            Ok(Ok(vietmail_ports::PushSignal::Idle)))
+                        {
+                            wake.notify_one();
+                        }
+                    });
+                }
+                true
+            },
         };
         depth = if quick && last_full.elapsed() < core.config.push_timeout { SyncDepth::Inbox } else { SyncDepth::Full };
     }

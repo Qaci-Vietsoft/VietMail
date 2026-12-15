@@ -56,6 +56,8 @@ enum StartupError {
     NoSafeProfile,
     /// A tester build was given `--data-dir` without a folder after it.
     EmptyDataDir,
+    #[cfg(windows)]
+    Busy,
     CreateDataDir(PathBuf, std::io::Error),
     Runtime(std::io::Error),
     Window(eframe::Renderer, String),
@@ -70,6 +72,8 @@ impl StartupError {
             "Bỏ --data-dir để dùng thư mục mặc định.".to_owned()
         };
         match self {
+            #[cfg(windows)]
+            Self::Busy => "VietMail đang mở thư mục này nhưng chưa phản hồi. Hãy đợi một lát rồi thử lại. Nếu vẫn không được, hãy đóng cửa sổ VietMail cũ rồi mở lại.".to_owned(),
             Self::NoSafeProfile => {
                 "Bản thử nghiệm không tìm thấy thư mục %LOCALAPPDATA% nên không mở, để không ghi vào hồ \
                  sơ VietMail chính.\n\nMở PowerShell trong thư mục chứa vietmail-desktop.exe và chạy:\n\
@@ -220,6 +224,19 @@ fn main() -> ExitCode {
 fn start() -> Result<(), StartupError> {
     let dir = data_dir()?;
     std::fs::create_dir_all(&dir).map_err(|e| StartupError::CreateDataDir(dir.clone(), e))?;
+    #[cfg(windows)]
+    let _profile_guard = {
+        use vietmail_platform_win::instance::{Launch, enter};
+        match enter(&dir).map_err(|e| StartupError::CreateDataDir(dir.clone(), e))? {
+            Launch::Primary(file) => file,
+            Launch::Activated => return Ok(()),
+            Launch::Unavailable => return Err(StartupError::Busy),
+        }
+    };
+    #[cfg(windows)]
+    if let Err(e) = vietmail_platform_win::notifier::register() {
+        eprintln!("VietMail không đăng ký được thông báo: {e}");
+    }
     // Nothing is seeded here: the first-run screen offers Google sign-in, and the sample mailbox
     // only when asked for ("Xem thử").
     let notes = Vec::new();

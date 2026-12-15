@@ -132,6 +132,16 @@ pub enum ComposeIntent {
     UseTemplate {
         kind: DraftKind,
     },
+    /// Move an inline reply into the floating compose window, keeping the exact same draft.
+    Expand,
+}
+
+/// Which message an inline reply is anchored under, and whether it started as Reply All.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InlineTarget {
+    pub account: AccountId,
+    pub message: MessageId,
+    pub all: bool,
 }
 
 pub(crate) struct DictationSession {
@@ -354,6 +364,9 @@ pub struct Compose {
     pub reply_to: String,
     pub read_receipt: bool,
     pub mode: WindowMode,
+    /// When `Some`, this draft is docked inline under `message` in the reading pane instead of
+    /// floating as a separate window.
+    pub inline: Option<InlineTarget>,
     /// The people the user wrote to, ranked ([`vietmail_engine::Query::Correspondents`]).
     pub people: Vec<EmailAddress>,
     /// The field whose suggestions are shown, and the highlighted one.
@@ -439,6 +452,7 @@ impl Compose {
             link_url: "https://".into(),
             security: c.security,
             mode: WindowMode::Normal,
+            inline: None,
             people: Vec::new(),
             suggesting: None,
             suggest_rect: None,
@@ -727,6 +741,118 @@ impl Compose {
         let caret = at + insert.chars().count();
         self.selection = Some((caret, caret));
         self.focus_body(ctx, (caret, caret));
+    }
+
+    /// Moves an inline reply into the floating compose window while retaining the exact same
+    /// draft id, recipients, Reply-To, subject, text, quoted history, signature, attachments and
+    /// autosave state.
+    pub fn expand(&mut self) {
+        self.inline = None;
+        self.mode = WindowMode::Normal;
+    }
+
+    /// Draws the compose editor inline directly under the selected message in the reading pane.
+    pub fn show_inline(&mut self, ui: &mut egui::Ui, open: &mut bool, env: &ComposeEnv<'_>) -> Option<ComposeIntent> {
+        use egui::RichText;
+        let mut intent = None;
+        let mut edited = false;
+        let p = Palette::get(ui);
+        let locked = self.busy || self.queued_intent.is_some();
+        let frozen = env.dictation.is_some() || locked;
+        let is_all = self.inline.is_some_and(|t| t.all);
+        let frame = egui::Frame::new()
+            .fill(p.card)
+            .stroke(egui::Stroke::new(1.0, p.brand))
+            .corner_radius(theme::radius(theme::R))
+            .inner_margin(egui::Margin::symmetric(14, 12));
+        let outer = frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            // Compact inline header: Reply / Reply All label on left, Expand + Close on right.
+            ui.horizontal(|ui| {
+                let (icon, title) = if is_all {
+                    (Icon::ReplyAll, texts::compose::INLINE_REPLY_ALL)
+                } else {
+                    (Icon::Reply, texts::compose::INLINE_REPLY)
+                };
+                icons::show(ui, icon, 16.0, p.brand);
+                ui.label(theme::bold(title, theme::SIZE_BODY).color(p.heading));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if widgets::icon_button(ui, Icon::Close, texts::compose::CLOSE, 28.0).clicked() {
+                        *open = false;
+                    }
+                    let expand_btn = ui
+                        .add(
+                            egui::Button::new((icons::atom(Icon::Maximize, 14.0), texts::compose::EXPAND))
+                                .frame_when_inactive(false)
+                                .small(),
+                        )
+                        .on_hover_text(texts::compose::EXPAND_TIP);
+                    if expand_btn.clicked() {
+                        intent = Some(ComposeIntent::Expand);
+                    }
+                });
+            });
+            if !*open || intent == Some(ComposeIntent::Expand) {
+                return;
+            }
+            ui.separator();
+            ui.scope(|ui| {
+                if frozen {
+                    ui.disable();
+                }
+                ui.spacing_mut().item_spacing.y = 2.0;
+                if recipients::shows_from(env.accounts.len()) {
+                    ui.horizontal(|ui| {
+                        field_label(ui, texts::compose::FROM);
+                        egui::ComboBox::from_id_salt(("inline-from", self.draft))
+                            .selected_text(&self.from)
+                            .show_ui(ui, |ui| {
+                                for (id, addr) in env.accounts {
+                                    if ui.selectable_label(*id == self.account, addr).clicked()
+                                        && *id != self.account
+                                    {
+                                        intent = Some(ComposeIntent::ChangeFrom { to: *id });
+                                    }
+                                }
+                            });
+                    });
+                    ui.separator();
+                }
+                edited |= self.recipient_row(ui, Field::To);
+                if self.show_cc {
+                    ui.separator();
+                    edited |= self.recipient_row(ui, Field::Cc);
+                    ui.separator();
+                    edited |= self.recipient_row(ui, Field::Bcc);
+                }
+                if self.by_agent {
+                    ui.add_space(4.0);
+                    widgets::banner(ui, Tone::Wait, Some(Icon::Sparkles), |ui| {
+                        ui.label(RichText::new(texts::compose::BY_AGENT).small())
+                    });
+                }
+                ui.separator();
+                self.body_contents(ui, env, &mut edited, 4);
+            });
+            ui.add_space(4.0);
+            self.tools(ui, env, frozen, &mut intent, &mut edited);
+            ui.add_space(4.0);
+            ui.scope(|ui| {
+                if frozen {
+                    ui.disable();
+                }
+                self.footer(ui, env, locked, &mut intent);
+            });
+        });
+        if env.dragging_files {
+            drop_overlay(ui, outer.response.rect);
+        }
+        if edited {
+            self.blocked = None;
+            self.touch(Instant::now());
+        }
+        intent
     }
 
     /// Draws the window; returns what the user asked for.
@@ -1194,96 +1320,102 @@ impl Compose {
 
     /// The body, the signature under it, the quoted history behind "•••", and the files.
     fn body(&mut self, ui: &mut egui::Ui, env: &ComposeEnv<'_>, edited: &mut bool) {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            self.body_contents(ui, env, edited, 8);
+        });
+    }
+
+    /// Shared body, signature, collapsible quoted history and attachment chips for both the
+    /// floating compose window and the inline reply card.
+    fn body_contents(&mut self, ui: &mut egui::Ui, env: &ComposeEnv<'_>, edited: &mut bool, rows: usize) {
         use egui::{RichText, TextEdit};
         let id = self.body_id();
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            let mut preview = env.dictation.filter(|s| s.target == DictationTarget::Body).and_then(|s| s.preview.clone());
-            let rich_view = self.rich && preview.is_none();
-            let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
-                let job = rich_job(ui, buf.as_str(), wrap_width);
-                ui.fonts_mut(|f| f.layout_job(job))
-            };
-            let mut edit = TextEdit::multiline(preview.as_mut().unwrap_or(&mut self.text))
-                .id(id)
-                .frame(egui::Frame::NONE)
-                .hint_text(texts::compose::BODY_HINT)
-                .desired_width(f32::INFINITY)
-                .desired_rows(8)
-                .lock_focus(true);
-            if rich_view {
-                edit = edit.layouter(&mut layouter);
+        let mut preview = env.dictation.filter(|s| s.target == DictationTarget::Body).and_then(|s| s.preview.clone());
+        let rich_view = self.rich && preview.is_none();
+        let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
+            let job = rich_job(ui, buf.as_str(), wrap_width);
+            ui.fonts_mut(|f| f.layout_job(job))
+        };
+        let mut edit = TextEdit::multiline(preview.as_mut().unwrap_or(&mut self.text))
+            .id(id)
+            .frame(egui::Frame::NONE)
+            .hint_text(texts::compose::BODY_HINT)
+            .desired_width(f32::INFINITY)
+            .desired_rows(rows)
+            .lock_focus(true);
+        if rich_view {
+            edit = edit.layouter(&mut layouter);
+        }
+        let output = edit.show(ui);
+        if env.dictation.is_none() {
+            *edited |= output.response.changed();
+            if output.response.has_focus()
+                && let Some(range) = output.cursor_range
+            {
+                let r = range.as_sorted_char_range();
+                self.selection = Some((r.start.0, r.end.0));
+                self.caret = Some((DictationTarget::Body, range.primary.index.0));
             }
-            let output = edit.show(ui);
-            if env.dictation.is_none() {
-                *edited |= output.response.changed();
-                if output.response.has_focus()
-                    && let Some(range) = output.cursor_range
-                {
-                    let r = range.as_sorted_char_range();
-                    self.selection = Some((r.start.0, r.end.0));
-                    self.caret = Some((DictationTarget::Body, range.primary.index.0));
-                }
+        }
+        // The signature: edited here for this message only; the engine puts it above the
+        // quoted history when sending.
+        ui.add_space(6.0);
+        ui.label(RichText::new("--").weak());
+        *edited |= ui
+            .add(
+                TextEdit::multiline(&mut self.signature)
+                    .frame(egui::Frame::NONE)
+                    .hint_text(texts::compose::SIGNATURE_HINT)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(1),
+            )
+            .on_hover_text(texts::compose::SIGNATURE_TIP)
+            .changed();
+        if !self.history.is_empty() {
+            ui.add_space(4.0);
+            if ui
+                .small_button("•••")
+                .on_hover_text(if self.show_history { texts::compose::HIDE_HISTORY } else { texts::compose::SHOW_HISTORY })
+                .clicked()
+            {
+                self.show_history = !self.show_history;
             }
-            // The signature: edited here for this message only; the engine puts it above the
-            // quoted history when sending.
-            ui.add_space(6.0);
-            ui.label(RichText::new("--").weak());
-            *edited |= ui
-                .add(
-                    TextEdit::multiline(&mut self.signature)
-                        .frame(egui::Frame::NONE)
-                        .hint_text(texts::compose::SIGNATURE_HINT)
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(1),
-                )
-                .on_hover_text(texts::compose::SIGNATURE_TIP)
-                .changed();
-            if !self.history.is_empty() {
-                ui.add_space(4.0);
-                if ui
-                    .small_button("•••")
-                    .on_hover_text(if self.show_history { texts::compose::HIDE_HISTORY } else { texts::compose::SHOW_HISTORY })
-                    .clicked()
-                {
-                    self.show_history = !self.show_history;
-                }
-                if self.show_history {
-                    *edited |= ui
-                        .add(TextEdit::multiline(&mut self.history).frame(egui::Frame::NONE).desired_width(f32::INFINITY))
-                        .changed();
-                }
+            if self.show_history {
+                *edited |= ui
+                    .add(TextEdit::multiline(&mut self.history).frame(egui::Frame::NONE).desired_width(f32::INFINITY))
+                    .changed();
             }
-            if !self.attachments.is_empty() || !self.base.cloud_links.is_empty() || self.uploads > 0 {
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    let mut remove = None;
-                    for (i, a) in self.attachments.iter().enumerate() {
-                        let text = format!("{}  ({})", a.filename, size_label(blob_size(&a.blob)));
-                        if ui
-                            .button((icons::atom(Icon::Paperclip, 14.0), text, icons::atom(Icon::Close, 12.0)))
-                            .on_hover_text(texts::compose::REMOVE_FILE)
-                            .clicked()
-                        {
-                            remove = Some(i);
-                        }
+        }
+        if !self.attachments.is_empty() || !self.base.cloud_links.is_empty() || self.uploads > 0 {
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                let mut remove = None;
+                for (i, a) in self.attachments.iter().enumerate() {
+                    let text = format!("{}  ({})", a.filename, size_label(blob_size(&a.blob)));
+                    if ui
+                        .button((icons::atom(Icon::Paperclip, 14.0), text, icons::atom(Icon::Close, 12.0)))
+                        .on_hover_text(texts::compose::REMOVE_FILE)
+                        .clicked()
+                    {
+                        remove = Some(i);
                     }
-                    if let Some(i) = remove {
-                        self.attachments.remove(i);
-                        *edited = true;
-                    }
-                    if self.uploads > 0 {
-                        ui.spinner();
-                    }
+                }
+                if let Some(i) = remove {
+                    self.attachments.remove(i);
+                    *edited = true;
+                }
+                if self.uploads > 0 {
+                    ui.spinner();
+                }
+            });
+            for link in &self.base.cloud_links {
+                ui.horizontal(|ui| {
+                    let muted = ui.visuals().weak_text_color();
+                    icons::show(ui, Icon::Link, 14.0, muted);
+                    ui.label(RichText::new(format!("{} — {}", link.filename, link.url)).weak());
                 });
-                for link in &self.base.cloud_links {
-                    ui.horizontal(|ui| {
-                        let muted = ui.visuals().weak_text_color();
-                        icons::show(ui, Icon::Link, 14.0, muted);
-                        ui.label(RichText::new(format!("{} — {}", link.filename, link.url)).weak());
-                    });
-                }
             }
-        });
+        }
     }
 
     /// Gửi with its send-later menu, files, pictures, "…", the save status and the bin.
@@ -1959,5 +2091,64 @@ mod tests {
         c.touch(t0 + Duration::from_secs(31));
         assert!(!c.autosave_error);
         assert!(c.autosave_due(t0 + Duration::from_secs(33)));
+    }
+
+    #[test]
+    fn expanding_inline_reply_retains_same_draft_recipients_reply_to_signature_quote_and_attachments() {
+        let sig = SignatureBlock { text: "An Nguyễn\nVietSoft".into(), html: "<p>An Nguyễn</p>".into() };
+        let mut draft = draft_with(Some(sig.clone()));
+        draft.is_reply = true;
+        draft.content.to = vec![EmailAddress::with_name("Hỗ trợ", "support@vietsoft.vn")];
+        draft.content.cc = vec![EmailAddress::new("le.minh@vietsoft.vn")];
+        draft.content.subject = "Re: Lịch họp tuần".into();
+        draft.content.text = "\r\n\r\n> Anh gửi lịch họp".into();
+
+        let target = InlineTarget { account: draft.account, message: MessageId::new(), all: true };
+        let mut c = Compose::from_draft_as(&draft, true);
+        c.inline = Some(target);
+        c.text = "Em xác nhận tham dự.".into();
+        c.reply_to = "an.reply@vietsoft.vn".into();
+        c.bcc.push(EmailAddress::new("audit@vietsoft.vn"));
+        c.attachments.push(DraftAttachment {
+            filename: "Tai lieu.pdf".into(),
+            content_type: "application/pdf".into(),
+            blob: BlobRef::Inline { bytes: b"%PDF-1.4".to_vec() },
+        });
+        c.uploads = 1;
+        c.touch(Instant::now());
+
+        let before_id = c.draft;
+        let before_content = c.content();
+
+        // Render inline card headlessly to verify layout and labels before expanding.
+        let ctx = egui::Context::default();
+        theme::install(&ctx, false);
+        let env = ComposeEnv {
+            accounts: &[(draft.account, draft.from.addr.clone())],
+            templates: &[],
+            now: UtcTimestamp::from_millis(1_800_000_000_000),
+            dictation: None,
+            cloud_upload: false,
+            dragging_files: false,
+        };
+        let mut open = true;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = c.show_inline(ui, &mut open, &env);
+            });
+        });
+        out.textures_delta.clear();
+        assert!(open);
+
+        // Expand into floating compose: exact same DraftId and full state preserved.
+        c.expand();
+        assert_eq!(c.inline, None);
+        assert_eq!(c.mode, WindowMode::Normal);
+        assert_eq!(c.draft, before_id, "expand must keep the exact same draft id");
+        assert_eq!(c.content(), before_content, "recipients, Reply-To, text, quote, signature and attachments stay");
+        assert_eq!(c.content().signature, Some(sig));
+        assert_eq!(c.content().reply_to, vec![EmailAddress::new("an.reply@vietsoft.vn")]);
+        assert_eq!(c.uploads, 1, "in-flight attachment upload stays attached to the same draft");
+        assert!(c.has_unsaved_changes());
     }
 }

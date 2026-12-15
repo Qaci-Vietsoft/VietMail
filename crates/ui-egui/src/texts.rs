@@ -546,6 +546,11 @@ pub mod compose {
     pub const MAXIMIZE: &str = "Phóng to";
     pub const RESTORE: &str = "Khôi phục";
     pub const CLOSE: &str = "Lưu và đóng";
+    pub const INLINE_REPLY: &str = "Trả lời";
+    pub const INLINE_REPLY_ALL: &str = "Trả lời tất cả";
+    pub const EXPAND: &str = "Mở rộng";
+    pub const EXPAND_TIP: &str = "Mở rộng sang cửa sổ soạn đầy đủ (giữ nguyên bản nháp)";
+    pub const OPENING_INLINE: &str = "Đang mở khung trả lời…";
     pub const DROP_FILES: &str = "Thả tệp vào đây để đính kèm";
     pub const BY_AGENT: &str = "Bản nháp do trợ lý AI tạo: hãy đọc kỹ trước khi gửi.";
 
@@ -672,6 +677,133 @@ pub mod google {
                  client_secret_….json của OAuth client loại \"Desktop app\" (có client_id, địa chỉ https://)."
                 .to_owned(),
             other => format!("Không nhập được tệp Google OAuth: {}", super::error(other)),
+        }
+    }
+}
+
+/// Compact Vietnamese wording for per-account sync status in the header and sidebar.
+pub mod sync {
+    use vietmail_core_types::{ErrorCode, UtcTimestamp};
+
+    use crate::theme::Tone;
+
+    /// High-level sync state of one account, derived from reliable engine signals only.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum SyncDisplay<'a> {
+        /// A first sync or manual refresh (`Command::SyncNow`) is currently running.
+        Syncing { last_success: Option<UtcTimestamp> },
+        /// At least one sync pass succeeded in this session and no error is active.
+        Synced { last_success: UtcTimestamp, ops_pending: u32 },
+        /// Account is connected (`Active`) but no sync pass has completed yet in this session.
+        Pending,
+        /// Account has no server connection attached (local-only, sample, or disconnected).
+        Offline { can_reconnect_google: bool },
+        /// Attached account could not reach the network or server on its latest sync pass.
+        NetworkOffline { last_success: Option<UtcTimestamp> },
+        /// Attached account failed to sync with a non-auth, non-network error.
+        Error { error: &'a ErrorCode, last_success: Option<UtcTimestamp> },
+        /// Account credentials expired or were refused (`AuthRequired`).
+        AuthRequired { can_reconnect_google: bool, last_success: Option<UtcTimestamp> },
+    }
+
+    fn last_success_note(last_success: Option<UtcTimestamp>) -> String {
+        match last_success {
+            Some(at) => format!("\nLần đồng bộ thành công gần nhất: {}.", super::date_time(at)),
+            None => String::new(),
+        }
+    }
+
+    /// Header status pill: semantic tone, compact Vietnamese label (`compact` = narrow layout)
+    /// and detailed hover tooltip. Timestamps appear only when `last_success` is reliably known.
+    #[must_use]
+    pub fn header_pill(display: &SyncDisplay<'_>, now: UtcTimestamp, compact: bool) -> (Tone, String, String) {
+        match display {
+            SyncDisplay::Syncing { last_success } => (
+                Tone::Info,
+                "Đang đồng bộ…".to_owned(),
+                format!("Đang đồng bộ thư với máy chủ…{}", last_success_note(*last_success)),
+            ),
+            SyncDisplay::Synced { last_success, ops_pending } => {
+                let short = super::short_date(*last_success, now);
+                let label = if compact { format!("Đồng bộ {short}") } else { format!("Đã đồng bộ {short}") };
+                let pending = if *ops_pending > 0 {
+                    format!("\nCòn {ops_pending} thao tác đang chờ đẩy lên máy chủ.")
+                } else {
+                    String::new()
+                };
+                let tooltip = format!(
+                    "Đồng bộ thành công lúc {}. Bấm Làm mới hoặc nhấn F5 để kiểm tra ngay.{pending}",
+                    super::date_time(*last_success)
+                );
+                (Tone::Ok, label, tooltip)
+            }
+            SyncDisplay::Pending => (
+                Tone::Info,
+                "Chưa đồng bộ".to_owned(),
+                "Chưa có lượt đồng bộ hoàn tất trong phiên này. Bấm Làm mới hoặc nhấn F5 để đồng bộ.".to_owned(),
+            ),
+            SyncDisplay::Offline { can_reconnect_google } => {
+                let tooltip = if *can_reconnect_google {
+                    "Tài khoản đang ngoại tuyến: chọn Đăng nhập lại với Google ở thanh bên để tiếp tục đồng bộ."
+                } else {
+                    "Tài khoản đang ở chế độ ngoại tuyến (chỉ dùng dữ liệu trên máy, chưa kết nối máy chủ)."
+                };
+                (Tone::Wait, "Ngoại tuyến".to_owned(), tooltip.to_owned())
+            }
+            SyncDisplay::NetworkOffline { last_success } => (
+                Tone::Wait,
+                "Mất kết nối".to_owned(),
+                format!(
+                    "Không kết nối được mạng hoặc máy chủ. VietMail sẽ tự thử lại, hoặc bấm Làm mới (F5) để thử ngay.{}",
+                    last_success_note(*last_success)
+                ),
+            ),
+            SyncDisplay::Error { error, last_success } => (
+                Tone::Bad,
+                "Lỗi đồng bộ".to_owned(),
+                format!(
+                    "Đồng bộ thất bại: {} Bấm Làm mới (F5) để thử lại.{}",
+                    super::error(error),
+                    last_success_note(*last_success)
+                ),
+            ),
+            SyncDisplay::AuthRequired { can_reconnect_google, last_success } => {
+                let label = if compact { "Cần đăng nhập" } else { "Cần đăng nhập lại" };
+                let action = if *can_reconnect_google {
+                    "Chọn Đăng nhập lại với Google ở thanh bên để tiếp tục đồng bộ."
+                } else {
+                    "Mở Cài đặt › Tài khoản để tiếp tục đồng bộ sau khi đăng nhập lại."
+                };
+                (
+                    Tone::Bad,
+                    label.to_owned(),
+                    format!("Phiên đăng nhập đã hết hạn hoặc bị từ chối. {action}{}", last_success_note(*last_success)),
+                )
+            }
+        }
+    }
+
+    /// Sidebar account-row badge: shown only when an account is syncing or needs attention.
+    #[must_use]
+    pub const fn sidebar_badge(display: &SyncDisplay<'_>) -> Option<(&'static str, Tone)> {
+        match display {
+            SyncDisplay::Syncing { .. } => Some(("Đang đồng bộ…", Tone::Info)),
+            SyncDisplay::Offline { .. } => Some(("Ngoại tuyến", Tone::Wait)),
+            SyncDisplay::NetworkOffline { .. } => Some(("Mất kết nối", Tone::Wait)),
+            SyncDisplay::Error { .. } => Some(("Lỗi đồng bộ", Tone::Bad)),
+            SyncDisplay::AuthRequired { .. } => Some(("Cần đăng nhập", Tone::Bad)),
+            SyncDisplay::Synced { .. } | SyncDisplay::Pending => None,
+        }
+    }
+
+    /// Tooltip for the existing header "Làm mới" (F5) button, matching what retry currently does.
+    #[must_use]
+    pub const fn refresh_tooltip(display: &SyncDisplay<'_>) -> &'static str {
+        match display {
+            SyncDisplay::Syncing { .. } => "Đang đồng bộ… (F5 để làm mới danh sách)",
+            SyncDisplay::NetworkOffline { .. } | SyncDisplay::Error { .. } => "Thử đồng bộ lại (F5)",
+            SyncDisplay::Offline { .. } | SyncDisplay::AuthRequired { .. } => "Làm mới danh sách trên máy (F5)",
+            SyncDisplay::Synced { .. } | SyncDisplay::Pending => "Làm mới (F5)",
         }
     }
 }
@@ -1070,5 +1202,86 @@ mod tests {
                 assert!(!text.contains('{') && !text.contains('_'), "wire code leaked in {text:?} for {e:?}");
             }
         }
+    }
+
+    #[test]
+    fn sync_status_wording_covers_normal_compact_sidebar_and_never_fakes_timestamps() {
+        use crate::theme::Tone;
+        use vietmail_core_types::Protocol;
+
+        // 2026-12-15 03:25 UTC = 2026-12-15 10:25 ICT.
+        let synced_at = UtcTimestamp::from_millis(1_797_305_100_000);
+        let same_day = synced_at.saturating_add_millis(60_000);
+        let next_day = synced_at.saturating_add_millis(86_400_000);
+
+        // Pending (Active without any reliable sync completion yet): no timestamp at all.
+        let (tone, normal, tip) = sync::header_pill(&sync::SyncDisplay::Pending, same_day, false);
+        let (_, compact, _) = sync::header_pill(&sync::SyncDisplay::Pending, same_day, true);
+        assert_eq!((tone, normal.as_str(), compact.as_str()), (Tone::Info, "Chưa đồng bộ", "Chưa đồng bộ"));
+        assert!(!tip.contains(':'), "pending must not invent a clock time: {tip}");
+        assert!(tip.contains("F5"));
+        assert_eq!(sync::sidebar_badge(&sync::SyncDisplay::Pending), None);
+        assert_eq!(sync::refresh_tooltip(&sync::SyncDisplay::Pending), "Làm mới (F5)");
+
+        // Synced: uses Vietnam time from reliable signal only; shorter label in compact layout.
+        let synced = sync::SyncDisplay::Synced { last_success: synced_at, ops_pending: 0 };
+        let (tone, normal, tip) = sync::header_pill(&synced, same_day, false);
+        let (_, compact, _) = sync::header_pill(&synced, same_day, true);
+        assert_eq!((tone, normal.as_str(), compact.as_str()), (Tone::Ok, "Đã đồng bộ 10:25", "Đồng bộ 10:25"));
+        assert!(tip.contains("15/12/2026 10:25") && tip.contains("F5") && !tip.contains("thao tác"));
+        assert_eq!(sync::header_pill(&synced, next_day, false).1, "Đã đồng bộ 15/12");
+        assert_eq!(sync::sidebar_badge(&synced), None);
+
+        let synced_pending = sync::SyncDisplay::Synced { last_success: synced_at, ops_pending: 2 };
+        assert!(sync::header_pill(&synced_pending, same_day, false).2.contains("Còn 2 thao tác"));
+
+        // Syncing: with and without prior reliable timestamp.
+        let syncing_fresh = sync::SyncDisplay::Syncing { last_success: None };
+        let (tone, label, tip) = sync::header_pill(&syncing_fresh, same_day, true);
+        assert_eq!((tone, label.as_str()), (Tone::Info, "Đang đồng bộ…"));
+        assert!(!tip.contains("gần nhất"));
+        assert_eq!(sync::sidebar_badge(&syncing_fresh), Some(("Đang đồng bộ…", Tone::Info)));
+        assert!(sync::header_pill(&sync::SyncDisplay::Syncing { last_success: Some(synced_at) }, same_day, false)
+            .2
+            .contains("15/12/2026 10:25"));
+
+        // Offline (detached) vs NetworkOffline (attached, retry via F5 supported).
+        let local_offline = sync::SyncDisplay::Offline { can_reconnect_google: false };
+        let (tone, label, tip) = sync::header_pill(&local_offline, same_day, false);
+        assert_eq!((tone, label.as_str()), (Tone::Wait, "Ngoại tuyến"));
+        assert!(!tip.contains("Google") && !tip.contains("gần nhất"));
+        assert_eq!(sync::sidebar_badge(&local_offline), Some(("Ngoại tuyến", Tone::Wait)));
+        assert!(sync::header_pill(&sync::SyncDisplay::Offline { can_reconnect_google: true }, same_day, false)
+            .2
+            .contains("Đăng nhập lại với Google"));
+
+        let net_offline = sync::SyncDisplay::NetworkOffline { last_success: Some(synced_at) };
+        let (tone, label, tip) = sync::header_pill(&net_offline, same_day, true);
+        assert_eq!((tone, label.as_str()), (Tone::Wait, "Mất kết nối"));
+        assert!(tip.contains("F5") && tip.contains("15/12/2026 10:25"));
+        assert_eq!(sync::sidebar_badge(&net_offline), Some(("Mất kết nối", Tone::Wait)));
+        assert_eq!(sync::refresh_tooltip(&net_offline), "Thử đồng bộ lại (F5)");
+
+        // Sync error: plain Vietnamese, no raw wire codes, retry via F5.
+        let err_code = ErrorCode::ServerTemporarilyUnavailable { protocol: Protocol::Imap };
+        let sync_err = sync::SyncDisplay::Error { error: &err_code, last_success: None };
+        let (tone, label, tip) = sync::header_pill(&sync_err, same_day, false);
+        assert_eq!((tone, label.as_str()), (Tone::Bad, "Lỗi đồng bộ"));
+        assert!(tip.contains("F5") && !tip.contains('{') && !tip.contains('_') && !tip.contains("gần nhất"));
+        assert_eq!(sync::sidebar_badge(&sync_err), Some(("Lỗi đồng bộ", Tone::Bad)));
+        assert_eq!(sync::refresh_tooltip(&sync_err), "Thử đồng bộ lại (F5)");
+
+        // AuthRequired: normal vs compact label, Google vs non-Google guidance.
+        let auth_gmail = sync::SyncDisplay::AuthRequired { can_reconnect_google: true, last_success: None };
+        let (tone, normal, tip) = sync::header_pill(&auth_gmail, same_day, false);
+        let (_, compact, _) = sync::header_pill(&auth_gmail, same_day, true);
+        assert_eq!((tone, normal.as_str(), compact.as_str()), (Tone::Bad, "Cần đăng nhập lại", "Cần đăng nhập"));
+        assert!(tip.contains("Đăng nhập lại với Google"));
+        assert_eq!(sync::sidebar_badge(&auth_gmail), Some(("Cần đăng nhập", Tone::Bad)));
+        assert_eq!(sync::refresh_tooltip(&auth_gmail), "Làm mới danh sách trên máy (F5)");
+
+        let auth_other = sync::SyncDisplay::AuthRequired { can_reconnect_google: false, last_success: Some(synced_at) };
+        let (_, _, tip_other) = sync::header_pill(&auth_other, same_day, false);
+        assert!(tip_other.contains("Cài đặt › Tài khoản") && tip_other.contains("15/12/2026 10:25"));
     }
 }

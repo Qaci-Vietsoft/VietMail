@@ -466,7 +466,7 @@ pub fn message(
         ui.spacing_mut().item_spacing.x = 12.0;
         widgets::avatar(ui, &summary.from, 40.0, 12.0);
         // Room on the right for the pill (and the message's own buttons).
-        let reserve = if with_menu { 330.0 } else { 220.0 };
+        let reserve = if with_menu { 365.0 } else { 220.0 };
         let text_width = (ui.available_width() - reserve).max(140.0);
         ui.allocate_ui_with_layout(egui::vec2(text_width, 40.0), egui::Layout::top_down(egui::Align::Min), |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
@@ -488,6 +488,7 @@ pub fn message(
                 more_menu(&more, summary, view.is_some_and(Result::is_ok), context, &mut ask);
                 for (icon, tip, i) in [
                     (Icon::Forward, "Chuyển tiếp", ReadIntent::Forward),
+                    (Icon::ReplyAll, "Trả lời tất cả", ReadIntent::Reply { all: true }),
                     (Icon::Reply, "Trả lời", ReadIntent::Reply { all: false }),
                 ] {
                     if widgets::icon_button(ui, icon, tip, 32.0).clicked() {
@@ -640,6 +641,26 @@ pub fn message(
             });
         }
     }
+    intent
+}
+
+/// Compact reply strip under the selected message when no inline reply editor is open yet.
+/// Clicking "Trả lời" or "Trả lời tất cả" opens the real engine-backed inline reply under this
+/// message (so Reply-To and Reply All recipients are always authoritative, never guessed).
+pub fn reply_strip(ui: &mut Ui, message: MessageId) -> Option<(MessageId, ReadIntent)> {
+    let mut intent = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        for (icon, label, action) in [
+            (Icon::Reply, "Trả lời", ReadIntent::Reply { all: false }),
+            (Icon::ReplyAll, "Trả lời tất cả", ReadIntent::Reply { all: true }),
+            (Icon::Forward, "Chuyển tiếp", ReadIntent::Forward),
+        ] {
+            if widgets::button(ui, widgets::Kind::Secondary, Some(icon), label, 32.0).clicked() {
+                intent = Some((message, action));
+            }
+        }
+    });
     intent
 }
 
@@ -1580,5 +1601,29 @@ mod tests {
         let band = SecurityBand::of(&v);
         assert_eq!(band.level, BandLevel::Danger);
         assert!(band.lines[0].1.contains("đã bị sửa"), "{band:?}");
+    }
+
+    #[test]
+    fn reply_strip_renders_reply_reply_all_and_forward_actions() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx, false);
+        let msg = MessageId::new();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = reply_strip(ui, msg);
+            });
+        });
+        let labels: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        output.textures_delta.clear();
+        assert!(labels.iter().any(|l| l == "Trả lời"), "{labels:?}");
+        assert!(labels.iter().any(|l| l == "Trả lời tất cả"), "{labels:?}");
+        assert!(labels.iter().any(|l| l == "Chuyển tiếp"), "{labels:?}");
     }
 }

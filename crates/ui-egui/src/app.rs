@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, RichText};
 use vietmail_core_types::{
     AccountId, AccountRecord, DraftId, ErrorCode, ForwardingAlert, ForwardingSource, Keyword, MailboxId, MailboxRole,
     MessageId, OutboxItemId, OutboxState, UtcTimestamp,
@@ -28,7 +28,7 @@ use vietmail_ports::{BrowserLauncher, Clock, MessageRecord, OutboxItem, Page, Re
 use crate::account_form::{self, AccountForm, AuthMethod, FormAction, NewRequest};
 use crate::ai::{ActiveProvider, AiAction, AiIntent, AiOutcome, AiPanel, AiRequest, AiStatus, PanelAction};
 use crate::bridge::{Bridge, Done, Update};
-use crate::compose::{CloseAction, Compose, ComposeIntent, close_action, content_type_for};
+use crate::compose::{CloseAction, Compose, ComposeIntent, InlineTarget, close_action, content_type_for};
 use crate::icons::{self, Icon};
 use crate::outbox::{
     self, OutboxNotice, OutboxTracker, UNDO_SEND_SECONDS, UncertainAction, UncertainEffect, UncertainSendState,
@@ -86,6 +86,7 @@ pub enum Tag {
     Templates,
     OpenDraft {
         fresh: bool,
+        inline: Option<InlineTarget>,
     },
     Saved,
     Autosaved {
@@ -138,6 +139,13 @@ pub enum Tag {
     DemoSeeded,
     /// The first sync of an account just signed in (or reconnected).
     FirstSync(AccountId),
+    /// A user-triggered sync (`Làm mới` / `F5`) for `account`.
+    ManualSync {
+        account: AccountId,
+        request: u64,
+    },
+    /// `Command::ResumeAccount` settled from Cài đặt › Tài khoản.
+    AccountResumed(AccountId),
     /// Older messages fetched from the server for `(account, mailbox)`.
     Older(AccountId, MailboxId),
     Print,
@@ -539,6 +547,146 @@ fn header_compact(width: f32, pill: bool) -> bool {
 /// before the user is told: the engine retries them on its own within seconds.
 const TRANSIENT_SYNC_FAILURES_SHOWN: u32 = 3;
 
+/// Per-account sync state derived strictly from reliable engine signals (events, command results
+/// and `AccountStatus`). Never invents timestamps or leaks across accounts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct AccountSyncState {
+    /// Request number of an in-flight manual `Command::SyncNow`, if any.
+    manual_sync: Option<u64>,
+    /// Timestamp of the last reliable sync completion (`SyncCompleted` or `CommandResult::Synced`).
+    last_synced_at: Option<UtcTimestamp>,
+    /// Queued local operations still pending after the last completed sync pass.
+    ops_pending: u32,
+    /// Most recent sync error since the last successful sync (excluding `AuthRequired`).
+    last_error: Option<ErrorCode>,
+    /// Consecutive sync failures since the last successful sync.
+    consecutive_failures: u32,
+    /// Last sync error surfaced as a toast in the current failure streak (prevents repeated toast
+    /// spam across background retries).
+    last_toasted_error: Option<ErrorCode>,
+    /// Set immediately on `DomainEvent::AuthRequired` or `ErrorCode::AuthRequired`; cleared when
+    /// sync succeeds, the account reconnects/resumes, or goes detached offline.
+    auth_required: bool,
+}
+
+impl AccountSyncState {
+    fn start_first_sync(&mut self) {
+        self.manual_sync = None;
+        self.last_error = None;
+        self.consecutive_failures = 0;
+        self.last_toasted_error = None;
+        self.auth_required = false;
+    }
+
+    fn start_manual_sync(&mut self, request: u64) {
+        self.manual_sync = Some(request);
+    }
+
+    fn on_sync_completed(&mut self, at: UtcTimestamp, ops_pending: u32, request: Option<u64>) {
+        if request.is_none() || self.manual_sync == request {
+            self.manual_sync = None;
+        }
+        self.last_synced_at = Some(at);
+        self.ops_pending = ops_pending;
+        self.last_error = None;
+        self.consecutive_failures = 0;
+        self.last_toasted_error = None;
+        self.auth_required = false;
+    }
+
+    /// Records a `DomainEvent::SyncFailed` and returns `true` only when a toast should be shown.
+    fn on_sync_failed_event(&mut self, error: &ErrorCode) -> bool {
+        self.manual_sync = None;
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.record_error_kind(error);
+        if outbox::is_transient(error) {
+            let show = self.consecutive_failures == TRANSIENT_SYNC_FAILURES_SHOWN;
+            if show {
+                self.last_toasted_error = Some(error.clone());
+            }
+            show
+        } else {
+            let show = self.last_toasted_error.as_ref() != Some(error);
+            if show {
+                self.last_toasted_error = Some(error.clone());
+            }
+            show
+        }
+    }
+
+    /// Records a `Tag::FirstSync` failure and returns `true` if a toast is still needed (a first
+    /// transient failure stays quiet in `SyncFailed`, so the waiting user is informed once).
+    fn on_first_sync_error(&mut self, error: &ErrorCode) -> bool {
+        self.manual_sync = None;
+        self.record_error_kind(error);
+        if outbox::is_transient(error)
+            && self.consecutive_failures < TRANSIENT_SYNC_FAILURES_SHOWN
+            && self.last_toasted_error.as_ref() != Some(error)
+        {
+            self.last_toasted_error = Some(error.clone());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Records a `Tag::ManualSync` failure without duplicating `SyncFailed` toasts.
+    fn on_manual_sync_error(&mut self, request: u64, error: &ErrorCode) {
+        if self.manual_sync == Some(request) {
+            self.manual_sync = None;
+        }
+        self.record_error_kind(error);
+    }
+
+    fn on_auth_required(&mut self) {
+        self.auth_required = true;
+        self.manual_sync = None;
+        self.last_error = None;
+    }
+
+    fn on_resumed(&mut self) {
+        self.auth_required = false;
+        self.last_error = None;
+        self.consecutive_failures = 0;
+        self.last_toasted_error = None;
+    }
+
+    fn sync_account_status(&mut self, status: AccountStatus) {
+        match status {
+            AccountStatus::AuthRequired => self.on_auth_required(),
+            AccountStatus::Offline => {
+                self.auth_required = false;
+                self.manual_sync = None;
+                self.last_error = None;
+                self.consecutive_failures = 0;
+                self.last_toasted_error = None;
+            }
+            AccountStatus::Active => {}
+        }
+    }
+
+    fn record_error_kind(&mut self, error: &ErrorCode) {
+        if matches!(error, ErrorCode::AuthRequired { .. }) {
+            self.auth_required = true;
+            self.last_error = None;
+        } else {
+            self.last_error = Some(error.clone());
+        }
+    }
+}
+
+const fn sync_icon(display: &texts::sync::SyncDisplay<'_>) -> Icon {
+    match display {
+        texts::sync::SyncDisplay::Syncing { .. } => Icon::Refresh,
+        texts::sync::SyncDisplay::Synced { .. } => Icon::Check,
+        texts::sync::SyncDisplay::Pending => Icon::Clock,
+        texts::sync::SyncDisplay::Offline { .. } => Icon::Info,
+        texts::sync::SyncDisplay::NetworkOffline { .. }
+        | texts::sync::SyncDisplay::Error { .. }
+        | texts::sync::SyncDisplay::AuthRequired { .. } => Icon::Alert,
+    }
+}
+
 /// Whether `event` can change messages of the `open` account, so that the active search must
 /// be asked again. A pass that changed nothing, another account's mail, sign-in and outbox
 /// progress leave its hits as they are; a delivered message flags its original (possibly in
@@ -648,6 +796,8 @@ pub struct DesktopApp {
     /// `Command::DiscardDraft` jobs currently in flight (`desktop_close` waits for them).
     pending_discards: usize,
     opening_draft: bool,
+    /// Inline reply currently being created (`Command::CreateDraft` in flight).
+    pending_inline: Option<InlineTarget>,
     quit_after_save: bool,
     speech: speech::SpeechUi,
     account_form: Option<AccountForm>,
@@ -676,8 +826,10 @@ pub struct DesktopApp {
     /// Messages waiting for the "Xóa vĩnh viễn?" confirmation.
     pending_purge: Option<(AccountId, Vec<MessageId>)>,
     toasts: Vec<Toast>,
-    /// Background sync passes failed in a row, per account (cleared by a completed pass).
-    sync_failures: std::collections::HashMap<AccountId, u32>,
+    /// Per-account sync state observed from reliable engine signals.
+    sync_states: HashMap<AccountId, AccountSyncState>,
+    /// Monotonic counter numbering user-triggered `ManualSync` requests.
+    sync_requests: u64,
     dirty: bool,
     /// A refresh is due that may leave the active search as it is: only events that cannot
     /// change what it finds came since the last one.
@@ -692,8 +844,6 @@ pub struct DesktopApp {
     /// The open label as (keyword, display name): the list then shows its conversations across
     /// the account ([`Query::ThreadsByLabel`]) instead of the open folder's.
     label: Option<(String, String)>,
-    /// The quick reply under the open conversation.
-    quick_reply: String,
     /// Each account's AI set-up with the revision of the request that read it.
     ai: HashMap<AccountId, (u64, AiStatus)>,
     ai_revision: u64,
@@ -776,6 +926,7 @@ impl DesktopApp {
             hidden_drafts: HashSet::new(),
             pending_discards: 0,
             opening_draft: false,
+            pending_inline: None,
             quit_after_save: false,
             speech: speech::SpeechUi::default(),
             account_form: None,
@@ -794,7 +945,8 @@ impl DesktopApp {
             pending_link: None,
             pending_purge: None,
             toasts: Vec::new(),
-            sync_failures: std::collections::HashMap::new(),
+            sync_states: HashMap::new(),
+            sync_requests: 0,
             dirty: false,
             dirty_quiet: false,
             last_refresh: Instant::now(),
@@ -802,7 +954,6 @@ impl DesktopApp {
             data_dir,
             saved_prefs: prefs,
             label: None,
-            quick_reply: String::new(),
             ai: HashMap::new(),
             ai_revision: 0,
             ai_saving: None,
@@ -934,11 +1085,79 @@ impl DesktopApp {
         self.mailbox.is_some_and(|id| self.mailboxes.iter().any(|m| m.record.id == id && m.record.server.is_some()))
     }
 
-    /// Quiet manual refresh (header button and F5): triggers server sync and reloads the view
-    /// without a success toast.
+    /// Whether `account` can run a manual `Command::SyncNow` right now (connected, not waiting on
+    /// reauthentication, and not already running a first or manual sync).
+    fn can_sync_now(&self, account: AccountId) -> bool {
+        if self.syncing.iter().any(|(a, _)| *a == account) {
+            return false;
+        }
+        if self.sync_states.get(&account).is_some_and(|s| s.manual_sync.is_some() || s.auth_required) {
+            return false;
+        }
+        matches!(
+            self.accounts.iter().find(|a| a.record.id == account).map(|a| a.status),
+            Some(AccountStatus::Active)
+        )
+    }
+
+    /// Current compact sync display state for `account`, derived strictly from reliable signals.
+    fn sync_display(&self, account: AccountId) -> Option<texts::sync::SyncDisplay<'_>> {
+        let view = self.accounts.iter().find(|a| a.record.id == account);
+        let first_syncing = self.syncing.iter().any(|(a, _)| *a == account);
+        if view.is_none() && !first_syncing {
+            return None;
+        }
+        let state = self.sync_states.get(&account);
+        let last_success = state.and_then(|s| s.last_synced_at);
+        let can_reconnect_google = view.is_some_and(|v| {
+            v.record.provider == vietmail_core_types::ProviderKind::Gmail && v.record.shared.is_none()
+        });
+        let status = view.map(|v| v.status);
+
+        if status == Some(AccountStatus::AuthRequired) || state.is_some_and(|s| s.auth_required) {
+            return Some(texts::sync::SyncDisplay::AuthRequired { can_reconnect_google, last_success });
+        }
+        if first_syncing || state.is_some_and(|s| s.manual_sync.is_some()) {
+            return Some(texts::sync::SyncDisplay::Syncing { last_success });
+        }
+        if status == Some(AccountStatus::Offline) {
+            return Some(texts::sync::SyncDisplay::Offline { can_reconnect_google });
+        }
+        if let Some(error) = state.and_then(|s| s.last_error.as_ref()) {
+            return Some(if matches!(error, ErrorCode::NetworkUnavailable) {
+                texts::sync::SyncDisplay::NetworkOffline { last_success }
+            } else {
+                texts::sync::SyncDisplay::Error { error, last_success }
+            });
+        }
+        if let Some(last_success) = last_success {
+            let ops_pending = state.map_or(0, |s| s.ops_pending);
+            return Some(texts::sync::SyncDisplay::Synced { last_success, ops_pending });
+        }
+        Some(texts::sync::SyncDisplay::Pending)
+    }
+
+    /// Names the account in sync-error toasts whenever multiple accounts exist or a background
+    /// account fails, so another account's failure is never mistaken for the open one.
+    fn sync_toast_prefix(&self, account: AccountId) -> String {
+        if (self.accounts.len() > 1 || self.account != Some(account))
+            && let Some(addr) = self.accounts.iter().find(|a| a.record.id == account).map(|a| a.record.address.addr.as_str())
+        {
+            return format!("Đồng bộ {addr} thất bại: ");
+        }
+        "Đồng bộ thất bại: ".to_owned()
+    }
+
+    /// Quiet manual refresh (header button and F5): triggers server sync when supported for the
+    /// open account and reloads the local view without a success toast.
     fn trigger_refresh(&mut self) {
         if let Some(account) = self.account {
-            self.changed("", None, Command::SyncNow { account });
+            if self.can_sync_now(account) {
+                self.sync_requests = self.sync_requests.wrapping_add(1);
+                let request = self.sync_requests;
+                self.sync_states.entry(account).or_default().start_manual_sync(request);
+                self.command(Tag::ManualSync { account, request }, Command::SyncNow { account });
+            }
             self.refresh();
         }
     }
@@ -987,9 +1206,34 @@ impl DesktopApp {
         self.command(Tag::Older(account, mailbox), Command::LoadOlder { account, mailbox, page_size });
     }
 
+    /// Whether an inline reply anchored at `target` still matches the open account and selection.
+    fn inline_target_valid(&self, target: InlineTarget) -> bool {
+        self.account == Some(target.account) && self.open.contains(&target.message)
+    }
+
+    /// Dismisses any inline reply whose anchored `(account, message)` is no longer on screen
+    /// (discarding untouched fresh drafts silently or saving edits to Thư nháp) so stale
+    /// recipients never survive an account or selection change.
+    fn reconcile_inline_reply(&mut self) {
+        if let Some(target) = self.pending_inline
+            && !self.inline_target_valid(target)
+        {
+            self.pending_inline = None;
+        }
+        let stale = self
+            .compose
+            .as_ref()
+            .and_then(|c| c.inline)
+            .is_some_and(|target| !self.inline_target_valid(target));
+        if stale {
+            self.close_compose();
+        }
+    }
+
     fn close_reader(&mut self) {
         self.open.clear();
         self.ai_panel.reset();
+        self.reconcile_inline_reply();
     }
 
     /// The open conversation when `message` is in it, else `message` alone.
@@ -1001,6 +1245,7 @@ impl DesktopApp {
         if self.open.contains(&message) {
             self.open.retain(|m| *m != message);
             self.ai_panel.reset();
+            self.reconcile_inline_reply();
         }
     }
 
@@ -1023,11 +1268,11 @@ impl DesktopApp {
             }
         }
         if self.open != ids {
-            self.quick_reply.clear();
             // An AI result belongs to the conversation it was asked for.
             self.ai_panel.reset();
         }
         self.open = ids;
+        self.reconcile_inline_reply();
     }
 
     fn select_account(&mut self, account: AccountId) {
@@ -1243,7 +1488,8 @@ impl DesktopApp {
             PanelAction::Close => self.ai_panel.dismiss(),
             // Only a draft, left for the user to edit and send.
             PanelAction::Draft { account, message, text } if self.account == Some(account) => {
-                self.open_draft(false, move |host| async move {
+                let inline = self.open.contains(&message).then_some(InlineTarget { account, message, all: false });
+                self.open_draft_as(false, inline, move |host| async move {
                     host.engine()
                         .execute(Command::CreateSmartReplyDraft { account, message, text })
                         .await
@@ -1361,17 +1607,30 @@ impl DesktopApp {
     fn on_event(&mut self, event: &DomainEvent) {
         match event {
             DomainEvent::SyncFailed { account, error } => {
-                // A dropped connection or a busy server is retried in the background
-                // within seconds: tell the user only when it keeps failing.
-                let failures = self.sync_failures.entry(*account).or_insert(0);
-                *failures = failures.saturating_add(1);
-                if !outbox::is_transient(error) || *failures == TRANSIENT_SYNC_FAILURES_SHOWN {
-                    self.error_toast(format!("Đồng bộ thất bại: {}", texts::error(error)), error);
+                // A dropped connection or a busy server is retried in the background within
+                // seconds: show the inline state immediately and toast only once per streak.
+                if self.sync_states.entry(*account).or_default().on_sync_failed_event(error) {
+                    let prefix = self.sync_toast_prefix(*account);
+                    self.error_toast(format!("{prefix}{}", texts::error(error)), error);
                 }
             }
-            DomainEvent::SyncCompleted { account, .. } => {
+            DomainEvent::SyncCompleted { account, report } => {
                 // The refresh below re-reads the open messages and the active search.
-                self.sync_failures.remove(account);
+                self.sync_states.entry(*account).or_default().on_sync_completed(
+                    self.clock.now_utc(),
+                    report.ops_pending,
+                    None,
+                );
+                if let Some(view) = self.accounts.iter_mut().find(|a| a.record.id == *account && a.status == AccountStatus::AuthRequired) {
+                    view.status = AccountStatus::Active;
+                }
+            }
+            DomainEvent::AuthRequired { account } => {
+                self.sync_states.entry(*account).or_default().on_auth_required();
+            }
+            DomainEvent::AccountRemoved { account } => {
+                self.sync_states.remove(account);
+                self.syncing.retain(|(a, _)| a != account);
             }
             DomainEvent::ExternalForwardingDetected { target_address, .. } => {
                 self.toast(format!("Cảnh báo: thư đang được tự động chuyển tiếp tới {target_address}"), true);
@@ -1407,6 +1666,7 @@ impl DesktopApp {
     fn on_done(&mut self, tag: Tag, done: Done) {
         if matches!(tag, Tag::OpenDraft { .. }) {
             self.opening_draft = false;
+            self.pending_inline = None;
         }
         match (tag, done) {
             (Tag::AiSettings { account, revision }, Done::AiSettings { result, gemini_available }) => {
@@ -1439,6 +1699,11 @@ impl DesktopApp {
                 }
                 self.accounts_loaded = true;
                 self.accounts = accounts;
+                for view in &self.accounts {
+                    if let Some(state) = self.sync_states.get_mut(&view.record.id) {
+                        state.sync_account_status(view.status);
+                    }
+                }
                 // An account just signed in stays open even when an older list (asked before it
                 // was added) arrives first.
                 let known = self.account.is_some_and(|a| {
@@ -1597,9 +1862,11 @@ impl DesktopApp {
                 self.uncertain_sends.update_subjects(account, &self.outbox, &self.draft_subjects);
             }
             (Tag::Templates, Done::Query(QueryResult::StudentTemplates { templates })) => self.templates = templates,
-            (Tag::OpenDraft { fresh }, Done::Command(CommandResult::Draft { draft })) => self.show_draft(&draft, fresh),
-            (Tag::OpenDraft { fresh }, Done::Query(QueryResult::Draft { draft: Some(draft) })) => {
-                self.show_draft(&draft, fresh);
+            (Tag::OpenDraft { fresh, inline }, Done::Command(CommandResult::Draft { draft })) => {
+                self.show_draft_as(&draft, fresh, inline);
+            }
+            (Tag::OpenDraft { fresh, inline }, Done::Query(QueryResult::Draft { draft: Some(draft) })) => {
+                self.show_draft_as(&draft, fresh, inline);
             }
             (Tag::OpenDraft { .. }, Done::Query(QueryResult::Draft { draft: None })) => {
                 if let Some(c) = &mut self.compose {
@@ -1718,12 +1985,20 @@ impl DesktopApp {
                 for &id in &gone {
                     self.outbox_tracker.clear_account(id);
                     self.uncertain_sends.clear_account(id);
+                    self.sync_states.remove(&id);
+                    self.syncing.retain(|(a, _)| *a != id);
                 }
                 if self.open_sent_for.is_some_and(|id| gone.contains(&id)) {
                     self.open_sent_for = None;
                 }
                 if self.settings.as_ref().is_some_and(|st| gone.contains(&st.account)) {
                     self.settings = None;
+                }
+                if self.pending_inline.is_some_and(|t| gone.contains(&t.account)) {
+                    self.pending_inline = None;
+                }
+                if self.compose.as_ref().is_some_and(|c| gone.contains(&c.account)) {
+                    self.compose = None;
                 }
                 if self.account.is_some_and(|id| gone.contains(&id)) {
                     self.ai_panel.reset();
@@ -1834,9 +2109,15 @@ impl DesktopApp {
                 // Stored by the engine: a window closed meanwhile stays closed.
                 let closing = self.compose.as_ref().is_some_and(|c| c.closing);
                 let mode = self.compose.as_ref().map(|c| c.mode).unwrap_or_default();
+                let inline = self
+                    .compose
+                    .as_ref()
+                    .and_then(|c| c.inline)
+                    .filter(|t| t.account == draft.account && self.inline_target_valid(*t));
                 self.compose = (!closing).then(|| {
                     let mut c = Compose::from_draft(&draft);
                     c.mode = mode;
+                    c.inline = inline;
                     c
                 });
                 self.load_correspondents();
@@ -1900,8 +2181,38 @@ impl DesktopApp {
                 self.open_synced(&record);
             }
             (Tag::GoogleSignIn { attempt }, Done::Account(record)) => self.signed_in(attempt, &record),
-            (Tag::FirstSync(account), Done::Command(CommandResult::Synced { .. })) => {
+            (Tag::FirstSync(account), Done::Command(CommandResult::Synced { report })) => {
                 self.syncing.retain(|(a, _)| *a != account);
+                self.sync_states.entry(account).or_default().on_sync_completed(
+                    self.clock.now_utc(),
+                    report.ops_pending,
+                    None,
+                );
+                if let Some(view) = self.accounts.iter_mut().find(|a| a.record.id == account && a.status == AccountStatus::AuthRequired) {
+                    view.status = AccountStatus::Active;
+                }
+                self.dirty = true;
+            }
+            (Tag::ManualSync { account, request }, Done::Command(CommandResult::Synced { report })) => {
+                if let Some(state) = self.sync_states.get_mut(&account) {
+                    state.on_sync_completed(self.clock.now_utc(), report.ops_pending, Some(request));
+                }
+                if let Some(view) = self.accounts.iter_mut().find(|a| a.record.id == account && a.status == AccountStatus::AuthRequired) {
+                    view.status = AccountStatus::Active;
+                }
+                self.dirty = true;
+            }
+            (Tag::AccountResumed(account), _) => {
+                if let Some(state) = self.sync_states.get_mut(&account) {
+                    state.on_resumed();
+                }
+                if let Some(view) = self.accounts.iter_mut().find(|a| a.record.id == account && a.status == AccountStatus::AuthRequired) {
+                    view.status = AccountStatus::Active;
+                }
+                if let Some(st) = &mut self.settings {
+                    st.busy = false;
+                    st.note = Some(("Đã tiếp tục đồng bộ.".to_owned(), false));
+                }
                 self.dirty = true;
             }
             (Tag::Older(account, mailbox), Done::Command(CommandResult::OlderLoaded { loaded, more_on_server })) => {
@@ -1937,6 +2248,7 @@ impl DesktopApp {
     fn on_error(&mut self, tag: Tag, e: &ErrorCode) {
         if matches!(tag, Tag::OpenDraft { .. }) {
             self.opening_draft = false;
+            self.pending_inline = None;
         }
         match tag {
             Tag::AiSettings { account, revision } => self.ai_settings_arrived(account, revision, Err(e.clone())),
@@ -1999,7 +2311,7 @@ impl DesktopApp {
                 self.uncertain_sends.resolve_failed(account, item);
                 self.error_toast(texts::error(e), e);
             }
-            Tag::SettingsSaved { .. } | Tag::Settings | Tag::AccountRemoved { .. } => {
+            Tag::SettingsSaved { .. } | Tag::Settings | Tag::AccountRemoved { .. } | Tag::AccountResumed(_) => {
                 if let Some(st) = &mut self.settings {
                     st.busy = false;
                     st.note = Some((texts::error(e), true));
@@ -2028,10 +2340,15 @@ impl DesktopApp {
             // event leaves quiet for background passes: the user is waiting on this one.
             Tag::FirstSync(account) => {
                 self.syncing.retain(|(a, _)| *a != account);
-                if outbox::is_transient(e)
-                    && self.sync_failures.get(&account).copied().unwrap_or(0) < TRANSIENT_SYNC_FAILURES_SHOWN
-                {
-                    self.error_toast(format!("Đồng bộ thất bại: {}", texts::error(e)), e);
+                if self.sync_states.entry(account).or_default().on_first_sync_error(e) {
+                    let prefix = self.sync_toast_prefix(account);
+                    self.error_toast(format!("{prefix}{}", texts::error(e)), e);
+                }
+                self.dirty = true;
+            }
+            Tag::ManualSync { account, request } => {
+                if let Some(state) = self.sync_states.get_mut(&account) {
+                    state.on_manual_sync_error(request, e);
                 }
                 self.dirty = true;
             }
@@ -2085,8 +2402,18 @@ impl DesktopApp {
             | Tag::TemplateLoaded { .. }
             | Tag::Reopened { .. }
             | Tag::OpenDraft { .. } => {
+                let stale_inline = self
+                    .compose
+                    .as_ref()
+                    .and_then(|c| c.inline)
+                    .is_some_and(|t| !self.inline_target_valid(t));
                 if let Some(c) = &mut self.compose {
                     c.failed();
+                    if stale_inline {
+                        // Save failed after navigating away: surface in floating compose so edits
+                        // are never silently hidden or lost.
+                        c.expand();
+                    }
                 }
                 self.toast(texts::error(e), true);
             }
@@ -2111,11 +2438,38 @@ impl DesktopApp {
         }
     }
 
-    /// Opens another draft in the compose window (its answer comes as [`Tag::OpenDraft`]). The
-    /// open draft gives way only after its edits are stored: they are saved in the same job,
+    /// Opens an inline reply under `message` (reusing the existing inline draft if already open
+    /// for the exact same `(account, message, all)` target).
+    fn open_inline_reply(&mut self, account: AccountId, message: MessageId, all: bool) {
+        let target = InlineTarget { account, message, all };
+        if !self.inline_target_valid(target) {
+            return;
+        }
+        if self.compose.as_ref().is_some_and(|c| !c.closing && c.inline == Some(target)) {
+            return;
+        }
+        self.open_draft_as(true, Some(target), move |host| async move {
+            host.engine()
+                .execute(Command::CreateDraft { account, kind: DraftKind::Reply { message, all } })
+                .await
+                .map(Done::Command)
+        });
+    }
+
+    /// Opens another draft in the floating compose window (its answer comes as [`Tag::OpenDraft`]).
+    fn open_draft<F, Fut>(&mut self, fresh: bool, open: F)
+    where
+        F: FnOnce(Arc<Host>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<Done, ErrorCode>> + Send + 'static,
+    {
+        self.open_draft_as(fresh, None, open);
+    }
+
+    /// Opens another draft (floating when `inline` is `None`, or inline under `inline`'s message).
+    /// The open draft gives way only after its edits are stored: they are saved in the same job,
     /// before `open` runs, and the window stays read-only until the answer. While the open draft
     /// is still saving, autosaving, sending or uploading a file, nothing else opens.
-    fn open_draft<F, Fut>(&mut self, fresh: bool, open: F)
+    fn open_draft_as<F, Fut>(&mut self, fresh: bool, inline: Option<InlineTarget>, open: F)
     where
         F: FnOnce(Arc<Host>) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<Done, ErrorCode>> + Send + 'static,
@@ -2153,7 +2507,8 @@ impl DesktopApp {
             None => None,
         };
         self.opening_draft = true;
-        self.bridge.run(Tag::OpenDraft { fresh }, move |host| async move {
+        self.pending_inline = inline;
+        self.bridge.run(Tag::OpenDraft { fresh, inline }, move |host| async move {
             if let Some((account, draft, content)) = save {
                 host.engine().execute(Command::UpdateDraft { account, draft, content }).await?;
             }
@@ -2170,8 +2525,8 @@ impl DesktopApp {
         });
     }
 
-    /// A draft the engine gave back for the compose window (new, undone or reopened).
-    fn show_draft(&mut self, draft: &vietmail_engine::Draft, fresh: bool) {
+    /// A draft the engine gave back (new, inline reply, undone or reopened).
+    fn show_draft_as(&mut self, draft: &vietmail_engine::Draft, fresh: bool, mut inline: Option<InlineTarget>) {
         if draft.outbox.is_some() {
             // Waiting to go out: editing it here would not change what is sent.
             if let Some(c) = &mut self.compose {
@@ -2180,7 +2535,24 @@ impl DesktopApp {
             self.toast(texts::compose::IN_OUTBOX, true);
             return;
         }
-        self.compose = Some(Compose::from_draft_as(draft, fresh));
+        if let Some(target) = inline
+            && !self.inline_target_valid(target)
+        {
+            if fresh {
+                // Account or message selection changed while CreateDraft ran: discard the
+                // untouched reply silently so no stale recipient or orphan draft remains.
+                self.send_discard(
+                    draft.message,
+                    Command::DiscardDraft { account: draft.account, draft: draft.id },
+                    true,
+                );
+                return;
+            }
+            inline = None;
+        }
+        let mut c = Compose::from_draft_as(draft, fresh);
+        c.inline = inline;
+        self.compose = Some(c);
         self.load_correspondents();
     }
 
@@ -2396,7 +2768,7 @@ impl DesktopApp {
         let keyword = |k: &str| Keyword::new(k);
         match intent {
             ReadIntent::Ai { action } => self.ask_ai(account, message, action),
-            ReadIntent::Reply { all } => self.new_draft(DraftKind::Reply { message, all }),
+            ReadIntent::Reply { all } => self.open_inline_reply(account, message, all),
             ReadIntent::Forward => self.new_draft(DraftKind::Forward { message, as_attachment: false }),
             ReadIntent::TogglePin => {
                 let pinned = !summary.is_some_and(|s| s.pinned);
@@ -2610,6 +2982,12 @@ impl DesktopApp {
     }
 
     fn on_compose_intent(&mut self, intent: ComposeIntent) {
+        if intent == ComposeIntent::Expand {
+            if let Some(c) = &mut self.compose {
+                c.expand();
+            }
+            return;
+        }
         let Some(c) = &mut self.compose else { return };
         if c.closing && intent != ComposeIntent::Save {
             return;
@@ -2784,6 +3162,7 @@ impl DesktopApp {
                     engine.query(Query::SalutationCheck { account, draft }).await.map(Done::Query)
                 });
             }
+            ComposeIntent::Expand => {}
         }
     }
 
@@ -3007,7 +3386,7 @@ impl DesktopApp {
             }
             SettingsIntent::RefreshShared => self.command(saved("Đã gắn"), Command::RefreshSharedMailboxes { account }),
             SettingsIntent::ResumeAccount => {
-                self.command(saved("Đã tiếp tục đồng bộ."), Command::ResumeAccount { account })
+                self.command(Tag::AccountResumed(account), Command::ResumeAccount { account })
             }
             SettingsIntent::RemoveAccount { purge } => {
                 let address = st.address.clone();
@@ -3181,6 +3560,7 @@ impl DesktopApp {
         if !self.syncing.iter().any(|(a, _)| *a == account) {
             self.syncing.push((account, record.address.addr.clone()));
         }
+        self.sync_states.entry(account).or_default().start_first_sync();
         self.last_progressive = Instant::now();
         self.select_account(account);
         self.command(Tag::FirstSync(account), Command::SyncNow { account });
@@ -3353,8 +3733,21 @@ impl DesktopApp {
                 {
                     self.show_outbox = !self.show_outbox;
                 }
-                if widgets::header_button(ui, Icon::Refresh, word("Làm mới"), None, "Làm mới (F5)").clicked() {
+                let sync_display = self.account.and_then(|account| self.sync_display(account));
+                let refresh_tip = sync_display.as_ref().map_or("Làm mới (F5)", texts::sync::refresh_tooltip);
+                let (sync_pill, sync_icon_val) = match sync_display.as_ref() {
+                    Some(display) => {
+                        let now = self.clock.now_utc();
+                        (Some(texts::sync::header_pill(display, now, compact)), Some(sync_icon(display)))
+                    }
+                    None => (None, None),
+                };
+                if widgets::header_button(ui, Icon::Refresh, word("Làm mới"), None, refresh_tip).clicked() {
                     self.trigger_refresh();
+                }
+                if let (Some((tone, label, tooltip)), Some(icon)) = (sync_pill, sync_icon_val) {
+                    ui.add_space(4.0);
+                    widgets::pill(ui, Some(icon), &label, tone).on_hover_text(tooltip);
                 }
             });
         });
@@ -3474,11 +3867,7 @@ impl DesktopApp {
             ui.spacing_mut().item_spacing.y = 2.0;
             for a in &self.accounts {
                 let selected = self.account == Some(a.record.id);
-                let status = match a.status {
-                    AccountStatus::Active => None,
-                    AccountStatus::AuthRequired => Some(("Cần đăng nhập", Tone::Bad)),
-                    AccountStatus::Offline => Some(("Ngoại tuyến", Tone::Wait)),
-                };
+                let status = self.sync_display(a.record.id).and_then(|d| texts::sync::sidebar_badge(&d));
                 if widgets::account_row(ui, &a.record.address.addr, status, selected).clicked() {
                     pick_account = Some(a.record.id);
                 }
@@ -4075,98 +4464,91 @@ impl DesktopApp {
             }
         }
         ui.add_space(8.0);
-        let show_quick_reply = !self.is_draft(&latest);
+        let is_draft_thread = self.is_draft(&latest);
         let width = ui.available_width();
-        let room = (ui.available_height() - if show_quick_reply { 62.0 } else { 8.0 }).max(80.0);
+        let room = (ui.available_height() - 8.0).max(80.0);
         let mut ai_action = None;
+        let mut inline_open = true;
+        let mut inline_intent = None;
+        let active_inline = self
+            .compose
+            .as_ref()
+            .filter(|c| !c.closing)
+            .and_then(|c| c.inline)
+            .filter(|t| self.inline_target_valid(*t));
+        let pending_inline = self.pending_inline.filter(|t| self.inline_target_valid(*t));
+        let templates = if active_inline.is_some() { self.template_choices() } else { Vec::new() };
+        let senders: Vec<(AccountId, String)> = if active_inline.is_some() {
+            self.accounts.iter().map(|a| (a.record.id, a.record.address.addr.clone())).collect()
+        } else {
+            Vec::new()
+        };
+        let cloud_upload = active_inline.is_some_and(|t| {
+            self.accounts
+                .iter()
+                .find(|a| a.record.id == t.account)
+                .is_some_and(|a| a.record.capabilities.cloud_upload_limit.is_some())
+        });
+        let now = self.clock.now_utc();
+        let dragging_files = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+        let open_ids = self.open.clone();
         egui::ScrollArea::vertical().max_height(room).auto_shrink([false, false]).show(ui, |ui| {
             // Long words (addresses, links) must wrap, never widen the pane past the window.
             ui.set_max_width(width);
             ui.add(egui::Label::new(theme::bold(&head.subject, theme::SIZE_SUBJECT).color(p.heading)).wrap());
             ui.add_space(12.0);
             ai_action = self.ai_panel.card(ui);
-            let several = self.open.len() > 1;
-            for id in &self.open {
-                let Some(record) = self.records.get(id) else { continue };
-                let summary = MessageSummary::of(record);
-                let context = self.read_context(record, &folders);
+            let several = open_ids.len() > 1;
+            for id in &open_ids {
+                let Some(record) = self.records.get(id).cloned() else { continue };
+                let summary = MessageSummary::of(&record);
+                let context = self.read_context(&record, &folders);
                 if let Some(i) =
                     reading::message(ui, &summary, self.views.get(id), self.files.get(id), &context, several)
                 {
                     intent = Some(i);
                 }
-                ui.add_space(20.0);
+                if active_inline.is_some_and(|t| t.message == *id)
+                    && let Some(compose) = &mut self.compose
+                {
+                    ui.add_space(10.0);
+                    let env = crate::compose::ComposeEnv {
+                        accounts: &senders,
+                        templates: &templates,
+                        now,
+                        dictation: self.speech.dictation.as_ref().filter(|s| s.draft == compose.draft),
+                        cloud_upload,
+                        dragging_files,
+                    };
+                    inline_intent = compose.show_inline(ui, &mut inline_open, &env);
+                } else if pending_inline.is_some_and(|t| t.message == *id) {
+                    ui.add_space(10.0);
+                    widgets::card(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(RichText::new(texts::compose::OPENING_INLINE).color(p.muted_fg));
+                        });
+                    });
+                }
+                ui.add_space(16.0);
+            }
+            if !is_draft_thread && active_inline.is_none() && pending_inline.is_none() {
+                if let Some(i) = reading::reply_strip(ui, head.id) {
+                    intent = Some(i);
+                }
+                ui.add_space(12.0);
             }
         });
-        if show_quick_reply {
-            ui.add_space(8.0);
-            self.quick_reply_box(ui, &head);
+        if !inline_open {
+            self.close_compose();
+        } else if let Some(ci) = inline_intent {
+            self.on_compose_intent(ci);
         }
         if let Some(action) = ai_action {
             self.on_ai_panel(action);
         }
         if let Some((message, i)) = intent {
             self.on_read_intent(message, i);
-        }
-    }
-
-    /// "Trả lời …": Enter or the send icon opens a reply draft that starts with this text, in
-    /// the compose window; nothing is sent until the user presses Gửi there.
-    fn quick_reply_box(&mut self, ui: &mut egui::Ui, to: &MessageSummary) {
-        let p = Palette::get(ui);
-        let hint = format!("Trả lời {}…", reading::sender_name(&to.from));
-        let mut open = false;
-        let inner = egui::Frame::new()
-            .fill(p.card)
-            .stroke(egui::Stroke::new(1.0, p.border))
-            .corner_radius(theme::radius(theme::R))
-            .inner_margin(egui::Margin { left: 16, right: 6, top: 0, bottom: 0 })
-            .show(ui, |ui| {
-                ui.set_height(46.0);
-                ui.horizontal_centered(|ui| {
-                    let field = egui::TextEdit::singleline(&mut self.quick_reply)
-                        .hint_text(RichText::new(hint).color(p.muted_fg))
-                        .frame(egui::Frame::NONE)
-                        .background_color(Color32::TRANSPARENT)
-                        .char_limit(1000)
-                        .desired_width(ui.available_width() - 44.0);
-                    let field = ui.add(field);
-                    if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        open = true;
-                    }
-                    if widgets::icon_button(ui, Icon::Send, "Mở bản nháp trả lời", 34.0).clicked() {
-                        open = true;
-                    }
-                    field
-                })
-                .inner
-            });
-        if inner.inner.has_focus() {
-            ui.painter().rect_stroke(
-                inner.response.rect,
-                theme::radius(theme::R),
-                egui::Stroke::new(2.0, p.ring),
-                egui::StrokeKind::Inside,
-            );
-        }
-        let Some(account) = self.account else { return };
-        if open && self.compose.as_ref().is_some_and(Compose::pending) {
-            // The typed reply stays in the box until the open draft is done.
-            self.toast(texts::compose::WAIT, true);
-        } else if open {
-            let text = std::mem::take(&mut self.quick_reply).trim().to_owned();
-            if text.is_empty() {
-                self.new_draft(DraftKind::Reply { message: to.id, all: false });
-            } else {
-                self.toast("Đã mở bản nháp trả lời: đọc lại rồi bấm Gửi.", false);
-                let message = to.id;
-                self.open_draft(false, move |host| async move {
-                    host.engine()
-                        .execute(Command::CreateSmartReplyDraft { account, message, text })
-                        .await
-                        .map(Done::Command)
-                });
-            }
         }
     }
 
@@ -4802,7 +5184,7 @@ impl DesktopApp {
         if dropped.is_empty() || c.busy || c.closing {
             return;
         }
-        if c.mode == crate::compose::WindowMode::Minimized {
+        if c.inline.is_none() && c.mode == crate::compose::WindowMode::Minimized {
             c.mode = crate::compose::WindowMode::Normal;
         }
         let (account, draft) = (c.account, c.draft);
@@ -4820,8 +5202,9 @@ impl DesktopApp {
     fn windows(&mut self, ctx: &egui::Context) {
         let ctx = ctx.clone();
         self.drop_files_on_compose(&ctx);
-        let templates = if self.compose.is_some() { self.template_choices() } else { Vec::new() };
-        if let Some(compose) = &mut self.compose {
+        let floating_compose = self.compose.as_ref().is_some_and(|c| c.inline.is_none());
+        let templates = if floating_compose { self.template_choices() } else { Vec::new() };
+        if floating_compose && let Some(compose) = &mut self.compose {
             let mut open = true;
             let senders: Vec<(AccountId, String)> =
                 self.accounts.iter().map(|a| (a.record.id, a.record.address.addr.clone())).collect();
@@ -4845,11 +5228,11 @@ impl DesktopApp {
             } else if let Some(intent) = intent {
                 self.on_compose_intent(intent);
             }
-            if let Some(c) = &self.compose
-                && let Some(wait) = c.autosave_wait(Instant::now())
-            {
-                ctx.request_repaint_after(wait);
-            }
+        }
+        if let Some(c) = &self.compose
+            && let Some(wait) = c.autosave_wait(Instant::now())
+        {
+            ctx.request_repaint_after(wait);
         }
         if let Some(form) = &mut self.account_form {
             let mut open = true;
@@ -6420,5 +6803,549 @@ mod tests {
         assert!(rig.app.open.is_empty(), "clicking a draft does not open the reading pane");
         assert_eq!(rig.compose().draft, draft);
         assert_filled(&rig.compose().content());
+    }
+
+    fn stub_account_view(
+        id: AccountId,
+        addr: &str,
+        provider: vietmail_core_types::ProviderKind,
+        status: AccountStatus,
+    ) -> AccountView {
+        let mut record = AccountRecord::new(vietmail_core_types::EmailAddress::new(addr), provider);
+        record.id = id;
+        AccountView { record, status, unread: 0 }
+    }
+
+    #[test]
+    fn sync_state_transitions_require_reliable_signals_and_avoid_toast_spam() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        rig.until(|app| app.mailbox.is_some());
+        let offline_account = rig.account;
+
+        // Sample mailbox starts Offline: F5 refreshes local views quietly without starting a
+        // doomed SyncNow or showing an error toast.
+        assert_eq!(
+            rig.app.sync_display(offline_account),
+            Some(texts::sync::SyncDisplay::Offline { can_reconnect_google: false })
+        );
+        assert!(!rig.app.can_sync_now(offline_account));
+        rig.app.toasts.clear();
+        let reqs_before = rig.app.sync_requests;
+        rig.app.trigger_refresh();
+        assert_eq!(rig.app.sync_requests, reqs_before, "offline account does not dispatch SyncNow");
+        assert!(rig.app.toasts.is_empty());
+
+        // Add an Active Gmail account: before any reliable SyncCompleted signal, it is Pending
+        // with no fake timestamp.
+        let active = AccountId::new();
+        rig.app.accounts.push(stub_account_view(
+            active,
+            "an@gmail.com",
+            vietmail_core_types::ProviderKind::Gmail,
+            AccountStatus::Active,
+        ));
+        rig.app.account = Some(active);
+        assert_eq!(rig.app.sync_display(active), Some(texts::sync::SyncDisplay::Pending));
+        assert!(rig.app.can_sync_now(active));
+
+        // Manual refresh (Làm mới / F5) enters Syncing; a second press while in flight does not
+        // issue a duplicate SyncNow.
+        rig.app.trigger_refresh();
+        let first_req = rig.app.sync_requests;
+        assert!(first_req > reqs_before);
+        assert_eq!(
+            rig.app.sync_display(active),
+            Some(texts::sync::SyncDisplay::Syncing { last_success: None })
+        );
+        assert!(!rig.app.can_sync_now(active), "in-flight manual sync prevents duplicate SyncNow");
+        rig.app.trigger_refresh();
+        assert_eq!(rig.app.sync_requests, first_req);
+
+        // Reliable SyncCompleted settles Syncing -> Synced with a real timestamp and zero toasts.
+        rig.app.toasts.clear();
+        rig.app.on_event(&DomainEvent::SyncCompleted {
+            account: active,
+            report: vietmail_engine::SyncReport { ops_pending: 1, ..Default::default() },
+        });
+        let first_synced_at = match rig.app.sync_display(active) {
+            Some(texts::sync::SyncDisplay::Synced { last_success, ops_pending: 1 }) => last_success,
+            other => panic!("expected Synced with real timestamp, got {other:?}"),
+        };
+        assert!(rig.app.toasts.is_empty(), "successful sync never spams a toast");
+        assert!(rig.app.can_sync_now(active));
+
+        // Transient NetworkUnavailable: immediate NetworkOffline state (preserving last_success),
+        // toast ONLY once on the 3rd consecutive failure, silent on 1, 2, 4, 5.
+        for attempt in 1..=5 {
+            rig.app.on_event(&DomainEvent::SyncFailed { account: active, error: ErrorCode::NetworkUnavailable });
+            assert_eq!(
+                rig.app.sync_display(active),
+                Some(texts::sync::SyncDisplay::NetworkOffline { last_success: Some(first_synced_at) })
+            );
+            let expected_toasts = usize::from(attempt >= TRANSIENT_SYNC_FAILURES_SHOWN);
+            assert_eq!(rig.app.toasts.len(), expected_toasts, "attempt {attempt}");
+        }
+        // Retry via existing refresh/F5 IS supported from NetworkOffline.
+        assert!(rig.app.can_sync_now(active));
+        rig.app.trigger_refresh();
+        let retry_req = rig.app.sync_requests;
+        assert_eq!(
+            rig.app.sync_display(active),
+            Some(texts::sync::SyncDisplay::Syncing { last_success: Some(first_synced_at) })
+        );
+        // If retry fails, ManualSync error returns to NetworkOffline without adding a duplicate toast.
+        let toasts_before = rig.app.toasts.len();
+        rig.app.on_error(Tag::ManualSync { account: active, request: retry_req }, &ErrorCode::NetworkUnavailable);
+        assert_eq!(rig.app.toasts.len(), toasts_before, "ManualSync error does not duplicate SyncFailed toast");
+        assert_eq!(
+            rig.app.sync_display(active),
+            Some(texts::sync::SyncDisplay::NetworkOffline { last_success: Some(first_synced_at) })
+        );
+
+        // Recovery clears failure state and resets the toast streak.
+        rig.app.on_event(&DomainEvent::SyncCompleted {
+            account: active,
+            report: vietmail_engine::SyncReport::default(),
+        });
+        assert!(matches!(rig.app.sync_display(active), Some(texts::sync::SyncDisplay::Synced { ops_pending: 0, .. })));
+
+        // Non-transient error (e.g. protocol violation): toasts ONCE for the streak, not on every retry.
+        rig.app.toasts.clear();
+        let sync_err = ErrorCode::ProtocolViolation { protocol: vietmail_core_types::Protocol::Imap };
+        rig.app.on_event(&DomainEvent::SyncFailed { account: active, error: sync_err.clone() });
+        rig.app.on_event(&DomainEvent::SyncFailed { account: active, error: sync_err.clone() });
+        assert_eq!(rig.app.toasts.len(), 1, "identical non-transient error does not spam toasts");
+        assert!(matches!(
+            rig.app.sync_display(active),
+            Some(texts::sync::SyncDisplay::Error { error, last_success: Some(_) }) if *error == sync_err
+        ));
+        assert!(rig.app.can_sync_now(active), "retry via F5 stays supported on sync error");
+
+        // AuthRequired: disables SyncNow retry until reauth/resume and transitions back on ResumeAccount.
+        rig.app.toasts.clear();
+        rig.app.on_event(&DomainEvent::AuthRequired { account: active });
+        assert!(rig.app.toasts.is_empty(), "AuthRequired event does not spam duplicate toast");
+        assert_eq!(
+            rig.app.sync_display(active),
+            Some(texts::sync::SyncDisplay::AuthRequired {
+                can_reconnect_google: true,
+                last_success: rig.app.sync_states.get(&active).and_then(|s| s.last_synced_at),
+            })
+        );
+        assert!(!rig.app.can_sync_now(active), "AuthRequired parks manual SyncNow until reauth");
+        rig.app.on_done(Tag::AccountResumed(active), Done::Command(CommandResult::Done));
+        assert!(rig.app.can_sync_now(active), "ResumeAccount restores sync capability");
+        assert!(matches!(rig.app.sync_display(active), Some(texts::sync::SyncDisplay::Synced { .. })));
+    }
+
+    #[test]
+    fn sync_state_is_isolated_across_account_switches_and_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        rig.until(|app| app.mailbox.is_some());
+        let acc_a = AccountId::new();
+        let acc_b = AccountId::new();
+        rig.app.accounts.push(stub_account_view(
+            acc_a,
+            "a@gmail.com",
+            vietmail_core_types::ProviderKind::Gmail,
+            AccountStatus::Active,
+        ));
+        rig.app.accounts.push(stub_account_view(
+            acc_b,
+            "b@vietsoft.vn",
+            vietmail_core_types::ProviderKind::GenericImap,
+            AccountStatus::Active,
+        ));
+
+        // Account A completes sync; Account B stays Pending (no cross-account timestamp leak).
+        rig.app.account = Some(acc_a);
+        rig.app.on_event(&DomainEvent::SyncCompleted {
+            account: acc_a,
+            report: vietmail_engine::SyncReport::default(),
+        });
+        assert!(matches!(rig.app.sync_display(acc_a), Some(texts::sync::SyncDisplay::Synced { .. })));
+        assert_eq!(rig.app.sync_display(acc_b), Some(texts::sync::SyncDisplay::Pending));
+
+        // Start manual sync on Account B, then switch back to Account A: states stay isolated.
+        rig.app.account = Some(acc_b);
+        rig.app.trigger_refresh();
+        let req_b = rig.app.sync_requests;
+        assert_eq!(rig.app.sync_display(acc_b), Some(texts::sync::SyncDisplay::Syncing { last_success: None }));
+        rig.app.select_account(acc_a);
+        assert!(matches!(rig.app.sync_display(acc_a), Some(texts::sync::SyncDisplay::Synced { .. })));
+        assert_eq!(rig.app.sync_display(acc_b), Some(texts::sync::SyncDisplay::Syncing { last_success: None }));
+
+        // Background failure on Account B affects only Account B and names B in its toast.
+        rig.app.toasts.clear();
+        for _ in 0..TRANSIENT_SYNC_FAILURES_SHOWN {
+            rig.app.on_event(&DomainEvent::SyncFailed { account: acc_b, error: ErrorCode::NetworkUnavailable });
+        }
+        assert!(matches!(rig.app.sync_display(acc_a), Some(texts::sync::SyncDisplay::Synced { .. })));
+        assert_eq!(rig.app.sync_display(acc_b), Some(texts::sync::SyncDisplay::NetworkOffline { last_success: None }));
+        assert!(
+            rig.app.toasts.iter().any(|t| t.error && t.text.contains("b@vietsoft.vn")),
+            "background sync failure names the failing account"
+        );
+
+        // Removing Account B clears its sync state; a late ManualSync reply does not resurrect it.
+        rig.app.on_done(
+            Tag::AccountRemoved { account: acc_b, address: "b@vietsoft.vn".into(), purge: true },
+            Done::Command(CommandResult::Done),
+        );
+        assert!(!rig.app.sync_states.contains_key(&acc_b));
+        rig.app.on_done(
+            Tag::ManualSync { account: acc_b, request: req_b },
+            Done::Command(CommandResult::Synced { report: vietmail_engine::SyncReport::default() }),
+        );
+        assert!(!rig.app.sync_states.contains_key(&acc_b), "late reply for removed account is ignored");
+        assert!(matches!(rig.app.sync_display(acc_a), Some(texts::sync::SyncDisplay::Synced { .. })));
+    }
+
+    #[test]
+    fn header_renders_compact_sync_state_in_narrow_and_normal_widths() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        rig.until(|app| app.mailbox.is_some());
+        theme::install(&rig.ctx, false);
+        let active = AccountId::new();
+        rig.app.accounts.push(stub_account_view(
+            active,
+            "an@gmail.com",
+            vietmail_core_types::ProviderKind::Gmail,
+            AccountStatus::Active,
+        ));
+        rig.app.account = Some(active);
+        rig.app.on_event(&DomainEvent::SyncCompleted {
+            account: active,
+            report: vietmail_engine::SyncReport::default(),
+        });
+
+        let render_texts = |rig: &mut Rig, width: f32| -> Vec<(String, egui::Rect)> {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(width, 720.0))),
+                ..Default::default()
+            };
+            let mut output = rig.ctx.run_ui(input, |ui| {
+                egui::Panel::top("test-header").exact_size(44.0).show(ui, |ui| {
+                    rig.app.header(ui);
+                });
+            });
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                if let egui::Shape::Text(t) = &clipped.shape {
+                    texts.push((t.galley.text().to_owned(), t.visual_bounding_rect()));
+                }
+            }
+            output.textures_delta.clear();
+            texts
+        };
+
+        // Synced state: visible inside viewport bounds in both narrow (960 px) and normal (1280 px).
+        let narrow = render_texts(&mut rig, 960.0);
+        let narrow_pill = narrow.iter().find(|(t, _)| t.starts_with("Đồng bộ ")).expect("compact synced pill");
+        assert!(narrow_pill.1.left() >= 0.0 && narrow_pill.1.right() <= 960.0, "narrow pill fits: {:?}", narrow_pill.1);
+        assert_eq!(narrow.iter().filter(|(t, _)| t == "Làm mới").count(), 0, "narrow drops button words");
+
+        let normal = render_texts(&mut rig, 1280.0);
+        let normal_pill = normal.iter().find(|(t, _)| t.starts_with("Đã đồng bộ ")).expect("normal synced pill");
+        assert!(normal_pill.1.left() >= 0.0 && normal_pill.1.right() <= 1280.0, "normal pill fits: {:?}", normal_pill.1);
+        assert_eq!(normal.iter().filter(|(t, _)| t == "Làm mới").count(), 1, "single Refresh control, no duplicate");
+
+        // AuthRequired state: visible in both narrow and normal widths.
+        rig.app.on_event(&DomainEvent::AuthRequired { account: active });
+        let narrow_auth = render_texts(&mut rig, 960.0);
+        assert!(narrow_auth.iter().any(|(t, r)| t == "Cần đăng nhập" && r.left() >= 0.0 && r.right() <= 960.0));
+        let normal_auth = render_texts(&mut rig, 1280.0);
+        assert!(normal_auth.iter().any(|(t, r)| t == "Cần đăng nhập lại" && r.left() >= 0.0 && r.right() <= 1280.0));
+    }
+
+    fn seed_reply_to_message(rig: &Rig, account: AccountId) -> MessageId {
+        use vietmail_host::seed::SeedMessage;
+        let seed = rig.host.seed();
+        let inbox = seed.mailbox(account, MailboxRole::Inbox).unwrap();
+        let raw = concat!(
+            "From: =?UTF-8?B?TmfGsOG7nWkgZ+G7rWk=?= <sender@example.vn>\r\n",
+            "Reply-To: Support <support@example.vn>\r\n",
+            "To: An Nguyen <an.nguyen@vietsoft.vn>, Colleague <colleague@vietsoft.vn>\r\n",
+            "Cc: Team <team@vietsoft.vn>, an.nguyen@vietsoft.vn\r\n",
+            "Subject: =?UTF-8?B?S+G6vyBob+G6oWNoIHR14bqnbg==?=\r\n",
+            "Message-ID: <reply-to-test@example.vn>\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+            "Noi dung thu goc.\r\n"
+        );
+        let msg = SeedMessage {
+            from: "sender@example.vn",
+            subject: "Kế hoạch tuần",
+            received_at: now(),
+            raw: raw.as_bytes(),
+            keywords: &[Keyword::SEEN],
+        };
+        seed.message(account, inbox, &msg).unwrap()
+    }
+
+    #[test]
+    fn inline_reply_opens_under_message_honors_reply_to_and_reply_all_excludes_self() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let account = rig.account;
+        let msg = seed_reply_to_message(&rig, account);
+
+        // Configure a reply signature on the account.
+        let sigs = vietmail_engine::Signatures {
+            new_message: Some(vietmail_engine::SignatureBlock { text: "Chữ ký mới".into(), html: String::new() }),
+            reply_forward: Some(vietmail_engine::SignatureBlock { text: "An Nguyễn — Trả lời".into(), html: String::new() }),
+        };
+        rig.runtime
+            .block_on(rig.host.engine().execute(Command::SetSignatures { account, signatures: sigs }))
+            .unwrap();
+
+        let list_drafts = |rig: &Rig| -> Vec<Draft> {
+            let QueryResult::Drafts { drafts } =
+                rig.runtime.block_on(rig.host.engine().query(Query::Drafts { account })).unwrap()
+            else {
+                panic!()
+            };
+            drafts
+        };
+
+        rig.until(|app| app.mailbox.is_some());
+        rig.app.read(account, vec![msg]);
+        rig.until(|app| app.records.contains_key(&msg));
+
+        // 1. Reply opens inline under `msg`, uses Reply-To, inserts reply signature and quoted history.
+        rig.app.on_read_intent(msg, ReadIntent::Reply { all: false });
+        rig.until(|app| app.compose.is_some());
+        let first_draft = {
+            let c = rig.compose();
+            assert_eq!(c.inline, Some(InlineTarget { account, message: msg, all: false }));
+            let to: Vec<String> = c.to.addresses().into_iter().map(|a| a.addr).collect();
+            assert_eq!(to, vec!["support@example.vn"], "Reply honors Reply-To over From");
+            assert!(c.cc.addresses().is_empty());
+            assert_eq!(c.signature, "An Nguyễn — Trả lời");
+            assert!(c.history.contains("Noi dung thu goc."), "quoted text preserved: {:?}", c.history);
+            c.draft
+        };
+        assert_eq!(list_drafts(&rig).len(), 1);
+
+        // Clicking Reply again for the same target keeps the exact same single draft.
+        rig.app.on_read_intent(msg, ReadIntent::Reply { all: false });
+        assert_eq!(rig.compose().draft, first_draft);
+        assert_eq!(list_drafts(&rig).len(), 1);
+
+        // 2. Switching to Reply All discards the untouched Reply draft and excludes own address.
+        rig.app.on_read_intent(msg, ReadIntent::Reply { all: true });
+        rig.until(|app| app.compose.as_ref().is_some_and(|c| c.inline == Some(InlineTarget { account, message: msg, all: true })));
+        let c = rig.compose();
+        let to: Vec<String> = c.to.addresses().into_iter().map(|a| a.addr).collect();
+        let cc: Vec<String> = c.cc.addresses().into_iter().map(|a| a.addr).collect();
+        assert_eq!(to, vec!["support@example.vn", "colleague@vietsoft.vn"]);
+        assert_eq!(cc, vec!["team@vietsoft.vn"]);
+        assert!(
+            !to.iter().chain(&cc).any(|a| a.eq_ignore_ascii_case(crate::sample::SAMPLE_ADDRESS)),
+            "Reply All must exclude own address: to={to:?}, cc={cc:?}"
+        );
+        assert!(c.show_cc, "Cc row visible when Reply All carries Cc");
+        assert_eq!(list_drafts(&rig).len(), 1, "untouched first reply was discarded, only one draft exists");
+    }
+
+    #[test]
+    fn inline_reply_expand_keeps_one_draft_recipients_reply_to_signature_attachments_and_5s_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let account = rig.account;
+        let msg = seed_reply_to_message(&rig, account);
+        let sigs = vietmail_engine::Signatures {
+            new_message: None,
+            reply_forward: Some(vietmail_engine::SignatureBlock { text: "Trân trọng, An".into(), html: String::new() }),
+        };
+        rig.runtime
+            .block_on(rig.host.engine().execute(Command::SetSignatures { account, signatures: sigs }))
+            .unwrap();
+
+        rig.until(|app| app.mailbox.is_some());
+        rig.app.read(account, vec![msg]);
+        rig.until(|app| app.records.contains_key(&msg));
+        rig.app.on_read_intent(msg, ReadIntent::Reply { all: true });
+        rig.until(|app| app.compose.is_some());
+
+        let draft = rig.compose().draft;
+        {
+            let c = rig.compose();
+            c.text = "Em đã nhận và bổ sung tệp.".into();
+            c.reply_to = "an.alt@vietsoft.vn".into();
+            c.touch(Instant::now());
+        }
+        rig.app.attach(account, draft, "Ke hoach.pdf".into(), b"%PDF-1.4 ke hoach".to_vec());
+        rig.until(|app| app.compose.as_ref().is_some_and(|c| c.uploads == 0));
+
+        // Expand inline reply to floating compose: exact same single draft, nothing lost.
+        rig.app.on_compose_intent(ComposeIntent::Expand);
+        {
+            let c = rig.compose();
+            assert_eq!(c.inline, None, "now in floating compose");
+            assert_eq!(c.mode, crate::compose::WindowMode::Normal);
+            assert_eq!(c.draft, draft, "same DraftId after expand");
+            let to: Vec<String> = c.to.addresses().into_iter().map(|a| a.addr).collect();
+            let cc: Vec<String> = c.cc.addresses().into_iter().map(|a| a.addr).collect();
+            assert_eq!(to, vec!["support@example.vn", "colleague@vietsoft.vn"]);
+            assert_eq!(cc, vec!["team@vietsoft.vn"]);
+            assert_eq!(c.reply_to, "an.alt@vietsoft.vn");
+            assert_eq!(c.signature, "Trân trọng, An");
+            assert_eq!(c.text, "Em đã nhận và bổ sung tệp.");
+            assert!(c.history.contains("Noi dung thu goc."));
+            assert_eq!(c.attachments.iter().map(|a| a.filename.as_str()).collect::<Vec<_>>(), ["Ke hoach.pdf"]);
+        }
+
+        let QueryResult::Drafts { drafts } =
+            rig.runtime.block_on(rig.host.engine().query(Query::Drafts { account })).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(drafts.len(), 1, "expand never creates a duplicate draft");
+        assert_eq!(drafts[0].id, draft);
+
+        // Sending from the expanded draft preserves the 5-second undo window.
+        rig.app.on_compose_intent(ComposeIntent::Send { acknowledge: false });
+        assert!(rig.app.compose.is_none());
+        rig.until(|app| app.sending_drafts.is_empty());
+        let undo_toast = rig.app.toasts.iter().find(|t| matches!(t.undo, Some(UndoAction::Send(_)))).expect("5s undo toast");
+        assert_eq!(undo_toast.text, outbox::TOAST_SENT);
+        let stored = rig.stored(draft);
+        assert_eq!(stored.content.reply_to, vec![vietmail_core_types::EmailAddress::new("an.alt@vietsoft.vn")]);
+        assert_eq!(stored.content.attachments.len(), 1);
+    }
+
+    #[test]
+    fn inline_reply_prevents_stale_recipients_across_selection_and_account_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let acc_a = rig.account;
+        let msg1 = seed_reply_to_message(&rig, acc_a);
+        rig.until(|app| app.mailbox.is_some() && !app.records.is_empty());
+        let msg2 = rig.app.records.keys().copied().find(|id| *id != msg1).expect("another sample message");
+
+        // Seed a second account in the same store.
+        let (acc_b, _) = rig.host.seed().account("binh.tran@vietsoft.vn").unwrap();
+        let list_drafts = |rig: &Rig, account: AccountId| -> Vec<Draft> {
+            let QueryResult::Drafts { drafts } =
+                rig.runtime.block_on(rig.host.engine().query(Query::Drafts { account })).unwrap()
+            else {
+                panic!()
+            };
+            drafts
+        };
+
+        // Case A: Untouched inline reply on msg1 is silently discarded when selecting msg2.
+        rig.app.read(acc_a, vec![msg1]);
+        rig.until(|app| app.records.contains_key(&msg1));
+        rig.app.on_read_intent(msg1, ReadIntent::Reply { all: false });
+        rig.until(|app| app.compose.is_some());
+        rig.app.read(acc_a, vec![msg2]);
+        assert!(rig.app.compose.is_none(), "untouched inline reply dismissed immediately on selection change");
+        rig.until(|app| app.pending_discards == 0);
+        assert!(list_drafts(&rig, acc_a).is_empty(), "no orphan draft left behind");
+
+        // Case B: Edited inline reply on msg1 saves to Account A and never leaks when switching to Account B.
+        rig.app.read(acc_a, vec![msg1]);
+        rig.app.on_read_intent(msg1, ReadIntent::Reply { all: false });
+        rig.until(|app| app.compose.is_some());
+        let edited_draft = rig.compose().draft;
+        rig.compose().text = "Nội dung cần lưu của tài khoản A".into();
+        rig.compose().touch(Instant::now());
+        rig.app.select_account(acc_b);
+        assert_eq!(rig.app.account, Some(acc_b));
+        assert!(
+            rig.app.compose.as_ref().is_none_or(|c| c.closing && !rig.app.inline_target_valid(c.inline.unwrap())),
+            "old account's inline reply is never valid under Account B"
+        );
+        rig.until(|app| app.compose.is_none());
+        let saved = rig.stored(edited_draft);
+        assert!(saved.content.text.starts_with("Nội dung cần lưu của tài khoản A"));
+        assert!(list_drafts(&rig, acc_b).is_empty());
+
+        // Case C: Selection changes while CreateDraft is still in flight -> stale reply discarded silently.
+        rig.app.select_account(acc_a);
+        rig.until(|app| app.mailbox.is_some());
+        rig.app.read(acc_a, vec![msg1]);
+        rig.app.on_read_intent(msg1, ReadIntent::Reply { all: false });
+        assert!(rig.app.opening_draft);
+        assert_eq!(rig.app.pending_inline, Some(InlineTarget { account: acc_a, message: msg1, all: false }));
+        // Switch away to msg2 BEFORE the async CreateDraft reply arrives.
+        rig.app.read(acc_a, vec![msg2]);
+        assert_eq!(rig.app.pending_inline, None);
+        rig.until(|app| !app.opening_draft && app.pending_discards == 0);
+        assert!(rig.app.compose.is_none(), "stale in-flight inline reply must never open under msg2");
+        assert_eq!(list_drafts(&rig, acc_a).len(), 1, "only the previously saved edited_draft remains");
+    }
+
+    #[test]
+    fn reading_pane_renders_inline_reply_under_selected_message_without_floating_duplicate() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let account = rig.account;
+        let msg = seed_reply_to_message(&rig, account);
+        theme::install(&rig.ctx, false);
+
+        rig.until(|app| app.mailbox.is_some());
+        rig.app.read(account, vec![msg]);
+        rig.until(|app| app.records.contains_key(&msg) && app.views.contains_key(&msg));
+
+        let draw = |rig: &mut Rig, include_windows: bool| -> Vec<String> {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0))),
+                ..Default::default()
+            };
+            let mut out = rig.ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    rig.app.reading_pane(ui);
+                });
+                if include_windows {
+                    rig.app.windows(ui.ctx());
+                }
+            });
+            let texts = out
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect();
+            out.textures_delta.clear();
+            texts
+        };
+
+        // Before replying: reply strip offers Trả lời / Trả lời tất cả; no Mở rộng yet.
+        let before = draw(&mut rig, true);
+        assert!(before.iter().any(|t| t == "Trả lời"), "reply strip shows Trả lời: {before:?}");
+        assert!(!before.iter().any(|t| t == texts::compose::EXPAND));
+
+        // Open inline reply under msg: inline card renders with Mở rộng and Reply-To recipient,
+        // and windows() does NOT render a duplicate floating compose window.
+        rig.app.on_read_intent(msg, ReadIntent::Reply { all: false });
+        rig.until(|app| app.compose.is_some());
+        let after = draw(&mut rig, true);
+        assert!(after.iter().any(|t| t == texts::compose::EXPAND), "inline card exposes Mở rộng: {after:?}");
+        assert!(after.iter().any(|t| t == "Support"), "inline card shows Reply-To recipient chip: {after:?}");
+        assert_eq!(
+            after.iter().filter(|t| t.as_str() == texts::compose::SEND).count(),
+            1,
+            "inline reply must not duplicate floating compose Send button: {after:?}"
+        );
+
+        // Expand into floating compose: reading pane returns to reply strip, windows() draws floating compose.
+        // Run two frames so the newly created floating `egui::Area` completes its sizing pass.
+        rig.app.on_compose_intent(ComposeIntent::Expand);
+        let _ = draw(&mut rig, true);
+        let expanded = draw(&mut rig, true);
+        assert!(!expanded.iter().any(|t| t == texts::compose::EXPAND));
+        assert_eq!(
+            expanded.iter().filter(|t| t.as_str() == texts::compose::SEND).count(),
+            1,
+            "floating compose renders exactly one Send button after expand: {expanded:?}"
+        );
     }
 }

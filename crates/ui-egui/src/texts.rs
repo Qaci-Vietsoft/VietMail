@@ -528,7 +528,11 @@ pub mod ai {
 
 /// The compose window: keeping the user's edits while a draft is saved, sent or replaced.
 pub mod compose {
-    pub const SAVED: &str = "Đã lưu bản nháp.";
+    pub const AUTOSAVING: &str = "Đang lưu…";
+    pub const AUTOSAVED: &str = "Đã lưu nháp";
+    pub const AUTOSAVE_FAILED: &str = "Chưa lưu được nháp";
+    pub const DISCARD: &str = "Hủy thư nháp";
+    pub const DISCARDED: &str = "Đã hủy thư nháp";
     pub const SAVING_BEFORE_CLOSE: &str = "Đang lưu bản nháp trước khi đóng…";
     pub const WAIT: &str = "Thư đang soạn đang được lưu hoặc gửi: chờ xong rồi mở thư khác.";
     pub const NOT_FOUND: &str = "Không tìm thấy bản nháp này trên máy (có thể đã soạn trên thiết bị khác).";

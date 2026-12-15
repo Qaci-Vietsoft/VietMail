@@ -11,15 +11,85 @@
 //! after the `-- ` separator when the message is built. Leaving it untouched lets the engine
 //! swap it for the new account's one when the sending account changes.
 
-use vietmail_core_types::{AccountId, DictationChunk, DictationTarget, DraftId, EmailAddress, ErrorCode, UtcTimestamp};
+use std::time::{Duration, Instant};
+
+use vietmail_core_types::{
+    AccountId, DictationChunk, DictationTarget, DraftId, EmailAddress, ErrorCode, MessageId, UtcTimestamp,
+};
 use vietmail_engine::{
     Draft, DraftAttachment, DraftContent, SecureProtocol, SecurityOptions, SignatureBlock, insert_dictation,
 };
 
 use crate::icons::{self, Icon};
-use crate::theme::Tone;
+use crate::theme::{Palette, Tone};
 use crate::widgets::{self, Kind};
 use crate::{rich, texts};
+
+/// Pause after the last edit before autosaving locally.
+pub const AUTOSAVE_IDLE: Duration = Duration::from_secs(2);
+/// Maximum continuous editing time before autosaving locally.
+pub const AUTOSAVE_MAX_WAIT: Duration = Duration::from_secs(10);
+
+/// Whether an autosave is due at `now`: the draft is dirty, no job is in flight, and either
+/// typing stopped for at least [`AUTOSAVE_IDLE`] or continuous edits lasted at least
+/// [`AUTOSAVE_MAX_WAIT`].
+#[must_use]
+pub fn autosave_due(
+    now: Instant,
+    first_dirty_at: Option<Instant>,
+    last_edit_at: Option<Instant>,
+    in_flight: bool,
+) -> bool {
+    if in_flight {
+        return false;
+    }
+    let (Some(first), Some(last)) = (first_dirty_at, last_edit_at) else {
+        return false;
+    };
+    now.saturating_duration_since(last) >= AUTOSAVE_IDLE || now.saturating_duration_since(first) >= AUTOSAVE_MAX_WAIT
+}
+
+/// Time remaining until [`autosave_due`] turns `true`, for `egui::Context::request_repaint_after`.
+#[must_use]
+pub fn autosave_wait(
+    now: Instant,
+    first_dirty_at: Option<Instant>,
+    last_edit_at: Option<Instant>,
+    in_flight: bool,
+) -> Option<Duration> {
+    if in_flight {
+        return None;
+    }
+    let (Some(first), Some(last)) = (first_dirty_at, last_edit_at) else {
+        return None;
+    };
+    let idle = AUTOSAVE_IDLE.saturating_sub(now.saturating_duration_since(last));
+    let max = AUTOSAVE_MAX_WAIT.saturating_sub(now.saturating_duration_since(first));
+    Some(idle.min(max))
+}
+
+/// What closing the compose window should do once pending work settles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseAction {
+    /// Fresh draft still identical to when opened: silently discard it.
+    Discard,
+    /// Unsaved edits present: save with sync kick before closing.
+    SaveAndClose,
+    /// Already stored (or reopened untouched): close immediately.
+    Close,
+}
+
+/// Pure decision for closing a draft window.
+#[must_use]
+pub const fn close_action(fresh: bool, untouched: bool, has_unsaved: bool) -> CloseAction {
+    if fresh && untouched {
+        CloseAction::Discard
+    } else if has_unsaved {
+        CloseAction::SaveAndClose
+    } else {
+        CloseAction::Close
+    }
+}
 
 /// What the user asked of the compose window this frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +154,7 @@ impl DictationSession {
             self.cursor = cursor;
             compose.caret = Some((self.target, cursor));
             self.preview = None;
+            compose.touch(Instant::now());
         } else {
             self.preview = Some(value);
         }
@@ -95,6 +166,8 @@ impl DictationSession {
 pub struct Compose {
     pub account: AccountId,
     pub draft: DraftId,
+    /// The draft's row in Thư nháp, if created locally.
+    pub(crate) message: Option<MessageId>,
     pub from: String,
     pub to: String,
     pub cc: String,
@@ -123,10 +196,28 @@ pub struct Compose {
     /// "Trả lời trực tiếp tới" (`Reply-To`), comma separated.
     pub reply_to: String,
     pub read_receipt: bool,
+    /// The content as the engine first gave it (includes auto signature and reply quote).
+    opened: DraftContent,
+    /// Whether this window created the draft (`new_draft`), rather than reopening an existing one.
+    pub(crate) fresh: bool,
     /// The content the engine last stored: anything else is unsaved work to keep.
     saved: DraftContent,
     /// The content a pending job is storing; it becomes `saved` when the job succeeds.
     pub(crate) saving: Option<DraftContent>,
+    /// A quiet local-only [`Command::AutosaveDraft`] is in flight (does not lock the UI).
+    pub(crate) autosaving: bool,
+    /// Last time the draft was persisted (autosave or explicit save).
+    pub(crate) saved_at: Option<Instant>,
+    /// Last background autosave failed with a non-`InvalidTransition` error.
+    pub(crate) autosave_error: bool,
+    /// An autosave stored changes locally without kicking sync; close/switch should kick.
+    pub(crate) needs_sync_kick: bool,
+    /// When the draft first became dirty since the last save attempt.
+    first_dirty_at: Option<Instant>,
+    /// When the user last edited a field.
+    last_edit_at: Option<Instant>,
+    /// A save-requiring intent pressed while `autosaving`; runs once `Tag::Autosaved` settles.
+    pub(crate) queued_intent: Option<ComposeIntent>,
     /// The user closed the window while work was pending: it closes once that work is done
     /// and the edits are stored.
     pub(crate) closing: bool,
@@ -139,10 +230,16 @@ pub struct Compose {
 impl Compose {
     #[must_use]
     pub fn from_draft(draft: &Draft) -> Self {
+        Self::from_draft_as(draft, false)
+    }
+
+    #[must_use]
+    pub fn from_draft_as(draft: &Draft, fresh: bool) -> Self {
         let c = &draft.content;
         let mut compose = Self {
             account: draft.account,
             draft: draft.id,
+            message: draft.message,
             from: draft.from.addr.clone(),
             to: join(&c.to),
             cc: join(&c.cc),
@@ -164,15 +261,32 @@ impl Compose {
             link_url: "https://".into(),
             security: c.security,
             send_at: String::new(),
+            opened: DraftContent::default(),
+            fresh,
             saved: DraftContent::default(),
             saving: None,
+            autosaving: false,
+            saved_at: None,
+            autosave_error: false,
+            needs_sync_kick: false,
+            first_dirty_at: None,
+            last_edit_at: None,
+            queued_intent: None,
             closing: false,
             uploads: 0,
             forwarded: draft.forwarded_message.is_some(),
         };
         // As shown: the fields round-trip the stored content, so an untouched window is clean.
-        compose.saved = compose.content();
+        let initial = compose.content();
+        compose.opened = initial.clone();
+        compose.saved = initial;
         compose
+    }
+
+    /// The fields still match what the engine gave when the window opened.
+    #[must_use]
+    pub fn is_untouched(&self) -> bool {
+        self.content() == self.opened
     }
 
     /// The fields differ from what the engine last stored.
@@ -181,19 +295,89 @@ impl Compose {
         self.content() != self.saved
     }
 
-    /// A save, send or file upload is still running: the window may not close or give way to
-    /// another draft yet.
+    /// A save, autosave, send or file upload is still running: the window may not close or give
+    /// way to another draft yet.
     #[must_use]
     pub fn pending(&self) -> bool {
-        self.busy || self.uploads > 0
+        self.busy || self.autosaving || self.uploads > 0
     }
 
-    /// The pending job stored `saving`.
+    /// Records an edit at `now` for the autosave debounce/max-wait timer.
+    pub(crate) fn touch(&mut self, now: Instant) {
+        if self.has_unsaved_changes() {
+            self.first_dirty_at.get_or_insert(now);
+            self.last_edit_at = Some(now);
+            self.autosave_error = false;
+        } else {
+            self.first_dirty_at = None;
+            self.last_edit_at = None;
+        }
+    }
+
+    pub(crate) fn clear_dirty_timers(&mut self) {
+        self.first_dirty_at = None;
+        self.last_edit_at = None;
+    }
+
+    #[must_use]
+    pub(crate) fn autosave_due(&self, now: Instant) -> bool {
+        autosave_due(now, self.first_dirty_at, self.last_edit_at, self.pending())
+    }
+
+    #[must_use]
+    pub(crate) fn autosave_wait(&self, now: Instant) -> Option<Duration> {
+        autosave_wait(now, self.first_dirty_at, self.last_edit_at, self.pending())
+    }
+
+    /// Marks an [`Command::AutosaveDraft`] job as in flight.
+    pub(crate) fn start_autosave(&mut self, content: DraftContent) {
+        self.saving = Some(content);
+        self.autosaving = true;
+        self.autosave_error = false;
+        self.first_dirty_at = None;
+        self.last_edit_at = None;
+    }
+
+    /// The background autosave succeeded.
+    pub(crate) fn autosave_stored(&mut self, now: Instant) {
+        if let Some(content) = self.saving.take() {
+            self.saved = content;
+        }
+        self.autosaving = false;
+        self.saved_at = Some(now);
+        self.autosave_error = false;
+        self.needs_sync_kick = true;
+        if self.has_unsaved_changes() {
+            self.first_dirty_at.get_or_insert(now);
+            self.last_edit_at.get_or_insert(now);
+        } else {
+            self.first_dirty_at = None;
+            self.last_edit_at = None;
+        }
+    }
+
+    /// The background autosave failed (`silent`: `InvalidTransition` when already in outbox).
+    pub(crate) fn autosave_failed(&mut self, silent: bool) {
+        self.saving = None;
+        self.autosaving = false;
+        self.autosave_error = !silent;
+        self.first_dirty_at = None;
+        self.last_edit_at = None;
+    }
+
+    /// The pending explicit save job stored `saving`.
     pub(crate) fn stored(&mut self) {
         if let Some(content) = self.saving.take() {
             self.saved = content;
         }
         self.busy = false;
+        self.saved_at = Some(Instant::now());
+        self.autosave_error = false;
+        self.needs_sync_kick = false;
+        if !self.has_unsaved_changes() {
+            self.first_dirty_at = None;
+            self.last_edit_at = None;
+        }
     }
 
     /// The pending job failed: the edits stay in the window, which stays open.
@@ -201,6 +385,7 @@ impl Compose {
         self.saving = None;
         self.busy = false;
         self.closing = false;
+        self.queued_intent = None;
     }
 
     /// The content to save: the fields edited here over what the engine gave.
@@ -242,31 +427,39 @@ impl Compose {
         self.rich = true;
     }
 
-    fn toolbar(&mut self, ui: &mut eframe::egui::Ui, intent: &mut Option<ComposeIntent>) {
+    fn toolbar(&mut self, ui: &mut eframe::egui::Ui, intent: &mut Option<ComposeIntent>) -> bool {
         use eframe::egui::{self, RichText};
+        let mut edited = false;
         ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut self.rich, "Định dạng").on_hover_text("Gửi kèm bản HTML có định dạng");
+            if ui.checkbox(&mut self.rich, "Định dạng").on_hover_text("Gửi kèm bản HTML có định dạng").changed() {
+                edited = true;
+            }
             if ui.button(RichText::new("B").strong()).on_hover_text("Đậm: **chữ**").clicked() {
                 self.wrap("**", "**");
+                edited = true;
             }
             if ui.button(RichText::new("I").italics()).on_hover_text("Nghiêng: *chữ*").clicked() {
                 self.wrap("*", "*");
+                edited = true;
             }
             if ui.button("• Danh sách").clicked() {
                 self.text.push_str("\n- ");
                 self.rich = true;
+                edited = true;
             }
             sticky_menu(ui, (icons::atom(Icon::Link, 16.0), "Liên kết"), |ui| {
                 let (_, enter) = popup_field(ui, egui::TextEdit::singleline(&mut self.link_url).desired_width(240.0));
                 if ui.button("Chèn liên kết cho chữ đã chọn").clicked() || enter {
                     let url = format!("]({})", self.link_url.trim());
                     self.wrap("[", &url);
+                    edited = true;
                     ui.close();
                 }
             });
             if ui.button((icons::atom(Icon::Table, 16.0), "Bảng")).clicked() {
                 self.text.push_str(rich::TABLE_TEMPLATE);
                 self.rich = true;
+                edited = true;
             }
             if ui.button((icons::atom(Icon::Image, 16.0), "Ảnh")).on_hover_text("Đính kèm ảnh").clicked() {
                 *intent = Some(ComposeIntent::AttachFiles { images: true });
@@ -277,6 +470,7 @@ impl Compose {
                     for e in rich::EMOJI {
                         if ui.button(e).clicked() {
                             self.text = rich::wrap(&self.text, self.selection.map(|(_, end)| (end, end)), e, "");
+                            edited = true;
                             ui.close();
                         }
                     }
@@ -287,27 +481,32 @@ impl Compose {
             }
             ui.separator();
             sticky_menu(ui, (icons::atom(Icon::Lock, 16.0), "Bảo mật"), |ui| {
-                ui.radio_value(&mut self.security.protocol, None, "Không");
-                ui.radio_value(&mut self.security.protocol, Some(SecureProtocol::Smime), "S/MIME");
-                ui.radio_value(&mut self.security.protocol, Some(SecureProtocol::OpenPgp), "OpenPGP");
+                edited |= ui.radio_value(&mut self.security.protocol, None, "Không").changed();
+                edited |= ui.radio_value(&mut self.security.protocol, Some(SecureProtocol::Smime), "S/MIME").changed();
+                edited |=
+                    ui.radio_value(&mut self.security.protocol, Some(SecureProtocol::OpenPgp), "OpenPGP").changed();
                 ui.add_enabled_ui(self.security.protocol.is_some(), |ui| {
-                    ui.checkbox(&mut self.security.sign, "Ký số");
-                    ui.checkbox(&mut self.security.encrypt, "Mã hóa");
+                    edited |= ui.checkbox(&mut self.security.sign, "Ký số").changed();
+                    edited |= ui.checkbox(&mut self.security.encrypt, "Mã hóa").changed();
                 });
             });
             sticky_menu(ui, (icons::atom(Icon::Sliders, 16.0), "Tuỳ chọn"), |ui| {
-                ui.checkbox(&mut self.read_receipt, "Yêu cầu xác nhận đã đọc")
-                    .on_hover_text("Người nhận được hỏi có gửi xác nhận hay không; nhiều người sẽ không gửi.");
+                edited |= ui
+                    .checkbox(&mut self.read_receipt, "Yêu cầu xác nhận đã đọc")
+                    .on_hover_text("Người nhận được hỏi có gửi xác nhận hay không; nhiều người sẽ không gửi.")
+                    .changed();
                 ui.label("Trả lời trực tiếp tới");
                 let field = egui::TextEdit::singleline(&mut self.reply_to)
                     .hint_text("trống: trả lời về địa chỉ gửi")
                     .desired_width(260.0);
-                let (_, enter) = popup_field(ui, field);
+                let (resp, enter) = popup_field(ui, field);
+                edited |= resp.changed();
                 if ui.button("Xong").clicked() || enter {
                     ui.close();
                 }
             });
         });
+        edited
     }
 
     /// Draws the window; returns what the user asked for. `accounts` are the accounts the draft
@@ -330,6 +529,8 @@ impl Compose {
     ) -> Option<ComposeIntent> {
         use eframe::egui::{self, RichText, TextEdit};
         let mut intent = None;
+        let mut edited = false;
+        let locked = self.busy || self.queued_intent.is_some();
         // Never larger than the window (960×720 and up).
         let screen = ctx.content_rect();
         let size = [(screen.width() - 48.0).clamp(360.0, 680.0), (screen.height() - 96.0).clamp(320.0, 560.0)];
@@ -352,15 +553,16 @@ impl Compose {
                         ui.spinner();
                     }
                 } else if ui
-                    .add_enabled(!self.busy, egui::Button::new((icons::atom(Icon::Mic, 16.0), "Đọc chính tả")))
+                    .add_enabled(!locked, egui::Button::new((icons::atom(Icon::Mic, 16.0), "Đọc chính tả")))
                     .clicked()
                 {
                     intent = Some(ComposeIntent::StartDictation);
                 }
             });
-            // Read-only while a save or send is running, so nothing typed meanwhile is lost
-            // when the window closes or the engine's copy replaces it.
-            if dictation.is_some() || self.busy {
+            // Read-only while an explicit save or send is running, so nothing typed meanwhile is
+            // lost when the window closes or the engine's copy replaces it. Background autosave
+            // never locks typing.
+            if dictation.is_some() || locked {
                 ui.disable();
             }
             egui::Grid::new("compose-fields").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
@@ -375,11 +577,13 @@ impl Compose {
                 ui.end_row();
                 for (label, value) in [("Đến", &mut self.to), ("Cc", &mut self.cc), ("Bcc", &mut self.bcc)] {
                     ui.label(label);
-                    ui.add(
-                        TextEdit::singleline(value)
-                            .hint_text("địa chỉ, cách nhau bằng dấu phẩy")
-                            .desired_width(f32::INFINITY),
-                    );
+                    edited |= ui
+                        .add(
+                            TextEdit::singleline(value)
+                                .hint_text("địa chỉ, cách nhau bằng dấu phẩy")
+                                .desired_width(f32::INFINITY),
+                        )
+                        .changed();
                     ui.end_row();
                 }
                 ui.label("Tiêu đề");
@@ -388,11 +592,13 @@ impl Compose {
                 let output = TextEdit::singleline(preview.as_mut().unwrap_or(&mut self.subject))
                     .desired_width(f32::INFINITY)
                     .show(ui);
-                if dictation.is_none()
-                    && output.response.has_focus()
-                    && let Some(range) = output.cursor_range
-                {
-                    self.caret = Some((DictationTarget::Subject, range.primary.index.0));
+                if dictation.is_none() {
+                    edited |= output.response.changed();
+                    if output.response.has_focus()
+                        && let Some(range) = output.cursor_range
+                    {
+                        self.caret = Some((DictationTarget::Subject, range.primary.index.0));
+                    }
                 }
                 ui.end_row();
             });
@@ -412,7 +618,7 @@ impl Compose {
                 });
             }
             ui.separator();
-            self.toolbar(ui, &mut intent);
+            edited |= self.toolbar(ui, &mut intent);
             ui.horizontal_wrapped(|ui| {
                 if ui.button((icons::atom(Icon::Paperclip, 16.0), "Đính kèm tệp")).clicked() {
                     intent = Some(ComposeIntent::AttachFiles { images: false });
@@ -433,6 +639,7 @@ impl Compose {
                 }
                 if let Some(i) = remove {
                     self.attachments.remove(i);
+                    edited = true;
                 }
                 if !self.attachments.is_empty()
                     && ui
@@ -460,13 +667,15 @@ impl Compose {
                     .desired_width(f32::INFINITY)
                     .desired_rows(14)
                     .show(ui);
-                if dictation.is_none()
-                    && output.response.has_focus()
-                    && let Some(range) = output.cursor_range
-                {
-                    let r = range.as_sorted_char_range();
-                    self.selection = Some((r.start.0, r.end.0));
-                    self.caret = Some((DictationTarget::Body, range.primary.index.0));
+                if dictation.is_none() {
+                    edited |= output.response.changed();
+                    if output.response.has_focus()
+                        && let Some(range) = output.cursor_range
+                    {
+                        let r = range.as_sorted_char_range();
+                        self.selection = Some((r.start.0, r.end.0));
+                        self.caret = Some((DictationTarget::Body, range.primary.index.0));
+                    }
                 }
             });
             ui.horizontal(|ui| {
@@ -477,12 +686,14 @@ impl Compose {
                         .small(),
                 );
             });
-            ui.add(
-                TextEdit::multiline(&mut self.signature)
-                    .hint_text("Chưa có chữ ký: đặt trong Cài đặt › Chữ ký")
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(2),
-            );
+            edited |= ui
+                .add(
+                    TextEdit::multiline(&mut self.signature)
+                        .hint_text("Chưa có chữ ký: đặt trong Cài đặt › Chữ ký")
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(2),
+                )
+                .changed();
             if let Some(reminder) = self.reminder.clone() {
                 widgets::banner(ui, Tone::Wait, Some(Icon::Paperclip), |ui| {
                     ui.label(RichText::new(reminder).strong());
@@ -501,7 +712,7 @@ impl Compose {
             }
             ui.separator();
             ui.horizontal_wrapped(|ui| {
-                ui.add_enabled_ui(!self.busy, |ui| {
+                ui.add_enabled_ui(!locked, |ui| {
                     if widgets::button(ui, Kind::Primary, Some(Icon::Send), "Gửi", 32.0).clicked() {
                         intent = Some(ComposeIntent::Send { acknowledge: false });
                     }
@@ -518,27 +729,34 @@ impl Compose {
                             ui.close();
                         }
                     });
-                    if ui.button("Lưu nháp").clicked() {
-                        intent = Some(ComposeIntent::Save);
-                    }
                     if ui.button("Lưu làm mẫu").clicked() {
                         intent = Some(ComposeIntent::SaveTemplate);
                     }
                     if ui.button("Kiểm tra lời chào").clicked() {
                         intent = Some(ComposeIntent::CheckSalutation);
                     }
-                    if ui.button("Hủy bản nháp").clicked() {
+                    if widgets::icon_button(ui, Icon::Trash, texts::compose::DISCARD, 32.0).clicked() {
                         intent = Some(ComposeIntent::Discard);
                     }
                 });
-                if self.pending() {
+                if locked || self.uploads > 0 {
                     ui.spinner();
                 }
                 if self.closing {
                     ui.label(RichText::new(texts::compose::SAVING_BEFORE_CLOSE).weak());
+                } else if self.autosaving {
+                    ui.label(RichText::new(texts::compose::AUTOSAVING).weak().small());
+                } else if self.autosave_error {
+                    let danger = Palette::get(ui).danger;
+                    ui.label(RichText::new(texts::compose::AUTOSAVE_FAILED).color(danger).small());
+                } else if self.saved_at.is_some() && !self.has_unsaved_changes() {
+                    ui.label(RichText::new(texts::compose::AUTOSAVED).weak().small());
                 }
             });
         });
+        if edited {
+            self.touch(Instant::now());
+        }
         intent
     }
 }
@@ -716,5 +934,95 @@ mod tests {
         assert_eq!(list[1].addr, "an@x.vn");
         assert_eq!(list[2].name.as_deref(), Some("Lê Minh"));
         assert_eq!(split(&join(&list)), list);
+    }
+
+    #[test]
+    fn autosave_due_waits_for_idle_or_max_continuous_typing_and_respects_guards() {
+        let t0 = Instant::now();
+        // Clean draft never fires.
+        assert!(!autosave_due(t0 + Duration::from_secs(30), None, None, false));
+        assert_eq!(autosave_wait(t0, None, None, false), None);
+
+        // Single edit: fires after 2s of idle, not before.
+        assert!(!autosave_due(t0 + Duration::from_millis(1_999), Some(t0), Some(t0), false));
+        assert_eq!(autosave_wait(t0 + Duration::from_millis(500), Some(t0), Some(t0), false), Some(Duration::from_millis(1_500)));
+        assert!(autosave_due(t0 + AUTOSAVE_IDLE, Some(t0), Some(t0), false));
+
+        // Continuous typing every 1s: still false at 9s, fires at 10s even though last edit was 1s ago.
+        let t9 = t0 + Duration::from_secs(9);
+        assert!(!autosave_due(t9, Some(t0), Some(t9 - Duration::from_secs(1)), false));
+        assert_eq!(
+            autosave_wait(t9, Some(t0), Some(t9 - Duration::from_secs(1)), false),
+            Some(Duration::from_secs(1))
+        );
+        let t10 = t0 + AUTOSAVE_MAX_WAIT;
+        assert!(autosave_due(t10, Some(t0), Some(t10 - Duration::from_secs(1)), false));
+
+        // In-flight job suppresses autosave and wait.
+        assert!(!autosave_due(t0 + Duration::from_secs(20), Some(t0), Some(t0), true));
+        assert_eq!(autosave_wait(t0 + Duration::from_secs(20), Some(t0), Some(t0), true), None);
+    }
+
+    #[test]
+    fn close_action_discards_only_untouched_fresh_drafts() {
+        // Fresh draft untouched (with auto signature and reply quote) -> Discard.
+        let mut reply = draft_with(Some(SignatureBlock { text: "An Nguyễn".into(), html: String::new() }));
+        reply.is_reply = true;
+        reply.content.to = vec![EmailAddress::new("binh.tran@vietsoft.vn")];
+        reply.content.subject = "Re: Kế hoạch".into();
+        reply.content.text = "\n\n> Nội dung gốc".into();
+
+        let mut c = Compose::from_draft_as(&reply, true);
+        assert!(c.is_untouched() && !c.has_unsaved_changes());
+        assert_eq!(close_action(c.fresh, c.is_untouched(), c.has_unsaved_changes()), CloseAction::Discard);
+
+        // Edit, autosave, then delete back to the original content -> still Discard.
+        let t0 = Instant::now();
+        c.text = "Chào chị,\n\n> Nội dung gốc".into();
+        c.touch(t0);
+        assert!(!c.is_untouched() && c.has_unsaved_changes());
+        assert_eq!(close_action(c.fresh, c.is_untouched(), c.has_unsaved_changes()), CloseAction::SaveAndClose);
+        let snap = c.content();
+        c.start_autosave(snap);
+        assert!(c.pending() && !c.busy && c.autosaving);
+        c.autosave_stored(t0 + AUTOSAVE_IDLE);
+        assert!(!c.has_unsaved_changes() && c.saved_at.is_some() && c.needs_sync_kick);
+        assert_eq!(close_action(c.fresh, c.is_untouched(), c.has_unsaved_changes()), CloseAction::Close);
+
+        c.text = "\n\n> Nội dung gốc".into();
+        assert!(c.is_untouched() && c.has_unsaved_changes());
+        assert_eq!(close_action(c.fresh, c.is_untouched(), c.has_unsaved_changes()), CloseAction::Discard);
+
+        // Reopened draft from Thư nháp (`fresh = false`) never discards when untouched.
+        let mut reopened = Compose::from_draft_as(&reply, false);
+        assert_eq!(close_action(reopened.fresh, reopened.is_untouched(), reopened.has_unsaved_changes()), CloseAction::Close);
+        reopened.subject = "Re: Kế hoạch cập nhật".into();
+        assert_eq!(
+            close_action(reopened.fresh, reopened.is_untouched(), reopened.has_unsaved_changes()),
+            CloseAction::SaveAndClose
+        );
+    }
+
+    #[test]
+    fn autosave_failure_sets_error_only_when_not_silent_and_keeps_edits() {
+        let mut c = Compose::from_draft_as(&draft_with(None), true);
+        let t0 = Instant::now();
+        c.text = "Đang soạn".into();
+        c.touch(t0);
+        let content = c.content();
+        c.start_autosave(content.clone());
+        c.autosave_failed(true);
+        assert!(!c.autosaving && !c.autosave_error && c.has_unsaved_changes());
+
+        c.touch(t0 + Duration::from_secs(1));
+        c.start_autosave(content);
+        c.autosave_failed(false);
+        assert!(!c.autosaving && c.autosave_error && c.has_unsaved_changes());
+        // No tight retry loop until the user edits again.
+        assert!(!c.autosave_due(t0 + Duration::from_secs(30)));
+        c.text.push('!');
+        c.touch(t0 + Duration::from_secs(31));
+        assert!(!c.autosave_error);
+        assert!(c.autosave_due(t0 + Duration::from_secs(33)));
     }
 }

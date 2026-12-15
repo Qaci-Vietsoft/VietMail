@@ -28,7 +28,7 @@ use vietmail_ports::{BrowserLauncher, Clock, MessageRecord, OutboxItem, Page, Re
 use crate::account_form::{self, AccountForm, AuthMethod, FormAction, NewRequest};
 use crate::ai::{ActiveProvider, AiAction, AiIntent, AiOutcome, AiPanel, AiRequest, AiStatus, PanelAction};
 use crate::bridge::{Bridge, Done, Update};
-use crate::compose::{Compose, ComposeIntent, content_type_for};
+use crate::compose::{CloseAction, Compose, ComposeIntent, close_action, content_type_for};
 use crate::icons::{self, Icon};
 use crate::outbox::{
     self, OutboxNotice, OutboxTracker, UNDO_SEND_SECONDS, UncertainAction, UncertainEffect, UncertainSendState,
@@ -84,8 +84,13 @@ pub enum Tag {
     Outbox(AccountId),
     Drafts(AccountId),
     Templates,
-    OpenDraft,
+    OpenDraft {
+        fresh: bool,
+    },
     Saved,
+    Autosaved {
+        draft: DraftId,
+    },
     Sent {
         account: AccountId,
         draft: DraftId,
@@ -95,7 +100,10 @@ pub enum Tag {
         item: OutboxItemId,
         toast: String,
     },
-    Discarded,
+    Discarded {
+        message: Option<MessageId>,
+        silent: bool,
+    },
     /// A picked file stored for the draft that was open when it was picked.
     Attached {
         filename: String,
@@ -235,6 +243,39 @@ enum UndoAction {
     Trash { account: AccountId, moves: Vec<TrashMove> },
     /// Messages archived: each returns to Hộp thư đến (`Command::UnarchiveMessage`).
     Archive { account: AccountId, messages: Vec<MessageId> },
+    /// A discarded draft kept in the engine during the 5-second undo window; `DiscardDraft` is
+    /// sent only when the toast expires or before the app closes.
+    DiscardDraft {
+        account: AccountId,
+        draft: DraftId,
+        message: Option<MessageId>,
+        content: Box<vietmail_engine::DraftContent>,
+    },
+}
+
+impl UndoAction {
+    /// The engine command to run when this toast expires without being undone.
+    fn expire(self) -> Option<Command> {
+        match self {
+            Self::DiscardDraft { account, draft, .. } => Some(Command::DiscardDraft { account, draft }),
+            Self::Send(_) | Self::Trash { .. } | Self::Archive { .. } => None,
+        }
+    }
+}
+
+/// Drops expired toasts at `now` and returns every expired [`UndoAction`] once.
+fn drain_expired_toasts(toasts: &mut Vec<Toast>, now: Instant) -> Vec<UndoAction> {
+    let mut expired = Vec::new();
+    let mut kept = Vec::with_capacity(toasts.len());
+    for toast in std::mem::take(toasts) {
+        if toast.until > now {
+            kept.push(toast);
+        } else if let Some(action) = toast.undo {
+            expired.push(action);
+        }
+    }
+    *toasts = kept;
+    expired
 }
 
 /// Paging state for loading older mail on scroll in one folder (`DateDesc`).
@@ -593,6 +634,10 @@ pub struct DesktopApp {
     compose: Option<Compose>,
     /// Drafts whose compose window closed immediately on Gửi while `Command::Send` commits.
     sending_drafts: HashMap<DraftId, Compose>,
+    /// Draft rows hidden from the list while their 5-second discard undo toast or discard job runs.
+    hidden_drafts: HashSet<MessageId>,
+    /// `Command::DiscardDraft` jobs currently in flight (`desktop_close` waits for them).
+    pending_discards: usize,
     opening_draft: bool,
     quit_after_save: bool,
     speech: speech::SpeechUi,
@@ -718,6 +763,8 @@ impl DesktopApp {
             alerts: Vec::new(),
             compose: None,
             sending_drafts: HashMap::new(),
+            hidden_drafts: HashSet::new(),
+            pending_discards: 0,
             opening_draft: false,
             quit_after_save: false,
             speech: speech::SpeechUi::default(),
@@ -1186,7 +1233,7 @@ impl DesktopApp {
             PanelAction::Close => self.ai_panel.dismiss(),
             // Only a draft, left for the user to edit and send.
             PanelAction::Draft { account, message, text } if self.account == Some(account) => {
-                self.open_draft(move |host| async move {
+                self.open_draft(false, move |host| async move {
                     host.engine()
                         .execute(Command::CreateSmartReplyDraft { account, message, text })
                         .await
@@ -1279,8 +1326,10 @@ impl DesktopApp {
                 },
             }
         }
+        let now = Instant::now();
+        self.tick_autosave(ctx, now);
+        self.expire_toasts(now);
         if self.is_first_syncing() {
-            let now = Instant::now();
             if progressive_due(self.last_progressive, now) {
                 self.last_progressive = now;
                 self.dirty_quiet = true;
@@ -1346,7 +1395,7 @@ impl DesktopApp {
 
     #[allow(clippy::too_many_lines)] // one arm per kind of answer
     fn on_done(&mut self, tag: Tag, done: Done) {
-        if matches!(tag, Tag::OpenDraft) {
+        if matches!(tag, Tag::OpenDraft { .. }) {
             self.opening_draft = false;
         }
         match (tag, done) {
@@ -1538,19 +1587,33 @@ impl DesktopApp {
                 self.uncertain_sends.update_subjects(account, &self.outbox, &self.draft_subjects);
             }
             (Tag::Templates, Done::Query(QueryResult::StudentTemplates { templates })) => self.templates = templates,
-            (Tag::OpenDraft, Done::Command(CommandResult::Draft { draft })) => self.show_draft(&draft),
-            (Tag::OpenDraft, Done::Query(QueryResult::Draft { draft: Some(draft) })) => self.show_draft(&draft),
-            (Tag::OpenDraft, Done::Query(QueryResult::Draft { draft: None })) => {
+            (Tag::OpenDraft { fresh }, Done::Command(CommandResult::Draft { draft })) => self.show_draft(&draft, fresh),
+            (Tag::OpenDraft { fresh }, Done::Query(QueryResult::Draft { draft: Some(draft) })) => {
+                self.show_draft(&draft, fresh);
+            }
+            (Tag::OpenDraft { .. }, Done::Query(QueryResult::Draft { draft: None })) => {
                 if let Some(c) = &mut self.compose {
                     c.failed();
                 }
                 self.toast(texts::compose::NOT_FOUND, true);
             }
-            (Tag::Saved, _) => {
+            (Tag::Saved, done) => {
                 if let Some(c) = &mut self.compose {
+                    if let Done::Command(CommandResult::Draft { draft }) = done {
+                        c.message = draft.message;
+                    }
                     c.stored();
                 }
-                self.toast(texts::compose::SAVED, false);
+                self.dirty = true;
+                self.compose_settled();
+            }
+            (Tag::Autosaved { draft }, done) => {
+                if let Some(c) = self.compose.as_mut().filter(|c| c.draft == draft) {
+                    if let Done::Command(CommandResult::Draft { draft: saved_draft }) = done {
+                        c.message = saved_draft.message;
+                    }
+                    c.autosave_stored(Instant::now());
+                }
                 self.dirty = true;
                 self.compose_settled();
             }
@@ -1578,14 +1641,16 @@ impl DesktopApp {
             }
             (Tag::Undone { account, draft }, _) => {
                 self.toast("Đã hoàn tác: thư trở lại bản nháp.", false);
-                self.open_draft(move |host| async move {
+                self.open_draft(false, move |host| async move {
                     host.engine().query(Query::Draft { account, draft }).await.map(Done::Query)
                 });
                 self.dirty = true;
             }
-            (Tag::Discarded, _) => {
-                self.compose = None;
-                self.toast("Đã hủy bản nháp.", false);
+            (Tag::Discarded { message, .. }, _) => {
+                self.pending_discards = self.pending_discards.saturating_sub(1);
+                if let Some(id) = message {
+                    self.hidden_drafts.remove(&id);
+                }
                 self.dirty = true;
             }
             (Tag::Settings, Done::Query(QueryResult::Rules { rules })) => {
@@ -1776,6 +1841,7 @@ impl DesktopApp {
                         c.uploads = c.uploads.saturating_sub(1);
                         let content_type = content_type_for(&filename).to_owned();
                         c.attachments.push(vietmail_engine::DraftAttachment { filename, content_type, blob });
+                        c.touch(Instant::now());
                     }
                     None => self.toast(texts::compose::attachment_dropped(&filename), true),
                 }
@@ -1837,7 +1903,7 @@ impl DesktopApp {
     }
 
     fn on_error(&mut self, tag: Tag, e: &ErrorCode) {
-        if matches!(tag, Tag::OpenDraft) {
+        if matches!(tag, Tag::OpenDraft { .. }) {
             self.opening_draft = false;
         }
         match tag {
@@ -1961,13 +2027,31 @@ impl DesktopApp {
                 }
             }
             Tag::DemoSeeded => self.toast(format!("Không tạo được hộp thư mẫu: {}", texts::error(e)), true),
+            Tag::Autosaved { draft } => {
+                if let Some(c) = self.compose.as_mut().filter(|c| c.draft == draft) {
+                    // Once the draft moved to the outbox, a late autosave fails with
+                    // InvalidTransition: ignore it silently.
+                    c.autosave_failed(matches!(e, ErrorCode::InvalidTransition { .. }));
+                }
+                self.compose_settled();
+            }
+            Tag::Discarded { message, silent } => {
+                self.pending_discards = self.pending_discards.saturating_sub(1);
+                if let Some(id) = message {
+                    self.hidden_drafts.remove(&id);
+                }
+                if !silent && !matches!(e, ErrorCode::NotFound { .. }) {
+                    self.error_toast(texts::error(e), e);
+                }
+                self.dirty = true;
+            }
             Tag::Saved
             | Tag::Salutation
             | Tag::Spelling
             | Tag::Scheduled
             | Tag::TemplateSaved
             | Tag::Reopened { .. }
-            | Tag::OpenDraft => {
+            | Tag::OpenDraft { .. } => {
                 if let Some(c) = &mut self.compose {
                     c.failed();
                 }
@@ -1988,7 +2072,7 @@ impl DesktopApp {
 
     fn new_draft(&mut self, kind: DraftKind) {
         if let Some(account) = self.account {
-            self.open_draft(move |host| async move {
+            self.open_draft(true, move |host| async move {
                 host.engine().execute(Command::CreateDraft { account, kind }).await.map(Done::Command)
             });
         }
@@ -1997,8 +2081,8 @@ impl DesktopApp {
     /// Opens another draft in the compose window (its answer comes as [`Tag::OpenDraft`]). The
     /// open draft gives way only after its edits are stored: they are saved in the same job,
     /// before `open` runs, and the window stays read-only until the answer. While the open draft
-    /// is still saving, sending or uploading a file, nothing else opens.
-    fn open_draft<F, Fut>(&mut self, open: F)
+    /// is still saving, autosaving, sending or uploading a file, nothing else opens.
+    fn open_draft<F, Fut>(&mut self, fresh: bool, open: F)
     where
         F: FnOnce(Arc<Host>) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<Done, ErrorCode>> + Send + 'static,
@@ -2007,6 +2091,7 @@ impl DesktopApp {
             self.toast(texts::compose::WAIT, true);
             return;
         }
+        let mut discard_after = None;
         let save = match &mut self.compose {
             Some(c) if c.pending() => {
                 self.toast(texts::compose::WAIT, true);
@@ -2014,25 +2099,46 @@ impl DesktopApp {
             }
             Some(c) => {
                 c.busy = true;
-                c.has_unsaved_changes().then(|| {
-                    let content = c.content();
-                    c.saving = Some(content.clone());
-                    (c.account, c.draft, content)
-                })
+                match close_action(c.fresh, c.is_untouched(), c.has_unsaved_changes()) {
+                    CloseAction::Discard => {
+                        discard_after = Some((c.account, c.draft));
+                        None
+                    }
+                    CloseAction::SaveAndClose => {
+                        let content = c.content();
+                        c.saving = Some(content.clone());
+                        Some((c.account, c.draft, content))
+                    }
+                    CloseAction::Close if c.needs_sync_kick => {
+                        let content = c.content();
+                        c.saving = Some(content.clone());
+                        Some((c.account, c.draft, content))
+                    }
+                    CloseAction::Close => None,
+                }
             }
             None => None,
         };
         self.opening_draft = true;
-        self.bridge.run(Tag::OpenDraft, move |host| async move {
+        self.bridge.run(Tag::OpenDraft { fresh }, move |host| async move {
             if let Some((account, draft, content)) = save {
                 host.engine().execute(Command::UpdateDraft { account, draft, content }).await?;
             }
-            open(host).await
+            let opened = open(Arc::clone(&host)).await?;
+            if let Some((account, draft)) = discard_after
+                && matches!(
+                    &opened,
+                    Done::Command(CommandResult::Draft { .. }) | Done::Query(QueryResult::Draft { draft: Some(_) })
+                )
+            {
+                let _ = host.engine().execute(Command::DiscardDraft { account, draft }).await;
+            }
+            Ok(opened)
         });
     }
 
     /// A draft the engine gave back for the compose window (new, undone or reopened).
-    fn show_draft(&mut self, draft: &vietmail_engine::Draft) {
+    fn show_draft(&mut self, draft: &vietmail_engine::Draft, fresh: bool) {
         if draft.outbox.is_some() {
             // Waiting to go out: editing it here would not change what is sent.
             if let Some(c) = &mut self.compose {
@@ -2041,14 +2147,14 @@ impl DesktopApp {
             self.toast(texts::compose::IN_OUTBOX, true);
             return;
         }
-        self.compose = Some(Compose::from_draft(draft));
+        self.compose = Some(Compose::from_draft_as(draft, fresh));
     }
 
     /// Opens the saved draft whose copy in Thư nháp is `message` (also after a restart: the
     /// draft is stored with the account, not kept by the window).
     fn edit_saved_draft(&mut self, message: MessageId) {
         let Some(account) = self.account else { return };
-        self.open_draft(move |host| async move {
+        self.open_draft(false, move |host| async move {
             let QueryResult::Drafts { drafts } = host.engine().query(Query::Drafts { account }).await? else {
                 return Ok(Done::Query(QueryResult::Draft { draft: None }));
             };
@@ -2057,34 +2163,166 @@ impl DesktopApp {
         });
     }
 
-    /// The user closed the compose window: unsaved edits are stored first, and pending work
-    /// (a save, a send, a file upload) finishes before it closes. A failure keeps it open.
+    /// Fires a quiet local-only `Command::AutosaveDraft` when the debounce/max-wait timer is due,
+    /// or schedules a repaint for when it will be.
+    fn tick_autosave(&mut self, ctx: &egui::Context, now: Instant) {
+        let Some(c) = &mut self.compose else { return };
+        if c.closing || c.busy || c.queued_intent.is_some() {
+            return;
+        }
+        if !c.has_unsaved_changes() {
+            c.clear_dirty_timers();
+            return;
+        }
+        if c.autosave_due(now) {
+            let (account, draft, content) = (c.account, c.draft, c.content());
+            c.start_autosave(content.clone());
+            self.command(Tag::Autosaved { draft }, Command::AutosaveDraft { account, draft, content });
+        } else if let Some(wait) = c.autosave_wait(now) {
+            ctx.request_repaint_after(wait);
+        }
+    }
+
+    /// Dispatches `Command::DiscardDraft` and tracks it so `desktop_close` waits before exiting.
+    fn send_discard(&mut self, message: Option<MessageId>, cmd: Command, silent: bool) {
+        if let Some(id) = message {
+            self.hidden_drafts.insert(id);
+            self.selected_rows.remove(&RowKey::Message(id));
+            self.remove_from_reader(id);
+        }
+        self.pending_discards = self.pending_discards.saturating_add(1);
+        self.command(Tag::Discarded { message, silent }, cmd);
+    }
+
+    /// Closes the compose window immediately without asking, hides its row, and starts the
+    /// 5-second undo window; `Command::DiscardDraft` is sent only on expiry or app exit.
+    fn discard_compose(&mut self) {
+        let Some(c) = self.compose.take() else { return };
+        let content = Box::new(c.content());
+        if let Some(id) = c.message {
+            self.hidden_drafts.insert(id);
+            self.selected_rows.remove(&RowKey::Message(id));
+            self.remove_from_reader(id);
+        }
+        self.toasts.push(Toast {
+            text: texts::compose::DISCARDED.to_owned(),
+            error: false,
+            until: Instant::now() + Duration::from_secs(u64::from(UNDO_SEND_SECONDS)),
+            undo: Some(UndoAction::DiscardDraft { account: c.account, draft: c.draft, message: c.message, content }),
+            sending: None,
+            detail: None,
+            show_detail: false,
+        });
+    }
+
+    /// Restores a draft whose discard toast is still active.
+    fn undo_discard_draft(&mut self, action: &UndoAction) {
+        let UndoAction::DiscardDraft { account, draft, message, content } = action else { return };
+        self.toasts.retain(|t| t.undo.as_ref() != Some(action));
+        if let Some(id) = *message {
+            self.hidden_drafts.remove(&id);
+        }
+        let account = *account;
+        let draft = *draft;
+        let content = (**content).clone();
+        self.open_draft(false, move |host| async move {
+            let engine = host.engine();
+            engine.execute(Command::UpdateDraft { account, draft, content }).await?;
+            engine.query(Query::Draft { account, draft }).await.map(Done::Query)
+        });
+    }
+
+    /// Runs expiry side effects for any toast whose deadline has passed.
+    fn expire_toasts(&mut self, now: Instant) {
+        for action in drain_expired_toasts(&mut self.toasts, now) {
+            self.expire_undo(action);
+        }
+    }
+
+    fn expire_undo(&mut self, action: UndoAction) {
+        let message = match &action {
+            UndoAction::DiscardDraft { message, .. } => *message,
+            _ => None,
+        };
+        if let Some(cmd) = action.expire() {
+            self.send_discard(message, cmd, false);
+        }
+    }
+
+    /// Flushes every pending delayed `DiscardDraft` toast immediately (used before app exit).
+    fn flush_pending_discards(&mut self) -> bool {
+        let mut flushed = Vec::new();
+        let mut kept = Vec::with_capacity(self.toasts.len());
+        for toast in std::mem::take(&mut self.toasts) {
+            if matches!(toast.undo, Some(UndoAction::DiscardDraft { .. })) {
+                if let Some(action) = toast.undo {
+                    flushed.push(action);
+                }
+            } else {
+                kept.push(toast);
+            }
+        }
+        self.toasts = kept;
+        let any = !flushed.is_empty();
+        for action in flushed {
+            self.expire_undo(action);
+        }
+        any
+    }
+
+    /// The user closed the compose window: pending work settles first; a fresh untouched draft is
+    /// discarded silently; unsaved edits (or unpushed autosaves) are saved with sync kick before
+    /// closing; otherwise it closes immediately. A failed save keeps it open.
     fn close_compose(&mut self) {
         let Some(c) = &mut self.compose else { return };
         if c.pending() {
             c.closing = true;
-        } else if c.has_unsaved_changes() {
-            c.closing = true;
-            self.on_compose_intent(ComposeIntent::Save);
-        } else {
-            self.compose = None;
+            c.queued_intent = None;
+            return;
+        }
+        match close_action(c.fresh, c.is_untouched(), c.has_unsaved_changes()) {
+            CloseAction::Discard => {
+                let (account, draft, message) = (c.account, c.draft, c.message);
+                self.compose = None;
+                self.send_discard(message, Command::DiscardDraft { account, draft }, true);
+            }
+            CloseAction::SaveAndClose => {
+                c.closing = true;
+                self.on_compose_intent(ComposeIntent::Save);
+            }
+            CloseAction::Close if c.needs_sync_kick => {
+                c.closing = true;
+                self.on_compose_intent(ComposeIntent::Save);
+            }
+            CloseAction::Close => {
+                self.compose = None;
+            }
         }
     }
 
-    /// Keep the desktop alive while the editor stores changes or an immediate-close send commits
-    /// to the outbox. A failed save clears `closing`, leaving the error and input on screen.
+    /// Keep the desktop alive while the editor stores or discards changes, pending delayed
+    /// discards flush, or an immediate-close send commits to the outbox. A failed save clears
+    /// `closing`, leaving the error and input on screen.
     fn desktop_close(&mut self, requested: bool) -> Option<egui::ViewportCommand> {
-        let compose_work = self.compose.as_ref().is_some_and(|c| c.pending() || c.has_unsaved_changes());
-        if requested && (compose_work || !self.sending_drafts.is_empty()) {
-            if compose_work {
-                self.close_compose();
+        let compose_work = self.compose.as_ref().is_some_and(|c| {
+            c.pending()
+                || c.needs_sync_kick
+                || close_action(c.fresh, c.is_untouched(), c.has_unsaved_changes()) != CloseAction::Close
+        });
+        if requested {
+            let flushed_discards = self.flush_pending_discards();
+            if compose_work || flushed_discards || self.pending_discards > 0 || !self.sending_drafts.is_empty() {
+                if self.compose.is_some() {
+                    self.close_compose();
+                }
+                self.quit_after_save = true;
+                return Some(egui::ViewportCommand::CancelClose);
             }
-            self.quit_after_save = true;
-            return Some(egui::ViewportCommand::CancelClose);
         }
         if self.quit_after_save
             && !self.compose.as_ref().is_some_and(|c| c.closing)
             && self.sending_drafts.is_empty()
+            && self.pending_discards == 0
         {
             self.quit_after_save = false;
             if self.compose.is_none() {
@@ -2094,10 +2332,16 @@ impl DesktopApp {
         None
     }
 
-    /// Pending compose work ended well: a window the user closed meanwhile closes now.
+    /// Pending compose work ended: close if requested, else run any intent queued during autosave.
     fn compose_settled(&mut self) {
-        if self.compose.as_ref().is_some_and(|c| c.closing && !c.pending()) {
+        let Some(c) = &mut self.compose else { return };
+        if c.pending() {
+            return;
+        }
+        if c.closing {
             self.close_compose();
+        } else if let Some(intent) = c.queued_intent.take() {
+            self.on_compose_intent(intent);
         }
     }
 
@@ -2322,14 +2566,36 @@ impl DesktopApp {
 
     fn on_compose_intent(&mut self, intent: ComposeIntent) {
         let Some(c) = &mut self.compose else { return };
+        if c.closing && intent != ComposeIntent::Save {
+            return;
+        }
         // One job at a time: a second click (or the reminder's "Vẫn gửi") while a save or send
         // runs would store or send twice; a file still uploading would be missing from it.
+        // Discard closes immediately unless a blocking job is already running.
         let blocked = match intent {
             ComposeIntent::PauseDictation | ComposeIntent::StopDictation => false,
-            ComposeIntent::AttachFiles { .. } => c.busy,
-            _ => c.pending(),
+            ComposeIntent::AttachFiles { .. } | ComposeIntent::Discard => c.busy || c.queued_intent.is_some(),
+            _ => c.busy || c.uploads > 0 || c.queued_intent.is_some(),
         };
         if blocked {
+            return;
+        }
+        // Avoid racing with an in-flight background autosave: queue save-requiring intents until
+        // `Tag::Autosaved` returns so the engine always receives the latest edits.
+        if c.autosaving
+            && matches!(
+                intent,
+                ComposeIntent::Save
+                    | ComposeIntent::Send { .. }
+                    | ComposeIntent::SendAt { .. }
+                    | ComposeIntent::SpellCheck
+                    | ComposeIntent::CheckSalutation
+                    | ComposeIntent::ConvertToLinks
+                    | ComposeIntent::ChangeFrom { .. }
+                    | ComposeIntent::SaveTemplate
+            )
+        {
+            c.queued_intent = Some(intent);
             return;
         }
         let (account, draft, content) = (c.account, c.draft, c.content());
@@ -2437,7 +2703,7 @@ impl DesktopApp {
                     engine.execute(Command::ChangeDraftFrom { account, draft, to_account: to }).await.map(Done::Command)
                 });
             }
-            ComposeIntent::Discard => self.command(Tag::Discarded, Command::DiscardDraft { account, draft }),
+            ComposeIntent::Discard => self.discard_compose(),
             ComposeIntent::AttachFiles { images } => {
                 let mut dialog =
                     rfd::FileDialog::new().set_title(if images { "Chọn ảnh" } else { "Chọn tệp đính kèm" });
@@ -2478,6 +2744,55 @@ impl DesktopApp {
                 .mailboxes
                 .iter()
                 .any(|m| m.record.role == Some(MailboxRole::Drafts) && record.mailboxes.contains(&m.record.id))
+    }
+
+    /// Whether the list is currently showing the account's Thư nháp folder.
+    fn in_drafts_folder(&self) -> bool {
+        self.hits.is_none()
+            && self.label.is_none()
+            && self
+                .mailboxes
+                .iter()
+                .any(|m| Some(m.record.id) == self.mailbox && m.record.role == Some(MailboxRole::Drafts))
+    }
+
+    /// Whether clicking a list row with `messages` should open the compose window directly
+    /// instead of the reading pane.
+    fn row_opens_compose(&self, messages: &[MessageId]) -> bool {
+        if messages.is_empty() {
+            return false;
+        }
+        self.in_drafts_folder()
+            || messages.iter().all(|id| self.records.get(id).is_some_and(|r| self.is_draft(r)))
+    }
+
+    /// Newest message in `messages` (by timestamp when loaded, else the last element).
+    fn latest_message(&self, messages: &[MessageId]) -> Option<MessageId> {
+        messages
+            .iter()
+            .copied()
+            .max_by_key(|id| self.records.get(id).map(|r| r.sent_at.unwrap_or(r.received_at)))
+            .or_else(|| messages.last().copied())
+    }
+
+    /// Handles clicking a conversation or message row in the list: drafts open straight into the
+    /// compose window; everything else opens in the reading pane.
+    fn open_list_row(
+        &mut self,
+        account: AccountId,
+        thread: Option<vietmail_core_types::ThreadId>,
+        messages: Vec<MessageId>,
+    ) {
+        let messages: Vec<MessageId> =
+            messages.into_iter().filter(|id| !self.hidden_drafts.contains(id)).collect();
+        if self.row_opens_compose(&messages) {
+            if let Some(latest) = self.latest_message(&messages) {
+                self.edit_saved_draft(latest);
+            }
+            return;
+        }
+        self.selected_thread = thread;
+        self.read(account, messages);
     }
 
     /// `child` is a shared mailbox mounted under `parent`.
@@ -3342,13 +3657,15 @@ impl DesktopApp {
         let scroll = egui::ScrollArea::vertical().id_salt(scroll_id).auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             if let Some(hits) = &self.hits {
+                let visible_hits: Vec<&MessageRecord> =
+                    hits.iter().filter(|m| !self.hidden_drafts.contains(&m.id)).collect();
                 egui::Frame::new().inner_margin(egui::Margin { left: 16, right: 12, top: 0, bottom: 8 }).show(
                     ui,
                     |ui| {
                         ui.label(
                             RichText::new(format!(
                                 "{} kết quả cho \u{201c}{}\u{201d}",
-                                hits.len(),
+                                visible_hits.len(),
                                 self.submitted_search
                             ))
                             .size(13.0)
@@ -3356,7 +3673,7 @@ impl DesktopApp {
                         );
                     },
                 );
-                for m in hits {
+                for m in visible_hits {
                     let s = MessageSummary::of(m);
                     let date = texts::short_date(s.at, now);
                     let key = RowKey::Message(m.id);
@@ -3422,7 +3739,12 @@ impl DesktopApp {
                 });
                 return;
             }
-            if self.threads.is_empty() {
+            let visible_threads: Vec<&ThreadView> = self
+                .threads
+                .iter()
+                .filter(|t| t.messages.is_empty() || t.messages.iter().any(|id| !self.hidden_drafts.contains(id)))
+                .collect();
+            if visible_threads.is_empty() {
                 ui.add_space(40.0);
                 ui.vertical_centered(|ui| {
                     if first_syncing && self.label.is_none() {
@@ -3437,7 +3759,7 @@ impl DesktopApp {
                     }
                 });
             } else if self.conversations {
-                for t in &self.threads {
+                for t in visible_threads {
                     let name = |a: &vietmail_core_types::EmailAddress| {
                         a.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| a.addr.clone())
                     };
@@ -3474,6 +3796,7 @@ impl DesktopApp {
                 }
             } else {
                 let mut flat_ids = flatten(&self.threads, &self.records, self.sort);
+                flat_ids.retain(|id| !self.hidden_drafts.contains(id));
                 if self.pinned_first {
                     flat_ids.sort_by_key(|id| {
                         !self.records.get(id).is_some_and(|r| r.keywords.iter().any(|k| k.as_str() == Keyword::PINNED))
@@ -3627,12 +3950,10 @@ impl DesktopApp {
                 self.apply_row_action(account, key, ids, unread, act);
             }
             if let Some((id, messages)) = open_thread {
-                self.selected_thread = Some(id);
-                self.read(account, messages);
+                self.open_list_row(account, Some(id), messages);
             }
             if let Some(id) = open_hit {
-                self.selected_thread = None;
-                self.read(account, vec![id]);
+                self.open_list_row(account, None, vec![id]);
             }
             if search_server {
                 let query = self.submitted_search.clone();
@@ -3696,8 +4017,9 @@ impl DesktopApp {
             }
         }
         ui.add_space(8.0);
+        let show_quick_reply = !self.is_draft(&latest);
         let width = ui.available_width();
-        let room = (ui.available_height() - 62.0).max(80.0);
+        let room = (ui.available_height() - if show_quick_reply { 62.0 } else { 8.0 }).max(80.0);
         let mut ai_action = None;
         egui::ScrollArea::vertical().max_height(room).auto_shrink([false, false]).show(ui, |ui| {
             // Long words (addresses, links) must wrap, never widen the pane past the window.
@@ -3718,8 +4040,10 @@ impl DesktopApp {
                 ui.add_space(20.0);
             }
         });
-        ui.add_space(8.0);
-        self.quick_reply_box(ui, &head);
+        if show_quick_reply {
+            ui.add_space(8.0);
+            self.quick_reply_box(ui, &head);
+        }
         if let Some(action) = ai_action {
             self.on_ai_panel(action);
         }
@@ -3778,7 +4102,7 @@ impl DesktopApp {
             } else {
                 self.toast("Đã mở bản nháp trả lời: đọc lại rồi bấm Gửi.", false);
                 let message = to.id;
-                self.open_draft(move |host| async move {
+                self.open_draft(false, move |host| async move {
                     host.engine()
                         .execute(Command::CreateSmartReplyDraft { account, message, text })
                         .await
@@ -4207,7 +4531,7 @@ impl DesktopApp {
 
     fn toasts(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
-        self.toasts.retain(|t| t.until > now);
+        self.expire_toasts(now);
         if self.toasts.is_empty() {
             return;
         }
@@ -4282,6 +4606,7 @@ impl DesktopApp {
             Some(UndoAction::Send(target)) => self.undo_send(target),
             Some(action @ UndoAction::Trash { .. }) => self.undo_trash(&action),
             Some(action @ UndoAction::Archive { .. }) => self.undo_archive(&action),
+            Some(action @ UndoAction::DiscardDraft { .. }) => self.undo_discard_draft(&action),
             None => {}
         }
     }
@@ -4409,10 +4734,15 @@ impl DesktopApp {
             let dictation = self.speech.dictation.as_ref().filter(|s| s.draft == compose.draft);
             let intent = compose.show_with_dictation(&ctx, &mut open, &senders, dictation);
             if !open {
-                // Closing keeps the draft in Thư nháp, edits included (saved first if needed).
+                // Closing discards untouched fresh drafts or stores edits with sync kick.
                 self.close_compose();
             } else if let Some(intent) = intent {
                 self.on_compose_intent(intent);
+            }
+            if let Some(c) = &self.compose
+                && let Some(wait) = c.autosave_wait(Instant::now())
+            {
+                ctx.request_repaint_after(wait);
             }
         }
         if let Some(form) = &mut self.account_form {
@@ -4717,12 +5047,15 @@ mod tests {
         rig.until(|app| app.compose.is_none());
         assert_filled(&rig.stored(draft).content);
 
-        // An untouched window closes at once and stores nothing new.
-        let clean = rig.new_draft();
-        let at = rig.stored(clean).updated_at;
+        // A reopened untouched window closes at once and stores nothing new.
+        let msg = rig.stored(draft).message.expect("a copy in Thư nháp");
+        let at = rig.stored(draft).updated_at;
+        rig.app.edit_saved_draft(msg);
+        rig.until(|app| app.compose.is_some());
         rig.app.close_compose();
         assert!(rig.app.compose.is_none());
-        assert_eq!(rig.stored(clean).updated_at, at);
+        assert_eq!(rig.app.pending_discards, 0);
+        assert_eq!(rig.stored(draft).updated_at, at);
     }
 
     #[test]
@@ -5733,5 +6066,252 @@ mod tests {
         rig.app.mailbox = Some(trash);
         rig.app.apply_row_action(account, RowKey::Message(target), vec![target], 0, widgets::RowAction::Delete);
         assert_eq!(rig.app.pending_purge, Some((account, vec![target])));
+    }
+
+    #[test]
+    fn undo_action_expiry_emits_discard_draft_once_and_undo_prevents_it() {
+        let now = Instant::now();
+        let account = AccountId::new();
+        let draft = DraftId::new();
+        let discard = UndoAction::DiscardDraft {
+            account,
+            draft,
+            message: Some(MessageId::new()),
+            content: Box::new(DraftContent::default()),
+        };
+        let send = UndoAction::Send(UndoTarget { account, item: OutboxItemId::new(), draft });
+        let make = |until: Instant, undo: UndoAction| Toast {
+            text: "t".into(),
+            error: false,
+            until,
+            undo: Some(undo),
+            sending: None,
+            detail: None,
+            show_detail: false,
+        };
+
+        // Before expiry: nothing fires.
+        let mut toasts = vec![make(now + Duration::from_secs(5), discard.clone()), make(now + Duration::from_secs(5), send)];
+        assert!(drain_expired_toasts(&mut toasts, now).is_empty());
+        assert_eq!(toasts.len(), 2);
+
+        // After expiry: DiscardDraft fires once; Send has no expire command.
+        let expired = drain_expired_toasts(&mut toasts, now + Duration::from_secs(6));
+        let cmds: Vec<Command> = expired.into_iter().filter_map(UndoAction::expire).collect();
+        assert_eq!(cmds, vec![Command::DiscardDraft { account, draft }]);
+        assert!(toasts.is_empty());
+        assert!(drain_expired_toasts(&mut toasts, now + Duration::from_secs(10)).is_empty());
+
+        // Undone before expiry: toast removed -> never fires DiscardDraft.
+        let mut toasts = vec![make(now + Duration::from_secs(5), discard.clone())];
+        toasts.retain(|t| t.undo.as_ref() != Some(&discard));
+        assert!(drain_expired_toasts(&mut toasts, now + Duration::from_secs(10)).is_empty());
+    }
+
+    #[test]
+    fn autosave_stores_content_without_manual_save_and_without_toast() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let draft = rig.new_draft();
+        rig.app.toasts.clear();
+
+        let c = rig.compose();
+        c.to = "binh.tran@vietsoft.vn".into();
+        c.subject = "Tự động lưu".into();
+        c.text = "Nội dung vừa gõ xong.".into();
+        c.touch(Instant::now().checked_sub(crate::compose::AUTOSAVE_IDLE).unwrap());
+
+        rig.until(|app| app.compose.as_ref().is_some_and(|c| c.saved_at.is_some() && !c.autosaving));
+        let c = rig.compose();
+        assert!(!c.busy && !c.has_unsaved_changes() && !c.autosave_error && c.needs_sync_kick);
+        assert!(rig.app.toasts.is_empty(), "autosave shows no toast: {:?}", rig.app.toasts.len());
+        let stored = rig.stored(draft);
+        assert_eq!(stored.content.subject, "Tự động lưu");
+        assert_eq!(stored.content.text, "Nội dung vừa gõ xong.");
+
+        // InvalidTransition (draft already in outbox) is ignored silently.
+        rig.compose().autosaving = true;
+        rig.app.on_error(
+            Tag::Autosaved { draft },
+            &ErrorCode::InvalidTransition { from: "outbox".into(), to: "draft".into() },
+        );
+        assert!(!rig.compose().autosaving && !rig.compose().autosave_error && rig.app.toasts.is_empty());
+
+        // Other errors show the inline footer flag without spamming a toast.
+        rig.compose().autosaving = true;
+        rig.app.on_error(Tag::Autosaved { draft }, &ErrorCode::NetworkUnavailable);
+        assert!(!rig.compose().autosaving && rig.compose().autosave_error && rig.app.toasts.is_empty());
+    }
+
+    #[test]
+    fn closing_a_fresh_untouched_draft_leaves_nothing_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let account = rig.account;
+        let list_drafts = |rig: &Rig| -> Vec<Draft> {
+            let QueryResult::Drafts { drafts } =
+                rig.runtime.block_on(rig.host.engine().query(Query::Drafts { account })).unwrap()
+            else {
+                panic!()
+            };
+            drafts
+        };
+        assert!(list_drafts(&rig).is_empty());
+
+        // Fresh blank draft closed immediately -> silently discarded, no toast, no stored draft.
+        rig.new_draft();
+        rig.app.toasts.clear();
+        rig.app.close_compose();
+        assert!(rig.app.compose.is_none());
+        rig.until(|app| app.pending_discards == 0);
+        assert!(list_drafts(&rig).is_empty());
+        assert!(rig.app.toasts.is_empty(), "silent discard shows no toast");
+
+        // Fresh reply draft (with prefilled recipient, subject and quote) closed untouched -> discarded too.
+        rig.until(|app| !app.records.is_empty());
+        let msg = *rig.app.records.keys().next().unwrap();
+        rig.app.new_draft(DraftKind::Reply { message: msg, all: false });
+        rig.until(|app| app.compose.is_some());
+        rig.app.close_compose();
+        assert!(rig.app.compose.is_none());
+        rig.until(|app| app.pending_discards == 0);
+        assert!(list_drafts(&rig).is_empty());
+    }
+
+    #[test]
+    fn sending_during_autosave_sends_the_latest_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let draft = rig.new_draft();
+
+        let c = rig.compose();
+        c.to = "binh.tran@vietsoft.vn".into();
+        c.subject = "Báo cáo".into();
+        c.text = "Nội dung cũ".into();
+        c.touch(Instant::now().checked_sub(crate::compose::AUTOSAVE_IDLE).unwrap());
+
+        // Kick off background autosave (do not drain yet so `autosaving` is true).
+        rig.app.tick_autosave(&rig.ctx, Instant::now());
+        assert!(rig.compose().autosaving);
+
+        // User edits further and presses Gửi while autosave is in flight.
+        rig.compose().text = "Nội dung mới nhất".into();
+        rig.app.on_compose_intent(ComposeIntent::Send { acknowledge: false });
+        assert!(
+            matches!(rig.compose().queued_intent, Some(ComposeIntent::Send { acknowledge: false })),
+            "send waits for the in-flight autosave"
+        );
+
+        // Once autosave settles, the queued Send runs with the newest body.
+        rig.until(|app| app.compose.is_none() && app.sending_drafts.is_empty());
+        assert!(rig.app.toasts.iter().any(|t| matches!(t.undo, Some(UndoAction::Send(_)))));
+        assert_eq!(rig.stored(draft).content.text, "Nội dung mới nhất");
+    }
+
+    #[test]
+    fn discard_with_undo_hides_row_and_restores_full_reply_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let account = rig.account;
+        rig.until(|app| !app.records.is_empty());
+        let original = *rig.app.records.keys().next().unwrap();
+
+        rig.app.new_draft(DraftKind::Reply { message: original, all: false });
+        rig.until(|app| app.compose.is_some());
+        let draft = rig.compose().draft;
+        let in_reply_to = rig.stored(draft).in_reply_to.clone();
+        assert!(in_reply_to.is_some(), "reply draft carries In-Reply-To");
+        let draft_msg = rig.compose().message.expect("draft message in Thư nháp");
+
+        rig.compose().text = "Em phản hồi kèm tài liệu.".into();
+        rig.app.attach(account, draft, "Tai lieu.pdf".into(), b"%PDF-1.4".to_vec());
+        rig.until(|app| app.compose.as_ref().is_some_and(|c| c.uploads == 0));
+
+        // Discard closes immediately, hides row, shows 5s undo toast, does NOT delete yet.
+        rig.app.on_compose_intent(ComposeIntent::Discard);
+        assert!(rig.app.compose.is_none());
+        assert!(rig.app.hidden_drafts.contains(&draft_msg));
+        let toast = rig.app.toasts.iter().find(|t| matches!(t.undo, Some(UndoAction::DiscardDraft { .. }))).expect("discard undo toast");
+        assert_eq!(toast.text, texts::compose::DISCARDED);
+        let undo = toast.undo.clone().unwrap();
+        assert_eq!(rig.stored(draft).id, draft, "engine still keeps draft during undo window");
+
+        // Hoàn tác unhides row and restores body, attachment and reply metadata.
+        rig.app.undo_discard_draft(&undo);
+        assert!(!rig.app.hidden_drafts.contains(&draft_msg));
+        rig.until(|app| app.compose.is_some());
+        let c = rig.compose();
+        assert_eq!(c.draft, draft);
+        assert!(!c.fresh, "restored draft is not treated as fresh");
+        assert_eq!(c.text, "Em phản hồi kèm tài liệu.");
+        assert_eq!(c.attachments.iter().map(|a| a.filename.as_str()).collect::<Vec<_>>(), ["Tai lieu.pdf"]);
+        assert_eq!(rig.stored(draft).in_reply_to, in_reply_to);
+    }
+
+    #[test]
+    fn discard_expiry_and_desktop_close_send_discard_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let account = rig.account;
+        let list_drafts = |rig: &Rig| -> Vec<Draft> {
+            let QueryResult::Drafts { drafts } =
+                rig.runtime.block_on(rig.host.engine().query(Query::Drafts { account })).unwrap()
+            else {
+                panic!()
+            };
+            drafts
+        };
+
+        // 1. Toast expiry dispatches DiscardDraft.
+        let first = rig.new_draft();
+        rig.compose().text = "Nháp bỏ đi".into();
+        rig.app.on_compose_intent(ComposeIntent::Discard);
+        assert!(list_drafts(&rig).iter().any(|d| d.id == first));
+        for t in &mut rig.app.toasts {
+            if matches!(t.undo, Some(UndoAction::DiscardDraft { .. })) {
+                t.until = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+            }
+        }
+        rig.until(|app| app.pending_discards == 0 && app.toasts.is_empty());
+        assert!(list_drafts(&rig).is_empty(), "expired discard removed the draft");
+        assert!(rig.app.hidden_drafts.is_empty());
+
+        // 2. Closing the desktop app while a discard toast is pending flushes DiscardDraft before exit.
+        let second = rig.new_draft();
+        rig.compose().text = "Nháp bỏ trước khi thoát".into();
+        rig.app.on_compose_intent(ComposeIntent::Discard);
+        assert!(list_drafts(&rig).iter().any(|d| d.id == second));
+        assert!(matches!(rig.app.desktop_close(true), Some(egui::ViewportCommand::CancelClose)));
+        rig.until(|app| app.pending_discards == 0);
+        assert!(matches!(rig.app.desktop_close(false), Some(egui::ViewportCommand::Close)));
+        assert!(list_drafts(&rig).is_empty(), "desktop_close flushed pending discard before exit");
+    }
+
+    #[test]
+    fn clicking_a_row_in_thu_nhap_opens_compose_without_opening_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let account = rig.account;
+
+        let draft = rig.new_draft();
+        rig.fill();
+        rig.app.close_compose();
+        rig.until(|app| app.compose.is_none());
+        let draft_msg = rig.stored(draft).message.expect("draft copy in Thư nháp");
+
+        rig.until(|app| app.mailboxes.iter().any(|m| m.record.role == Some(MailboxRole::Drafts)));
+        let drafts_mb =
+            rig.app.mailboxes.iter().find(|m| m.record.role == Some(MailboxRole::Drafts)).unwrap().record.id;
+        rig.app.select_mailbox(drafts_mb);
+        rig.until(|app| app.threads.iter().any(|t| t.messages.contains(&draft_msg)) && app.records.contains_key(&draft_msg));
+        let thread = rig.app.threads.iter().find(|t| t.messages.contains(&draft_msg)).unwrap().clone();
+
+        assert!(rig.app.open.is_empty());
+        assert!(rig.app.is_draft(rig.app.records.get(&draft_msg).unwrap()), "quick_reply_box is suppressed for drafts");
+        rig.app.open_list_row(account, Some(thread.id), thread.messages.clone());
+        rig.until(|app| app.compose.is_some());
+        assert!(rig.app.open.is_empty(), "clicking a draft does not open the reading pane");
+        assert_eq!(rig.compose().draft, draft);
+        assert_filled(&rig.compose().content());
     }
 }

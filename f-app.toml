@@ -3,22 +3,22 @@ name = "VietMail"
 version = "0.1.0"
 license = "Proprietary"
 privacy_policy = "https://vietsoft.vn/privacy/vietmail"
-summary = "Ứng dụng email bảo mật, ngoại tuyến và tích hợp hệ sinh thái VietSoft"
-description = "VietMail là ứng dụng email thuần Rust ưu tiên Windows, chạy ngoại tuyến, bảo vệ chống lừa đảo và tệp độc hại, hỗ trợ ký/mã hóa S/MIME (CA Việt Nam) và OpenPGP, nhận diện hóa đơn điện tử XML, tìm kiếm tiếng Việt không dấu, và kết nối trực tiếp với VietCalendar cùng bộ ứng dụng VietSoft."
+summary = "Ứng dụng email Windows thuần Rust, tập trung luồng Gmail cốt lõi, đọc ngoại tuyến và chống lừa đảo"
+description = "VietMail 0.1.0 là ứng dụng email desktop thuần Rust cho Windows, tập trung luồng Gmail cốt lõi (đăng nhập OAuth 2.0 PKCE, đồng bộ hai chiều, đọc và soạn ngoại tuyến, tự lưu nháp, hoàn tác gửi 5 giây, tìm kiếm tiếng Việt không dấu) cùng lớp bảo vệ chống lừa đảo và tệp đính kèm nguy hiểm. Các kết nối IMAP/SMTP, Stalwart JMAP, trợ lý AI tùy chọn, hóa đơn điện tử XML, S/MIME/OpenPGP và cầu nối VietCalendar/VietSoft có sẵn trong lõi nhưng phụ thuộc cấu hình hoặc môi trường đi kèm."
 category = "productivity"
 terminal = false
 website = "https://vietsoft.vn"
 features = [
-  "Trợ lý AI tùy chọn để tóm tắt, dịch và gợi ý trả lời sau khi xác nhận. Liên kết Gemini cần cấu hình Google Cloud. Hỗ trợ API key cho OpenAI, Claude và Gemini.",
-  "Đọc và soạn email ngoại tuyến với tìm kiếm tiếng Việt không dấu (kể cả trong PDF, DOCX, XLSX)",
-  "Bảo vệ chống phishing, giả mạo tên miền, chặn macro VBA, tệp nén mật khẩu và ảnh theo dõi",
-  "Đăng nhập Google/Gmail 1 chạm (OAuth 2.0 PKCE), IMAP/SMTP và Stalwart JMAP đa tài khoản",
-  "Ký và mã hóa đầu-cuối S/MIME (hỗ trợ Root CA Việt Nam) cùng OpenPGP chống EFAIL",
-  "Tích hợp hai chiều VietCalendar (.ics/RSVP, deep link) và mở tệp Office an toàn kèm Mark-of-the-Web",
-  "Nhận diện hóa đơn điện tử XML Việt Nam (Thông tư 78 / Nghị định 123) và xuất bảng kê CSV/JSON",
-  "Trợ năng giọng nói tiếng Việt (Dictate, Read Aloud) và giao diện chuẩn VietSoft Design System",
+  "Đăng nhập Gmail bằng OAuth 2.0 PKCE (cần Google Desktop OAuth từ bên phát hành) và hộp thư mẫu ngoại tuyến",
+  "Đọc, soạn, tự lưu bản nháp ngoại tuyến, hoàn tác gửi 5 giây và đồng bộ hai chiều với Gmail",
+  "Tìm kiếm tiếng Việt không dấu cục bộ, gồm nội dung tệp đính kèm TXT, PDF, DOCX và XLSX",
+  "Cảnh báo giả mạo tên miền, liên kết đáng ngờ, chặn tệp macro/nén mật khẩu và gắn Mark-of-the-Web",
+  "Tích hợp đăng nhập V-Launcher (F-Eco) và tự động chạy độc lập khi không có phiên launcher",
+  "Trợ lý AI tùy chọn (OpenAI, Claude, DeepSeek, Gemini) chỉ gửi văn bản sạch sau khi người dùng xác nhận",
+  "Xem tóm tắt hóa đơn điện tử XML (TT78/NĐ123) và kiểm tra chuỗi chứng thư nhúng (chưa xác minh XMLDSig)",
+  "Kèm công cụ dòng lệnh vietmail-cli và cổng vietmail-mcp chỉ đọc/tạo nháp, không tự gửi thư",
 ]
-release_notes = "Phiên bản 0.1.0: hoàn thiện ứng dụng VietMail Desktop trên VietSoft Design System (Sáng/Tối), đăng nhập Google 1 chạm OAuth PKCE, kết nối hai chiều VietCalendar, hóa đơn điện tử XML kèm xác thực chuỗi chứng thư, S/MIME & OpenPGP, OS Speech, CLI và cổng MCP."
+release_notes = "Phiên bản 0.1.0 (Windows x64): tập trung luồng Gmail cốt lõi trên desktop (đăng nhập OAuth 2.0 PKCE khi có cấu hình Google Desktop client, đồng bộ hai chiều, tự lưu nháp, hoàn tác gửi 5 giây, tìm kiếm tiếng Việt không dấu, chống lừa đảo và chặn tệp nguy hiểm), tích hợp V-Launcher (F-Eco), kèm vietmail-cli và vietmail-mcp. Các phần phụ thuộc môi trường ngoài (Stalwart JMAP, Outlook/Microsoft 365, CA Việt Nam/USB Token, Gpg4win, cầu nối VietCalendar/VietSoft, vs-proof-vi và liên kết Gemini OAuth) chưa nghiệm thu đầy đủ trên hạ tầng thật."
 
 [[platforms]]
 os = "windows"

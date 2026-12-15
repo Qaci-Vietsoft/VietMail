@@ -2,6 +2,18 @@
 
 Phân hệ **Email Core (Windows-first, pure Rust, UI-agnostic)** kết hợp mail server tự chủ **Stalwart**, thiết kế theo phương pháp Spec-Driven Development với [OpenSpec](https://openspec.dev/).
 
+## Giao diện VietMail
+
+![Hộp thư đến với danh sách thư, bộ lọc và cuộc hội thoại về kế hoạch Sprint 12](docs/screenshots/inbox.png)
+
+Ảnh chụp từ VietMail v0.1.0 trên Windows. Để khám phá giao diện với dữ liệu mẫu, chọn **Xem thử hộp thư mẫu** ở màn hình chào. Bạn có thể đọc và soạn thư ngoại tuyến mà chưa cần đăng nhập.
+
+| Màn hình chào | Thêm Gmail bằng mật khẩu ứng dụng |
+| --- | --- |
+| ![Chọn thêm Gmail, mở hộp thư mẫu hoặc kết nối tài khoản khác](docs/screenshots/welcome.png) | ![Hướng dẫn bật xác minh hai bước và tạo mật khẩu ứng dụng Google](docs/screenshots/gmail.png) |
+| **Soạn thư và đính kèm tệp** | **Xem lời mời họp ở giao diện tối** |
+| ![Cửa sổ soạn thư với thanh định dạng và nút đính kèm](docs/screenshots/compose.png) | ![Lời mời họp hiển thị thời gian, địa điểm và các lựa chọn phản hồi](docs/screenshots/meeting.png) |
+
 ## Cấu trúc Spec
 
 Toàn bộ đặc tả nằm trong thư mục `openspec/`:

@@ -16,7 +16,7 @@ path = "src/main.rs"
 default = ["wgpu"]
 wgpu = ["eframe/wgpu"]
 # Internal tester builds only: a double-clicked EXE opens
-# `%LOCALAPPDATA%\VietMail-Preview-20261214-R2` (never the main profile or the V-Launcher folder)
+# `%LOCALAPPDATA%\VietMail-Preview-20261215-R3` (never the main profile or the V-Launcher folder)
 # unless `--data-dir` is given, and refuses to start when there is no such folder to use.
 preview-profile = []
 

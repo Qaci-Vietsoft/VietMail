@@ -696,7 +696,7 @@ try {
         $hasPreviewMarker = $false
         $embeddedOAuthDetected = $false
         if ($spec.Name -eq 'vietmail-desktop.exe') {
-            $previewNeedles = @('VietMail Preview R2 (thử nghiệm)', 'VietMail-Preview-20261214-R2')
+            $previewNeedles = @('VietMail Preview R3 (thử nghiệm)', 'VietMail-Preview-20261215-R3')
             foreach ($needle in $previewNeedles) {
                 if (Test-ByteSequence -Haystack $pe.Bytes -Utf8Needle $needle) {
                     $hasPreviewMarker = $true

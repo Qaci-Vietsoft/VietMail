@@ -11,7 +11,7 @@
 //! The renderer can also be set with `VIETMAIL_RENDERER`.
 //!
 //! Built with the `preview-profile` feature (internal tester builds only), the default is instead
-//! `%LOCALAPPDATA%\VietMail-Preview-20261214-R2`, whatever `FECO_APP_DATA_DIR` says, so a
+//! `%LOCALAPPDATA%\VietMail-Preview-20261215-R3`, whatever `FECO_APP_DATA_DIR` says, so a
 //! double-clicked EXE never touches the main profile; an explicit `--data-dir` still wins. With
 //! no usable `%LOCALAPPDATA%` such a build refuses to start rather than guess a folder.
 //!
@@ -47,7 +47,7 @@ const PREVIEW_PROFILE: bool = cfg!(feature = "preview-profile");
 
 /// The tester profile under `%LOCALAPPDATA%`, apart from `VietMail` and the 14/12 Alpha's
 /// `VietMail-Preview-20261214`.
-const PREVIEW_DIR: &str = "VietMail-Preview-20261214-R2";
+const PREVIEW_DIR: &str = "VietMail-Preview-20261215-R3";
 
 /// Why VietMail could not start; each says what the user can do about it.
 #[derive(Debug)]
@@ -240,7 +240,7 @@ fn start() -> Result<(), StartupError> {
     let native = eframe::NativeOptions {
         renderer,
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title(if PREVIEW_PROFILE { "VietMail Preview R2 (thử nghiệm)" } else { "VietMail" })
+            .with_title(if PREVIEW_PROFILE { "VietMail Preview R3 (thử nghiệm)" } else { "VietMail" })
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([960.0, 640.0]),
         ..Default::default()
@@ -283,7 +283,7 @@ mod tests {
     #[test]
     fn a_tester_build_opens_its_own_profile_and_never_the_main_one() {
         let pick = |a: &[&str], local| pick_data_dir(flag(&args(a), "--data-dir"), true, local, main_profile);
-        let isolated = PathBuf::from(local().unwrap()).join("VietMail-Preview-20261214-R2");
+        let isolated = PathBuf::from(local().unwrap()).join("VietMail-Preview-20261215-R3");
         // Double-click: no arguments; the Launcher's folder is not looked at.
         assert_eq!(pick(&[], local()).unwrap(), isolated);
         assert_eq!(pick(&["--renderer", "glow"], local()).unwrap(), isolated);

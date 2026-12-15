@@ -93,7 +93,7 @@ thoại lỗi tiếng Việt kèm cách xử lý, ví dụ thử bộ vẽ còn 
 
 Bản Preview nội bộ cho tester dựng với tính năng `preview-profile`:
 `cargo build -p vietmail-ui-egui --bin vietmail-desktop --release --locked --features preview-profile`.
-Bấm đúp EXE này sẽ mở hồ sơ riêng `%LOCALAPPDATA%\VietMail-Preview-20261214-R2`, bỏ qua `FECO_APP_DATA_DIR`
+Bấm đúp EXE này sẽ mở hồ sơ riêng `%LOCALAPPDATA%\VietMail-Preview-20261215-R3`, bỏ qua `FECO_APP_DATA_DIR`
 và không chạm vào `%LOCALAPPDATA%\VietMail`. `--data-dir` (khác rỗng) vẫn được ưu tiên. Nếu không
 có `%LOCALAPPDATA%` hợp lệ, app báo lỗi và không mở. Bản dựng thường và bản chạy qua V-Launcher
 giữ nguyên hành vi. Không dùng tính năng này cho bản phát hành.

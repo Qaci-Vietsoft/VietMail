@@ -63,7 +63,7 @@ Thao tác trên thư được ghi cục bộ trước và đưa vào hàng đợ
 | Xác nhận đã đọc | `send_read_receipt {message}`, `decline_read_receipt {message}` | `outbox` / `done` |
 | Trả lời tự động | `set_auto_reply {reply: AutoReply}` (script Sieve `vacation` riêng `vietmail-vacation`, được `include` cùng bộ lọc) | `done` |
 | Chuyển tiếp ra ngoài | `confirm_forwarding {target}`, `disable_forwarding {target}` | `done` |
-| Soạn | `put_attachment`, `create_draft`, `create_agent_draft`, `update_draft`, `change_draft_from`, `discard_draft`, `set_signatures`, `save_template`, `convert_attachments_to_links` | `attachment` / `draft` / `signatures_saved` |
+| Soạn | `put_attachment`, `create_draft`, `create_agent_draft`, `update_draft`, `autosave_draft` (lưu cục bộ và xếp hàng tải lên, không đánh thức đồng bộ ngay), `change_draft_from`, `discard_draft`, `set_signatures`, `save_template`, `convert_attachments_to_links` | `attachment` / `draft` / `signatures_saved` |
 | Gửi | `send {schedule, acknowledge_no_attachment}`, `undo_send`, `cancel_scheduled`, `retry_send`, `resolve_review`, `process_outbox` | `outbox` / `draft` / `done` |
 | Bảo mật | `import_pkcs12`, `set_smime_identity {account, handle}`, `set_pgp_identity`, `import_public_key`, `confirm_key_fingerprint`, `allow_remote_images`, `set_security_policy` | `certificate` / `keys` / `done` |
 | Lịch họp | `respond_to_invitation {response: accepted\|tentative\|declined}`, `remove_cancelled_event` | `invitation_answered {item, calendar: synced\|failed\|missing}` / `done` |

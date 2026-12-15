@@ -119,6 +119,9 @@ pub enum Command {
     /// [`Draft::created_by_agent`] until it is sent, so the user reviews it and sends it by hand.
     CreateAgentDraft { account: AccountId, kind: DraftKind },
     UpdateDraft { account: AccountId, draft: DraftId, content: DraftContent },
+    /// Saves draft edits locally and queues the server upload without waking background sync
+    /// (batched with the next sync pass).
+    AutosaveDraft { account: AccountId, draft: DraftId, content: DraftContent },
     /// Moves the draft to another sending account (the signature follows unless edited).
     ChangeDraftFrom { account: AccountId, draft: DraftId, to_account: AccountId },
     DiscardDraft { account: AccountId, draft: DraftId },

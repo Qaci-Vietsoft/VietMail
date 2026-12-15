@@ -174,6 +174,7 @@ impl Core {
             Command::CreateDraft { account, kind } => self.cmd_create_draft(account, kind, false).await,
             Command::CreateAgentDraft { account, kind } => self.cmd_create_draft(account, kind, true).await,
             Command::UpdateDraft { account, draft, content } => self.cmd_update_draft(account, draft, content),
+            Command::AutosaveDraft { account, draft, content } => self.update_draft(account, draft, content, false),
             Command::ChangeDraftFrom { account, draft, to_account } => self.cmd_change_from(account, draft, to_account).await,
             Command::DiscardDraft { account, draft } => self.cmd_discard_draft(account, draft),
             Command::SetSignatures { account, signatures } => self.cmd_set_signatures(account, signatures).await,

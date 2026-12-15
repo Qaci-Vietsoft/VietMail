@@ -522,3 +522,176 @@ async fn transient_outbox_failures_auto_send_when_network_returns_without_touchi
     assert_eq!(draft(&h, a, uncertain).await.unwrap().outbox, None);
     assert_eq!(server.st().submitted.len(), submitted_after, "discard never sends");
 }
+
+async fn wait_for_wait_calls(server: &FakeServer, target: usize) {
+    while server.wait_calls.load(std::sync::atomic::Ordering::SeqCst) < target {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn autosave_draft_stores_locally_without_kicking_and_coalesces_uploads() {
+    let h = Harness::background();
+    h.engine.start().await.unwrap();
+    let server = FakeServer::new(Flavor::Imap, "me@company.example");
+    let a = h.add("me@company.example", Flavor::Imap.provider(), &server).await;
+    tokio::time::timeout(Duration::from_secs(10), wait_for_wait_calls(&server, 1))
+        .await
+        .expect("initial background sync");
+
+    let d = create(&h, a, DraftKind::New).await;
+    for i in 1..=5 {
+        let content = DraftContent {
+            to: vec![EmailAddress::new("partner@other.example")],
+            subject: format!("Bản nháp {i}"),
+            text: format!("autosave-revision-{i}"),
+            ..DraftContent::default()
+        };
+        h.exec(Command::AutosaveDraft { account: a, draft: d.id, content }).await;
+    }
+
+    // Give the background loop plenty of time to react if anything kicked it (well below the 5 s push timeout).
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let stored = draft(&h, a, d.id).await.unwrap();
+    assert_eq!(stored.content.subject, "Bản nháp 5");
+    assert_eq!(stored.content.text, "autosave-revision-5");
+    assert_eq!(h.pending(a), 1, "repeated autosaves coalesce into one pending upload");
+    assert_eq!(server.wait_calls.load(std::sync::atomic::Ordering::SeqCst), 1, "no sync pass triggered by create or autosave");
+    assert!(server.st().applied.is_empty(), "nothing pushed before the next sync pass");
+    assert!(server.msgs_in("Drafts").is_empty());
+
+    // Next sync pushes a single draft containing the latest content.
+    h.sync(a).await;
+    assert_eq!(h.pending(a), 0);
+    assert_eq!(server.st().applied.len(), 1, "exactly one UpsertDraft sent to the server");
+    let texts = server.texts_in("Drafts");
+    assert_eq!(texts.len(), 1);
+    assert!(texts[0].contains("autosave-revision-5"));
+    assert!(!texts[0].contains("autosave-revision-1"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fresh_draft_discarded_before_sync_never_reaches_the_server() {
+    let h = Harness::background();
+    h.engine.start().await.unwrap();
+    let server = FakeServer::new(Flavor::Imap, "me@company.example");
+    let a = h.add("me@company.example", Flavor::Imap.provider(), &server).await;
+    tokio::time::timeout(Duration::from_secs(10), wait_for_wait_calls(&server, 1))
+        .await
+        .expect("initial background sync");
+
+    let d = create(&h, a, DraftKind::New).await;
+    let content = DraftContent { subject: "Mở rồi đóng".into(), text: "chưa kịp đồng bộ".into(), ..DraftContent::default() };
+    h.exec(Command::AutosaveDraft { account: a, draft: d.id, content }).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(h.pending(a), 1);
+    assert!(server.st().applied.is_empty());
+
+    h.exec(Command::DiscardDraft { account: a, draft: d.id }).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(draft(&h, a, d.id).await.is_none());
+    assert!(h.messages(a, h.role(a, MailboxRole::Drafts)).is_empty());
+    assert_eq!(h.pending(a), 0, "queued upload cancelled locally");
+    assert_eq!(server.wait_calls.load(std::sync::atomic::Ordering::SeqCst), 1, "local-only discard needs no sync wake");
+    assert!(server.st().applied.is_empty());
+    assert!(server.msgs_in("Drafts").is_empty());
+
+    // Even after a full sync, the server never sees the discarded draft.
+    h.sync(a).await;
+    assert!(server.st().applied.is_empty());
+    assert!(server.msgs_in("Drafts").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn update_draft_and_create_agent_draft_still_kick_background_sync() {
+    let h = Harness::background();
+    h.engine.start().await.unwrap();
+    let server = FakeServer::new(Flavor::Imap, "me@company.example");
+    let a = h.add("me@company.example", Flavor::Imap.provider(), &server).await;
+    tokio::time::timeout(Duration::from_secs(10), wait_for_wait_calls(&server, 1))
+        .await
+        .expect("initial background sync");
+
+    let d = create(&h, a, DraftKind::New).await;
+    let content = DraftContent {
+        to: vec![EmailAddress::new("partner@other.example")],
+        subject: "Lưu tay".into(),
+        text: "explicit-update-draft".into(),
+        ..DraftContent::default()
+    };
+    h.exec(Command::UpdateDraft { account: a, draft: d.id, content }).await;
+    tokio::time::timeout(Duration::from_secs(3), wait_for_wait_calls(&server, 2))
+        .await
+        .expect("UpdateDraft kicks background sync well before the 5 s push timeout");
+    assert_eq!(h.pending(a), 0);
+    let texts = server.texts_in("Drafts");
+    assert_eq!(texts.len(), 1);
+    assert!(texts[0].contains("explicit-update-draft"));
+
+    // MCP / agent draft creation preserves its immediate kick.
+    let CommandResult::Draft { draft: agent } =
+        h.exec(Command::CreateAgentDraft { account: a, kind: DraftKind::New }).await
+    else {
+        panic!()
+    };
+    assert!(agent.created_by_agent);
+    tokio::time::timeout(Duration::from_secs(3), wait_for_wait_calls(&server, 3))
+        .await
+        .expect("CreateAgentDraft kicks background sync");
+    assert_eq!(h.pending(a), 0);
+    assert_eq!(server.msgs_in("Drafts").len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn draft_sync_preserves_newer_unpushed_autosave_without_gmail_duplicates() {
+    for (flavor, drafts_name) in [(Flavor::Imap, "Drafts"), (Flavor::Gmail, "[Gmail]/Drafts")] {
+        let (h, server, a) = setup(flavor, "me@company.example").await;
+        let d = create(&h, a, DraftKind::New).await;
+        let v1 = DraftContent {
+            to: vec![EmailAddress::new("partner@other.example")],
+            subject: "Kế hoạch".into(),
+            text: "version-1".into(),
+            ..DraftContent::default()
+        };
+        h.exec(Command::UpdateDraft { account: a, draft: d.id, content: v1 }).await;
+        h.sync(a).await;
+        // Second sync ensures Gmail learns both the Drafts APPENDUID and the global id.
+        h.sync(a).await;
+        assert_eq!(server.msgs_in(drafts_name).len(), 1, "{flavor:?}");
+
+        for text in ["version-2", "version-3"] {
+            let content = DraftContent {
+                to: vec![EmailAddress::new("partner@other.example")],
+                subject: "Kế hoạch".into(),
+                text: text.into(),
+                ..DraftContent::default()
+            };
+            h.exec(Command::AutosaveDraft { account: a, draft: d.id, content }).await;
+        }
+        assert_eq!(h.pending(a), 1, "{flavor:?}");
+
+        // Sync pulls the older server copy first, then pushes the pending autosave:
+        // local newer content must survive and replace the single server draft cleanly.
+        h.sync(a).await;
+        assert_eq!(draft(&h, a, d.id).await.unwrap().content.text, "version-3", "{flavor:?}");
+        assert_eq!(h.pending(a), 0, "{flavor:?}");
+        let texts = server.texts_in(drafts_name);
+        assert_eq!(texts.len(), 1, "{flavor:?}: no duplicate drafts");
+        assert!(texts[0].contains("version-3"), "{flavor:?}");
+
+        h.sync(a).await;
+        assert_eq!(h.messages(a, h.role(a, MailboxRole::Drafts)).len(), 1, "{flavor:?}");
+        assert_eq!(server.msgs_in(drafts_name).len(), 1, "{flavor:?}");
+
+        // Once queued in outbox, AutosaveDraft is refused like UpdateDraft.
+        send(&h, a, d.id, SendSchedule::UndoWindow { seconds: 10 }).await;
+        let rejected = h
+            .try_exec(Command::AutosaveDraft {
+                account: a,
+                draft: d.id,
+                content: DraftContent { text: "late".into(), ..DraftContent::default() },
+            })
+            .await;
+        assert!(matches!(rejected, Err(vietmail_core_types::ErrorCode::InvalidTransition { .. })), "{flavor:?}");
+    }
+}

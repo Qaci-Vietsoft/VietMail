@@ -184,8 +184,13 @@ impl Core {
         self.build_draft(&sent)
     }
 
-    /// Persists a draft and its copy in `Drafts`, queuing the upload.
-    pub(crate) fn save_draft(&self, mut draft: Draft) -> Result<Draft, ErrorCode> {
+    /// Persists a draft and its copy in `Drafts`, queuing the upload and waking sync.
+    pub(crate) fn save_draft(&self, draft: Draft) -> Result<Draft, ErrorCode> {
+        self.save_draft_with_kick(draft, true)
+    }
+
+    /// Persists a draft and its copy in `Drafts`, queuing the upload; wakes sync only when `kick`.
+    fn save_draft_with_kick(&self, mut draft: Draft, kick: bool) -> Result<Draft, ErrorCode> {
         let account = draft.account;
         let drafts_box = self.mailbox_by_role(account, MailboxRole::Drafts)?;
         // A read-only share has no Drafts to write to: compose from one's own account instead.
@@ -224,7 +229,9 @@ impl Core {
         txn.extend(superseded);
         txn.push(enqueue(self, PendingOpKind::UpsertDraft { draft: draft.id, message: id }));
         self.commit(account, txn)?;
-        self.kick(account);
+        if kick {
+            self.kick(account);
+        }
         Ok(draft)
     }
 
@@ -380,11 +387,21 @@ impl Core {
         }
         content.signature = self.signature_for(account, draft.is_reply)?;
         draft.content = content;
-        let draft = self.save_draft(draft)?;
+        let draft = self.save_draft_with_kick(draft, by_agent)?;
         Ok(CommandResult::Draft { draft: Box::new(draft) })
     }
 
     pub(crate) fn cmd_update_draft(&self, account: AccountId, id: DraftId, content: DraftContent) -> Result<CommandResult, ErrorCode> {
+        self.update_draft(account, id, content, true)
+    }
+
+    pub(crate) fn update_draft(
+        &self,
+        account: AccountId,
+        id: DraftId,
+        content: DraftContent,
+        kick: bool,
+    ) -> Result<CommandResult, ErrorCode> {
         let mut draft = self.draft(account, id)?;
         if draft.outbox.is_some() {
             return Err(ErrorCode::InvalidTransition { from: "outbox".into(), to: "draft".into() });
@@ -393,7 +410,7 @@ impl Core {
             draft.signature_edited = true;
         }
         draft.content = content;
-        let draft = self.save_draft(draft)?;
+        let draft = self.save_draft_with_kick(draft, kick)?;
         Ok(CommandResult::Draft { draft: Box::new(draft) })
     }
 
@@ -439,8 +456,11 @@ impl Core {
             return Err(ErrorCode::InvalidTransition { from: "outbox".into(), to: "discarded".into() });
         }
         let txn = self.remove_draft_txn(&draft)?;
+        let queued = txn.iter().any(|m| matches!(m, StoreMutation::EnqueueOp { .. }));
         self.commit(account, txn)?;
-        self.kick(account);
+        if queued {
+            self.kick(account);
+        }
         Ok(CommandResult::Done)
     }
 

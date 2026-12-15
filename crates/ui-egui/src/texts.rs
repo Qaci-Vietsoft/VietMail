@@ -652,10 +652,7 @@ pub mod google {
     pub const RECONNECT: &str = "Đăng nhập lại với Google";
     pub const RECONNECT_HINT: &str = "Google cần bạn đăng nhập lại để tiếp tục đồng bộ. Thư và thư nháp vẫn giữ \
          nguyên.";
-    /// No Google client was shipped with this build: a packaging fault, never a set-up step for
-    /// the user.
-    pub const NOT_PACKAGED: &str = "Bản VietMail này thiếu cấu hình đăng nhập Google (lỗi đóng gói). Hãy báo bên \
-         phát hành VietMail; trong lúc chờ, bạn vẫn có thể xem thử hộp thư mẫu hoặc thêm tài khoản khác.";
+    pub const NOT_PACKAGED: &str = "Đăng nhập qua Google chưa khả dụng trên máy này. Khi thêm Gmail, hãy chọn mật khẩu ứng dụng.";
 
     /// "Hết hạn sau m:ss" for the browser wait.
     #[must_use]

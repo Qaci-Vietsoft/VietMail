@@ -140,6 +140,7 @@ pub enum WelcomeAction {
     Demo,
     /// Outlook, other IMAP/SMTP servers, VietSoft Mail: the add-account dialog.
     OtherAccount,
+    GmailPassword,
 }
 
 /// The first-run screen: VietMail holds no account yet. Nothing is created until the user picks
@@ -159,9 +160,28 @@ pub fn welcome(ui: &mut egui::Ui, google_ready: bool, state: &SignInState, now: 
                     ui.label(theme::bold("Chào mừng đến VietMail", 18.0).color(p.heading));
                 });
                 ui.add_space(6.0);
-                ui.label(RichText::new(google::WELCOME).color(p.fg));
+                ui.label(
+                    RichText::new(if google_ready {
+                        google::WELCOME
+                    } else {
+                        "Kết nối Gmail bằng mật khẩu ứng dụng của Google."
+                    })
+                    .color(p.fg),
+                );
                 ui.add_space(12.0);
-                action = google_button(ui, google_ready, state, now).or(action);
+                if google_ready {
+                    action = google_button(ui, state, now).or(action);
+                }
+                if state.waiting().is_none() {
+                    let (kind, label) = if google_ready {
+                        (Kind::Secondary, "Dùng mật khẩu ứng dụng Gmail")
+                    } else {
+                        (Kind::Primary, "Thêm tài khoản Gmail")
+                    };
+                    if widgets::button(ui, kind, Some(Icon::Plus), label, 36.0).clicked() {
+                        action = Some(WelcomeAction::GmailPassword);
+                    }
+                }
                 ui.add_space(12.0);
                 ui.separator();
                 ui.add_space(6.0);
@@ -189,14 +209,8 @@ pub fn welcome(ui: &mut egui::Ui, google_ready: bool, state: &SignInState, now: 
     action
 }
 
-/// The Google button with what goes with it: the wait (countdown, "Hủy"), the last error and
-/// "Thử lại", or the packaging error when the build carries no Google client.
-fn google_button(ui: &mut egui::Ui, google_ready: bool, state: &SignInState, now: Instant) -> Option<WelcomeAction> {
+fn google_button(ui: &mut egui::Ui, state: &SignInState, now: Instant) -> Option<WelcomeAction> {
     let mut action = None;
-    if !google_ready {
-        widgets::banner(ui, Tone::Bad, Some(Icon::Alert), |ui| ui.label(google::NOT_PACKAGED));
-        return None;
-    }
     if let Some(left) = state.seconds_left(now) {
         widgets::banner(ui, Tone::Info, Some(Icon::Globe), |ui| {
             ui.horizontal(|ui| {
@@ -353,7 +367,9 @@ mod tests {
         let wrong = ErrorCode::InvalidInput { field: InputField::Account };
         let text = error_text(&wrong, Some("an@gmail.com"));
         assert!(text.contains("an@gmail.com") && text.contains("không bị thay đổi"), "{text}");
-        assert!(error_text(&ErrorCode::InvalidInput { field: InputField::Server }, None).contains("đóng gói"));
+        let unavailable = error_text(&ErrorCode::InvalidInput { field: InputField::Server }, None);
+        assert!(unavailable.contains("mật khẩu ứng dụng"));
+        assert!(!unavailable.contains("đóng gói"));
         let denied = ErrorCode::OAuthFailed { reason: OAuthFailure::AccessDenied };
         assert!(error_text(&denied, None).contains("Thử lại"));
         let browser = ErrorCode::PlatformFailure { service: PlatformService::Browser };

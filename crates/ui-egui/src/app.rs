@@ -2520,6 +2520,12 @@ impl DesktopApp {
                 self.oauth_job = None;
                 if let Some(f) = &mut self.account_form {
                     let text = match (f.method(), e) {
+                        (AuthMethod::Password, ErrorCode::AuthRequired { .. }) if f.gmail_password() => {
+                            "Google từ chối đăng nhập. Kiểm tra địa chỉ Gmail và dùng mật khẩu ứng dụng mới do Google tạo.".to_owned()
+                        }
+                        (AuthMethod::Password, ErrorCode::NetworkUnavailable) if f.gmail_password() => {
+                            "Không kết nối được với Gmail. Kiểm tra kết nối mạng rồi thử lại.".to_owned()
+                        }
                         (AuthMethod::OAuth, ErrorCode::AuthRequired { .. }) => {
                             "Nhà cung cấp từ chối mã đăng nhập: kiểm tra Client ID / Client secret rồi thử lại."
                                 .to_owned()
@@ -5867,7 +5873,16 @@ impl eframe::App for DesktopApp {
                 Some(WelcomeAction::Google) => self.start_google(Purpose::Add),
                 Some(WelcomeAction::Cancel) => self.cancel_sign_in(None),
                 Some(WelcomeAction::Demo) => self.seed_demo(),
-                Some(WelcomeAction::OtherAccount) => self.open_account_form(),
+                Some(choice @ (WelcomeAction::OtherAccount | WelcomeAction::GmailPassword)) => {
+                    self.open_account_form();
+                    if let Some(form) = &mut self.account_form {
+                        form.show_password_form(if choice == WelcomeAction::GmailPassword {
+                            account_form::Preset::Gmail
+                        } else {
+                            account_form::Preset::Imap
+                        });
+                    }
+                }
                 None => {}
             }
         } else if self.accounts_loaded {
@@ -6135,6 +6150,11 @@ impl DesktopApp {
                 self.account_form = None;
             } else {
                 match action {
+                    Some(FormAction::OpenGoogleHelp(url)) => {
+                        if open_url(url).is_err() {
+                            form.error = Some(format!("Không mở được trình duyệt. Hãy truy cập {url}"));
+                        }
+                    }
                     Some(FormAction::Submit) => self.add_account(),
                     Some(FormAction::CancelSignIn) => self.cancel_sign_in(Some("Đã hủy đăng nhập qua trình duyệt.")),
                     Some(FormAction::GoogleSignIn) => self.start_google(Purpose::Add),

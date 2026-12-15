@@ -7,10 +7,7 @@
 //!   fill in their endpoints and scopes; Stalwart and other servers take them by hand. The
 //!   Client ID is the user's (or the organisation's) own desktop app registration.
 //!
-//! With Gmail chosen, a **Đăng nhập với Google** block sits above both: one click, the address
-//! and servers being found by the host. The Google desktop OAuth client ships with VietMail
-//! (environment, data directory, beside the executable or the build); a build without one shows
-//! a packaging error, never a set-up step (no JSON file, no Client ID) for the user.
+//! Gmail uses an app password when no Google desktop OAuth client is configured.
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -101,6 +98,7 @@ pub enum FormAction {
     CancelSignIn,
     /// "Đăng nhập với Google" (the configured Google client).
     GoogleSignIn,
+    OpenGoogleHelp(&'static str),
     /// "Nhập tệp Google OAuth JSON…": pick a `client_secret_….json`. No longer offered by the
     /// dialog (the Google client ships with VietMail); kept for embedders.
     ImportGoogleJson,
@@ -156,6 +154,7 @@ pub struct AccountForm {
     google_ready: bool,
     /// Expand manual/other-provider fields (collapsed by default when 1-click Google is ready).
     show_manual: bool,
+    advanced: bool,
     /// The browser sign-in is past the provider and the host is committing it: "Hủy" no longer
     /// applies (set by the window each frame).
     pub finishing: bool,
@@ -196,6 +195,7 @@ impl AccountForm {
             waiting_since: None,
             google_ready,
             show_manual: !google_ready,
+            advanced: false,
             finishing: false,
         };
         form.apply_preset();
@@ -245,6 +245,16 @@ impl AccountForm {
     pub fn set_preset(&mut self, preset: Preset) {
         self.preset = preset;
         self.apply_preset();
+    }
+
+    pub(crate) fn show_password_form(&mut self, preset: Preset) {
+        self.show_manual = true;
+        self.set_preset(preset);
+        self.set_method(AuthMethod::Password);
+    }
+
+    pub(crate) fn gmail_password(&self) -> bool {
+        self.preset == Preset::Gmail && self.method == AuthMethod::Password
     }
 
     pub fn set_method(&mut self, method: AuthMethod) {
@@ -346,11 +356,19 @@ impl AccountForm {
     /// # Errors
     /// A sentence for the user.
     pub fn account(&self) -> Result<NewAccount, String> {
-        if self.password.is_empty() {
-            return Err("Nhập mật khẩu (Gmail: mật khẩu ứng dụng 16 ký tự).".into());
+        let mut password = self.password.clone();
+        if self.gmail_password() {
+            password.retain(|c| !c.is_whitespace());
+            if password.chars().count() != 16 {
+                return Err(
+                    "Nhập mật khẩu ứng dụng gồm 16 ký tự do Google tạo. Không dùng mật khẩu tài khoản Google.".into()
+                );
+            }
+        } else if password.is_empty() {
+            return Err("Nhập mật khẩu.".into());
         }
         let (address, provider, server) = self.server()?;
-        Ok(NewAccount { address, provider, server, password: Zeroizing::new(self.password.as_str().to_owned()) })
+        Ok(NewAccount { address, provider, server, password })
     }
 
     /// The account to sign in with OAuth 2.0 (PKCE), or what is missing.
@@ -425,8 +443,6 @@ impl AccountForm {
         action
     }
 
-    /// The 1-click Google block: the sign-in button, or the packaging error when this build
-    /// carries no Google client (never a set-up step for the user).
     fn google_block(&self, ui: &mut eframe::egui::Ui) -> Option<FormAction> {
         use eframe::egui::RichText;
         let mut action = None;
@@ -440,70 +456,81 @@ impl AccountForm {
                     action = Some(FormAction::GoogleSignIn);
                 }
             });
-        } else {
-            widgets::banner(ui, Tone::Bad, Some(Icon::Alert), |ui| {
-                ui.label(RichText::new(google::NOT_PACKAGED).small());
-            });
         }
         action
     }
 
     fn fields(&mut self, ui: &mut eframe::egui::Ui) -> Option<FormAction> {
         use eframe::egui::{self, RichText, TextEdit};
-        let action = self.google_block(ui);
-        ui.add_space(8.0);
-        let toggle_label = if self.show_manual {
-            "Ẩn tùy chọn đăng nhập khác"
-        } else {
-            "Tùy chọn đăng nhập khác (Outlook, IMAP/SMTP, Stalwart, Mật khẩu)"
-        };
-        if widgets::button(
-            ui,
-            Kind::Secondary,
-            Some(if self.show_manual { Icon::ChevronDown } else { Icon::Settings }),
-            toggle_label,
-            28.0,
-        )
-        .clicked()
-        {
-            self.show_manual = !self.show_manual;
-        }
-        if !self.show_manual {
-            return action;
-        }
-        ui.add_space(4.0);
-        ui.separator();
-        ui.add_space(6.0);
-        ui.label(RichText::new(google::MANUAL).small().weak());
-        ui.add_space(4.0);
-        let mut method = self.method;
-        widgets::segmented(
-            ui,
-            &mut method,
-            &[(AuthMethod::Password, "Mật khẩu / Mật khẩu ứng dụng"), (AuthMethod::OAuth, "OAuth 2.0 (PKCE)")],
-        );
-        self.method = method;
-        ui.add_space(6.0);
-        let before = self.preset;
-        egui::ComboBox::from_label("Loại").selected_text(self.preset.label(self.method)).show_ui(ui, |ui| {
-            for p in Preset::ALL {
-                ui.selectable_value(&mut self.preset, p, p.label(self.method));
+        let mut action = self.google_block(ui);
+        if self.google_ready {
+            ui.add_space(8.0);
+            let label = if self.show_manual {
+                "Ẩn tùy chọn khác"
+            } else {
+                "Dùng mật khẩu ứng dụng hoặc tài khoản khác"
+            };
+            if widgets::button(ui, Kind::Secondary, Some(Icon::Settings), label, 28.0).clicked() {
+                self.show_manual = !self.show_manual;
             }
-        });
-        if before != self.preset {
-            self.apply_preset();
+            if !self.show_manual {
+                return action;
+            }
+            ui.separator();
+        }
+        if self.gmail_password() {
+            ui.checkbox(&mut self.advanced, "Nâng cao");
+        }
+        if !self.gmail_password() || self.advanced {
+            let mut method = self.method;
+            widgets::segmented(
+                ui,
+                &mut method,
+                &[(AuthMethod::Password, "Mật khẩu / Mật khẩu ứng dụng"), (AuthMethod::OAuth, "OAuth 2.0 (PKCE)")],
+            );
+            self.method = method;
+            ui.add_space(6.0);
+            let before = self.preset;
+            egui::ComboBox::from_label("Loại").selected_text(self.preset.label(self.method)).show_ui(ui, |ui| {
+                for p in Preset::ALL {
+                    ui.selectable_value(&mut self.preset, p, p.label(self.method));
+                }
+            });
+            if before != self.preset {
+                self.apply_preset();
+                self.password = Zeroizing::new(String::new());
+                self.user.clear();
+                self.error = None;
+                self.advanced = false;
+            }
+        }
+        let gmail = self.gmail_password();
+        if gmail {
+            ui.add_space(6.0);
+            for (label, url) in [
+                ("1. Bật xác minh hai bước", "https://myaccount.google.com/signinoptions/two-step-verification"),
+                ("2. Tạo mật khẩu ứng dụng", "https://myaccount.google.com/apppasswords"),
+            ] {
+                if widgets::button(ui, Kind::Secondary, Some(Icon::ExternalLink), label, 28.0).clicked() {
+                    action = Some(FormAction::OpenGoogleHelp(url));
+                }
+            }
+            ui.label("3. Nhập địa chỉ Gmail và dán mật khẩu ứng dụng 16 ký tự bên dưới.");
+            ui.label(RichText::new("Nếu không thấy mục tạo mật khẩu, tài khoản cơ quan hoặc trường học có thể bị quản trị viên giới hạn.").small().weak());
         }
         let field = (ui.available_width() - 130.0).clamp(180.0, 360.0);
         egui::Grid::new("account-fields").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
             ui.label("Email");
             ui.add(TextEdit::singleline(&mut self.address).hint_text("ban@gmail.com").desired_width(field));
             ui.end_row();
-            ui.label("Tên đăng nhập");
-            ui.add(TextEdit::singleline(&mut self.user).hint_text("mặc định là email").desired_width(field));
-            ui.end_row();
+            if !gmail || self.advanced {
+                ui.label("Tên đăng nhập");
+                ui.add(TextEdit::singleline(&mut self.user).hint_text("mặc định là email").desired_width(field));
+                ui.end_row();
+            }
             match self.method {
                 AuthMethod::Password => {
-                    ui.label("Mật khẩu");
+                    ui.label(if gmail { "Mật khẩu ứng dụng" } else { "Mật khẩu" });
                     ui.add(TextEdit::singleline(&mut *self.password).password(true).desired_width(field));
                     ui.end_row();
                 }
@@ -534,6 +561,9 @@ impl AccountForm {
                     }
                 }
             }
+            if gmail && !self.advanced {
+                return;
+            }
             if self.preset == Preset::Stalwart {
                 ui.label("JMAP URL");
                 ui.add(
@@ -560,9 +590,6 @@ impl AccountForm {
             }
         });
         let note = match (self.method, self.preset) {
-            (AuthMethod::Password, Preset::Gmail) => {
-                Some("Gmail: bật xác minh 2 bước rồi tạo mật khẩu ứng dụng tại myaccount.google.com/apppasswords.")
-            }
             (AuthMethod::Password, Preset::Outlook) => Some(
                 "Outlook.com / Microsoft 365 thường đã tắt đăng nhập bằng mật khẩu: chọn \"OAuth 2.0 (PKCE)\" ở trên.",
             ),
@@ -607,6 +634,7 @@ impl AccountForm {
         ui.horizontal_wrapped(|ui| {
             if self.show_manual {
                 let (icon, text) = match self.method {
+                    AuthMethod::Password if self.gmail_password() => (Icon::Plus, "Đăng nhập"),
                     AuthMethod::Password => (Icon::Plus, "Thêm tài khoản"),
                     AuthMethod::OAuth => (Icon::ExternalLink, "Đăng nhập qua trình duyệt"),
                 };
@@ -694,6 +722,23 @@ mod tests {
             form.auth_endpoint = bad.into();
             assert!(form.oauth_account().is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn gmail_password_accepts_grouped_input_and_preserves_other_providers() {
+        let mut form = AccountForm::new(false);
+        assert!(form.show_manual && form.gmail_password() && !form.advanced);
+        form.address = "user@gmail.com".into();
+        for input in ["abcd efgh ijkl mnop", "abcdefghijklmnop"] {
+            form.password = Zeroizing::new(input.into());
+            let account = form.account().unwrap();
+            assert!(account.password.as_str() == "abcdefghijklmnop");
+            assert!(form.password.as_str() == input);
+        }
+        form.password = Zeroizing::new("abc def".into());
+        assert!(form.account().err().unwrap().contains("16"));
+        form.set_preset(Preset::Outlook);
+        assert!(form.account().unwrap().password.as_str() == "abc def");
     }
 
     #[test]

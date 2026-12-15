@@ -5,6 +5,7 @@
 //! stored blob, the store and the search index only ever see the encrypted message. Private
 //! keys stay in the OS key store or `gpg-agent` behind `ports::KeyProvider`.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -12,7 +13,7 @@ use vietmail_core_types::{
     AccountId, EmailAddress, ErrorCode, MessageId, PlatformService, RecipientKeyProblem, SafeFileName, SignatureCoverage,
     SignatureReport, SignatureStatus, UnverifiableReason,
 };
-use vietmail_html_blocks::{MAX_HTML_BYTES, MessagePart, PartBody, RenderOptions, render_message};
+use vietmail_html_blocks::{InlineImage, MAX_HTML_BYTES, MessagePart, PartBody, RenderOptions, render_message};
 use vietmail_mime_codec::{ParseLimits, SecurePart, SignatureProtocol, join_entity, secure_parts, split_entity};
 use vietmail_openpgp::{KeyOrigin, OwnKey, PublicKeyring};
 use vietmail_ports::{CertChainVerifier, CertMetadata, KeyHandle, KeyInfo, KeyProvider, RevocationMode, StoreMutation};
@@ -97,6 +98,8 @@ struct Reading<'a> {
     problems: Vec<ErrorCode>,
     collected: Vec<CollectedCert>,
     attachments: Vec<SafeFileName>,
+    inline_images: BTreeMap<String, Arc<[u8]>>,
+    collect_images: bool,
     decrypted: bool,
 }
 
@@ -127,6 +130,17 @@ impl Reading<'_> {
             Ok(p) => p,
             Err(e) => return self.problems.push(e),
         };
+        if self.collect_images && parts.iter().any(|p| matches!(p, SecurePart::Text { html: true, .. }))
+            && let Ok(parsed) = vietmail_mime_codec::parse(entity, &ParseLimits::default())
+        {
+            for part in parsed.attachments {
+                if part.inline && let Some(cid) = part.content_id
+                    && vietmail_html_blocks::inline_image_state(&part.data) == vietmail_core_types::ImageState::Decoded
+                {
+                    self.inline_images.entry(cid).or_insert_with(|| part.data.into());
+                }
+            }
+        }
         // A signature covers what is displayed only when nothing is shown beside it.
         let whole = whole && parts.len() == 1;
         let coverage = if whole { SignatureCoverage::Whole } else { SignatureCoverage::Partial };
@@ -270,6 +284,12 @@ fn lower(a: &EmailAddress) -> String {
     a.addr.to_ascii_lowercase()
 }
 
+pub(crate) enum ReadMode {
+    Pane,
+    Print,
+    Query,
+}
+
 impl Core {
     fn identity(&self, account: AccountId) -> Result<Identity, ErrorCode> {
         Ok(self.setting(account, IDENTITY)?.unwrap_or_default())
@@ -288,7 +308,7 @@ impl Core {
             CommandResult::Body { raw } => raw,
             _ => return Err(ErrorCode::NotFound { entity: vietmail_core_types::EntityKind::Message }),
         };
-        Ok(CommandResult::Reading { view: Box::new(self.read_view(account, message, &raw, true)?) })
+        Ok(CommandResult::Reading { view: Box::new(self.read_view(account, message, &raw, ReadMode::Pane)?) })
     }
 
     /// Builds the reading view. A speech/reader query uses the cached body and does not learn keys.
@@ -297,9 +317,12 @@ impl Core {
         account: AccountId,
         message: MessageId,
         raw: &[u8],
-        learn_keys: bool,
+        mode: ReadMode,
     ) -> Result<MessageView, ErrorCode> {
         let record = self.message(account, message)?;
+        let learn_keys = !matches!(mode, ReadMode::Query);
+        let in_junk = self.is_junk(account, &record)?;
+        let pane = matches!(mode, ReadMode::Pane);
         let identity = self.identity(account)?;
         let mut keyring = self.keyring(account)?;
         let mut reading = Reading {
@@ -313,17 +336,17 @@ impl Core {
             problems: Vec::new(),
             collected: Vec::new(),
             attachments: Vec::new(),
+            inline_images: BTreeMap::new(),
+            collect_images: pane && !in_junk,
             decrypted: false,
         };
         // Private-key operations may wait for a PIN: off the async workers.
         self.blocking(|| reading.walk(raw, false, true, 0));
-        let Reading { parts, signatures, problems, collected, attachments, decrypted, .. } = reading;
+        let Reading { parts, signatures, problems, collected, attachments, decrypted, inline_images, .. } = reading;
 
-        let allowed: Vec<String> = self.setting(account, REMOTE_IMAGES)?.unwrap_or_default();
-        // In Junk, or reported as junk a moment ago: no image of any kind.
-        let in_junk = self.is_junk(account, &record)?;
+        let allowed: Vec<String> = if pane { Vec::new() } else { self.setting(account, REMOTE_IMAGES)?.unwrap_or_default() };
         let options = RenderOptions {
-            allow_remote_images: record.from.iter().any(|f| allowed.contains(&lower(f))),
+            allow_remote_images: pane || record.from.iter().any(|f| allowed.contains(&lower(f))),
             in_junk,
             has_decrypted_part: decrypted,
         };
@@ -346,7 +369,8 @@ impl Core {
                 decrypted: p.decrypted,
             })
             .collect();
-        let blocks = render_message(&shown, &[], &options)?;
+        let images: Vec<_> = inline_images.iter().map(|(content_id, bytes)| InlineImage { content_id, bytes }).collect();
+        let blocks = render_message(&shown, &images, &options)?;
         let Assessment { suspicious, warnings, auth_warnings, unsubscribe } = self.assess(account, &record, raw, &blocks)?;
         let invitation = self.invitation(account, &record, raw, suspicious)?;
         let read_receipt = if in_junk { None } else { self.read_receipt_request(account, &record, raw)? };
@@ -377,6 +401,7 @@ impl Core {
         }
         Ok(MessageView {
             blocks,
+            inline_images,
             attachments,
             signatures,
             decrypted,

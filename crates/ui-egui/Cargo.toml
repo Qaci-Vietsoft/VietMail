@@ -37,8 +37,10 @@ base64.workspace = true
 zeroize.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 
-[dev-dependencies]
 vietmail-net.workspace = true
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+
+[dev-dependencies]
 tempfile.workspace = true
 
 [lints]

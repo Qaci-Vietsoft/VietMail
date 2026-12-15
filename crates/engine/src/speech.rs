@@ -52,7 +52,7 @@ impl Core {
         let record = self.message(account, message)?;
         let body = record.body.ok_or(ErrorCode::NotFound { entity: EntityKind::Blob })?;
         let raw = self.read_blob(account, &body)?;
-        let view = self.read_view(account, message, &raw, false)?;
+        let view = self.read_view(account, message, &raw, crate::crypto::ReadMode::Query)?;
         Ok(ImmersiveReaderDocument {
             text: vietmail_html_blocks::blocks_plain_text(&view.blocks),
             config: Default::default(),

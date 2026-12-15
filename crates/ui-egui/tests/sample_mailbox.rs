@@ -1,5 +1,5 @@
 //! The sample mailbox, opened on the real engine and store, shows what the demo is meant to show:
-//! a conversation, search without accents, every sender / link warning, blocked remote images,
+//! a conversation, search without accents, every sender / link warning, remote image permission,
 //! the unsubscribe option, the blocked executable, Junk isolation, the two meeting invitations,
 //! the office files for the VietSoft Suite, the e-invoice card with its CSV export and the read
 //! receipt request.
@@ -98,16 +98,19 @@ async fn the_sample_mailbox_exercises_conversations_search_and_every_warning() {
     let internal = read(&host, account, by_subject("Báo cáo tài chính")).await;
     assert!(internal.warnings.is_empty(), "{:?}", internal.warnings);
 
-    // Newsletter: remote images blocked, unsubscribe offered.
+    // Ordinary newsletter: remote images allowed, unsubscribe offered.
     let news = read(&host, account, by_subject("Bản tin")).await;
     assert!(news.unsubscribe.is_some());
-    let blocked = serde_json::to_string(&news.blocks).unwrap();
-    assert!(blocked.contains("\"state\":\"blocked\""), "{blocked}");
+    let blocks = serde_json::to_string(&news.blocks).unwrap();
+    assert!(blocks.contains("\"state\":\"remote_allowed\""), "{blocks}");
 
-    // Junk: no unsubscribe button there.
+    // Junk: no unsubscribe button or remote image permission.
     let junk = folder(MailboxRole::Junk);
     let QueryResult::Messages { messages: spam } = engine.query(Query::Messages { account, mailbox: junk, page: PAGE }).await.unwrap() else { panic!() };
     let spam_view = read(&host, account, spam[0].id).await;
+    let spam_blocks = serde_json::to_string(&spam_view.blocks).unwrap();
+    assert!(spam_blocks.contains("\"state\":\"blocked\""), "{spam_blocks}");
+    assert!(!spam_blocks.contains("remote_allowed"));
     assert!(spam_view.unsubscribe.is_none());
 
     // Invitations: the colleague's is trusted, the stranger's waits; neither is on a calendar.

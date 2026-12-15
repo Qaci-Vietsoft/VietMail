@@ -3,8 +3,11 @@
 //! display blocks, and file cards (save, or open in a VietSoft Suite application).
 //!
 //! Only the engine's display tree is drawn (never the mail's HTML): text, links, lists, quotes,
-//! tables and image placeholders. No image is fetched or drawn yet: each is named in its place
-//! (showing real images is a separate step; Thư rác keeps them blocked in the engine).
+//! tables and approved raster images. Pending or unavailable images show alternative text.
+
+#[path = "reading_images.rs"]
+mod reading_images;
+use reading_images::Images;
 
 use eframe::egui::{self, Color32, RichText, Ui};
 use vietmail_core_types::{
@@ -591,8 +594,9 @@ pub fn message(
                     .text_styles
                     .insert(egui::TextStyle::Body, egui::FontId::proportional(theme::SIZE_READING));
                 ui.spacing_mut().item_spacing.y = 10.0;
+                let images = Images { message: summary.id, view, junk: summary.junk || context.in_junk };
                 for block in &view.blocks {
-                    if let Some(href) = draw_block(ui, block) {
+                    if let Some(href) = draw_block(ui, block, &images) {
                         ask(ReadIntent::OpenLink { href });
                     }
                 }
@@ -1066,7 +1070,7 @@ fn security_band(ui: &mut Ui, band: &SecurityBand, decrypted: bool) {
 }
 
 /// Draws a block; returns a link the user clicked.
-fn draw_block(ui: &mut Ui, block: &DisplayBlock) -> Option<String> {
+fn draw_block(ui: &mut Ui, block: &DisplayBlock, images: &Images<'_>) -> Option<String> {
     let mut clicked = None;
     match block {
         DisplayBlock::Paragraph { inlines } => clicked = inline_row(ui, inlines, None),
@@ -1084,7 +1088,7 @@ fn draw_block(ui: &mut Ui, block: &DisplayBlock) -> Option<String> {
                     ui.label(if *ordered { format!("{}.", i + 1) } else { "•".into() });
                     ui.vertical(|ui| {
                         for b in &item.blocks {
-                            clicked = clicked.take().or_else(|| draw_block(ui, b));
+                            clicked = clicked.take().or_else(|| draw_block(ui, b, images));
                         }
                     });
                 });
@@ -1097,7 +1101,7 @@ fn draw_block(ui: &mut Ui, block: &DisplayBlock) -> Option<String> {
                 egui::Frame::new().inner_margin(egui::Margin { left: 14, ..Default::default() }).show(ui, |ui| {
                     ui.visuals_mut().override_text_color = Some(p.muted_fg);
                     for b in blocks {
-                        clicked = clicked.take().or_else(|| draw_block(ui, b));
+                        clicked = clicked.take().or_else(|| draw_block(ui, b, images));
                     }
                 });
             let r = inner.response.rect;
@@ -1110,8 +1114,11 @@ fn draw_block(ui: &mut Ui, block: &DisplayBlock) -> Option<String> {
         DisplayBlock::Preformatted { text } => {
             ui.label(RichText::new(text).monospace());
         }
-        DisplayBlock::Table { rows } => clicked = table(ui, rows),
+        DisplayBlock::Table { rows } => clicked = table(ui, rows, images),
         DisplayBlock::Image(img) => {
+            if images.draw(ui, img) {
+                return None;
+            }
             let alt = img.alt.clone().unwrap_or_else(|| "ảnh".into());
             let text = if img.state == ImageState::Rejected { format!("{alt} — ảnh bị từ chối") } else { alt };
             let muted = Palette::get(ui).muted_fg;
@@ -1195,7 +1202,7 @@ pub(crate) fn column_widths(wanted_chars: &[usize], available: f32) -> Vec<f32> 
 
 /// A table across the reading pane: columns sized from their content, padded cells, a light
 /// grid and alternate row shading; returns a clicked link.
-fn table(ui: &mut Ui, rows: &[Vec<Vec<DisplayBlock>>]) -> Option<String> {
+fn table(ui: &mut Ui, rows: &[Vec<Vec<DisplayBlock>>], images: &Images<'_>) -> Option<String> {
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
     if columns == 0 {
         return None;
@@ -1220,7 +1227,7 @@ fn table(ui: &mut Ui, rows: &[Vec<Vec<DisplayBlock>>]) -> Option<String> {
                             egui::Frame::new().inner_margin(CELL_PAD).show(ui, |ui| {
                                 ui.set_width(width - 2.0 * CELL_PAD);
                                 for b in row.get(c).into_iter().flatten() {
-                                    clicked = clicked.take().or_else(|| draw_block(ui, b));
+                                    clicked = clicked.take().or_else(|| draw_block(ui, b, images));
                                 }
                             });
                         });
@@ -1306,9 +1313,40 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn embedded_image_replaces_alt_text_and_cached_pixels_stay_hidden_in_junk() {
+        use base64::Engine as _;
+        use vietmail_core_types::{ImageBlock, ImageSource};
+        let mut view = view();
+        let bytes = base64::engine::general_purpose::STANDARD.decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==").unwrap();
+        view.inline_images.insert("logo".into(), bytes.into());
+        let img = ImageBlock {
+            source: ImageSource::InlineCid { content_id: "logo".into() },
+            state: ImageState::Decoded,
+            alt: None,
+        };
+        let mut images = Images { message: MessageId::new(), view: &view, junk: false };
+        let ctx = egui::Context::default();
+        let draw = |images: &Images<'_>| {
+            let mut shown = false;
+            let mut output = ctx.run_ui(Default::default(), |ui| shown = images.draw(ui, &img));
+            // Headless frames have no renderer to consume the texture uploads.
+            output.textures_delta.clear();
+            shown
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !draw(&images) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        images.junk = true;
+        assert!(!draw(&images));
+    }
+
     fn view() -> MessageView {
         MessageView {
             blocks: Vec::new(),
+            inline_images: Default::default(),
             attachments: Vec::new(),
             signatures: Vec::new(),
             decrypted: false,

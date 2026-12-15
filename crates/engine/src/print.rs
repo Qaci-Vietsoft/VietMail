@@ -1,6 +1,5 @@
-//! Safe printing (email-messaging › Safe Static Print Rendering): the message is read exactly as
-//! the reading pane reads it, so the print document inherits every display guard (no script,
-//! remote images only when allowed, never in `Junk` nor next to decrypted content).
+//! Print keeps the explicit sender allowlist. Junk and decrypted content always suppress
+//! remote images, including those from an allowed sender.
 
 use vietmail_core_types::{AccountId, ErrorCode, MessageId, PrintDocument, RequiredCapability};
 use vietmail_html_blocks::{PrintLabels, print_html};
@@ -10,8 +9,8 @@ use crate::core::Core;
 
 impl Core {
     pub(crate) async fn cmd_export_print(&self, account: AccountId, message: MessageId) -> Result<CommandResult, ErrorCode> {
-        let view = match self.cmd_read_message(account, message).await? {
-            CommandResult::Reading { view } => view,
+        let view = match self.cmd_load_body(account, message).await? {
+            CommandResult::Body { raw } => self.read_view(account, message, &raw, crate::crypto::ReadMode::Print)?,
             _ => return Err(ErrorCode::NotFound { entity: vietmail_core_types::EntityKind::Message }),
         };
         let record = self.message(account, message)?;

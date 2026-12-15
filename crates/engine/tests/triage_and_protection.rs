@@ -49,6 +49,30 @@ fn image_states(blocks: &[DisplayBlock]) -> Vec<ImageState> {
     vietmail_html_blocks::images(blocks).into_iter().map(|(_, s)| s).collect()
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn cid_resolves_only_from_the_message_and_junk_blocks_it() {
+    let h = Harness::new();
+    let (server, a) = account(&h, Flavor::Jmap).await;
+    let body = concat!(
+        "From: sender@example.org\r\nSubject: Photo\r\nMessage-ID: <photo@x>\r\n",
+        "MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=parts\r\n\r\n",
+        "--parts\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:logo%40x\"><img src=\"cid:missing\">\r\n",
+        "--parts\r\nContent-Type: image/gif\r\nContent-ID: <logo@x>\r\nContent-Disposition: inline\r\n",
+        "Content-Transfer-Encoding: base64\r\n\r\nR0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==\r\n--parts--\r\n"
+    );
+    server.deliver(body.as_bytes().to_vec(), &["Inbox"], at(T0 - HOUR_MS));
+    h.sync(a).await;
+    let id = inbox_message(&h, a, "Photo");
+    let view = read(&h, a, id).await;
+    assert_eq!(image_states(&view.blocks), [ImageState::Decoded, ImageState::Rejected]);
+    assert!(view.inline_images["logo@x"].starts_with(b"GIF89a"));
+    assert!(!serde_json::to_string(&view).unwrap().contains("inline_images"));
+    h.exec(Command::ReportMessage { account: a, message: id, kind: ReportKind::Phishing }).await;
+    let junk = read(&h, a, id).await;
+    assert!(junk.inline_images.is_empty());
+    assert_eq!(image_states(&junk.blocks), [ImageState::Blocked; 2]);
+}
+
 fn inbox_message(h: &Harness, a: AccountId, subject: &str) -> MessageId {
     h.by_subject(a, h.role(a, MailboxRole::Inbox), subject).id
 }
@@ -153,7 +177,8 @@ async fn report_phishing_marks_junk_moves_through_pending_ops_and_blocks_images_
     server.touch_keywords(key, &["$notjunk"], &[]);
     h.sync(a).await;
     let id = inbox_message(&h, a, "Xac minh tai khoan");
-    // The control: the user had allowed this sender's images.
+    assert_eq!(image_states(&read(&h, a, id).await.blocks), vec![ImageState::RemoteAllowed]);
+    // Even explicitly allowing the sender cannot override Junk.
     h.exec(Command::AllowRemoteImages { account: a, sender: "it@company-edu.example".into(), allow: true }).await;
     assert_eq!(image_states(&read(&h, a, id).await.blocks), vec![ImageState::RemoteAllowed]);
     h.drain();

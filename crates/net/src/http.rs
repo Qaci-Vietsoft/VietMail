@@ -16,6 +16,38 @@ use crate::tls::{self, TrustAnchors};
 /// [`HttpClient::get`] with their own bound).
 pub const MAX_BODY: usize = 64 * 1024 * 1024;
 
+const MAX_REMOTE_IMAGE: usize = 5 * 1024 * 1024;
+
+fn valid_image(mime: &str, body: &[u8]) -> bool {
+    use imagesize::ImageType;
+    let expected = match imagesize::image_type(body) {
+        Ok(ImageType::Png) => "image/png",
+        Ok(ImageType::Jpeg) => "image/jpeg",
+        Ok(ImageType::Gif) => "image/gif",
+        Ok(ImageType::Webp) => "image/webp",
+        _ => return false,
+    };
+    mime.split(';').next().is_some_and(|v| v.trim().eq_ignore_ascii_case(expected))
+}
+
+/// Fetch a single reading-pane image without credentials, cookies or redirects.
+/// Failure leaves the caller's alternative text in place.
+pub async fn remote_image(url: &str) -> Option<Vec<u8>> {
+    let timeout = Duration::from_secs(10);
+    let url = url::Url::parse(url).ok()?;
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let client = HttpClient::new(&TrustAnchors::Platform, timeout).ok()?;
+    let response = client.inner.get(url).timeout(timeout).send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let mime = response.headers().get(CONTENT_TYPE)?.clone();
+    let body = HttpClient::read(response, MAX_REMOTE_IMAGE).await.ok()?.body;
+    valid_image(mime.to_str().ok()?, &body).then_some(body)
+}
+
 /// A response.
 #[derive(Debug)]
 pub struct HttpResponse {
@@ -222,5 +254,25 @@ impl vietmail_ports::UnsubscribeClient for HttpClient {
         } else {
             Err(ErrorCode::ServerRejected { protocol: Protocol::Http })
         }
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rejects_oversize_even_without_content_length() {
+        let response = reqwest::Response::from(http::Response::new(vec![0u8; MAX_REMOTE_IMAGE + 1]));
+        assert!(matches!(HttpClient::read(response, MAX_REMOTE_IMAGE).await, Err(ErrorCode::LimitExceeded { .. })));
+    }
+
+    #[test]
+    fn image_header_must_match_raster_magic() {
+        assert!(valid_image("image/gif; charset=binary", b"GIF89a\x01\0\x01\0\0\0\0"));
+        assert!(!valid_image("image/png", b"GIF89a\x01\0\x01\0\0\0\0"));
+        assert!(!valid_image("image/svg+xml", b"<svg/>"));
+        assert!(!valid_image("image/png", b"<svg/>"));
+        assert!(!valid_image("text/html", b"<html>"));
     }
 }

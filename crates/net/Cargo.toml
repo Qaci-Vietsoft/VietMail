@@ -23,10 +23,12 @@ tokio-rustls.workspace = true
 rustls.workspace = true
 rustls-platform-verifier.workspace = true
 reqwest.workspace = true
+imagesize.workspace = true
 hickory-resolver.workspace = true
 getrandom.workspace = true
 
 [dev-dependencies]
+http = "1"
 rcgen.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 

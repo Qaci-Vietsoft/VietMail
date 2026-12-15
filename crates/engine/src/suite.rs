@@ -143,7 +143,7 @@ impl Core {
     }
 
     fn calendar_pending_approval(&self, account: AccountId, message: MessageId, raw: &[u8]) -> bool {
-        !self.read_view(account, message, raw, false).is_ok_and(|view| {
+        !self.read_view(account, message, raw, crate::crypto::ReadMode::Query).is_ok_and(|view| {
             view.invitation.is_some_and(|invite| invite.approval == InvitationApproval::Trusted)
         })
     }

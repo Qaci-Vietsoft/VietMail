@@ -1,7 +1,7 @@
 //! The static, UI-agnostic display tree that hostile HTML is converted into (task 2.1).
 //!
-//! No variant can express script, style sheets or an automatic network fetch: a remote image is
-//! only ever a [`ImageSource::Remote`] in state [`ImageState::Blocked`] until the user asks.
+//! The tree contains no scripts or style sheets. Only [`ImageState::RemoteAllowed`] permits
+//! fetching a remote image.
 
 use serde::{Deserialize, Serialize};
 
@@ -80,7 +80,7 @@ pub struct ImageBlock {
 pub enum ImageSource {
     /// A MIME part of the same message (`cid:`).
     InlineCid { content_id: String },
-    /// A remote URL: never fetched automatically.
+    /// A remote URL subject to the display policy.
     Remote { url: String },
 }
 
@@ -88,9 +88,9 @@ pub enum ImageSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ImageState {
-    /// Not loaded (remote by default, Junk, decrypted mail).
+    /// Not loaded (Junk, remote content in decrypted mail or restricted output).
     Blocked,
-    /// Remote, and the user allowed remote images for this sender: the engine may fetch it.
+    /// Remote image permitted for this display context.
     /// Never produced for `Junk` or for a message with a decrypted part (EFAIL).
     RemoteAllowed,
     /// Decoded and safe to show.

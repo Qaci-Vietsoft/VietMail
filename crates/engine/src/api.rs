@@ -189,8 +189,8 @@ pub enum Command {
 
     // ---- print ---------------------------------------------------------------------------
     /// Builds the message's print document and its static page ([`CommandResult::Print`]),
-    /// read exactly like [`Command::ReadMessage`]: no script, and remote images only when the
-    /// user allowed them, never in `Junk` or for a message with a decrypted part. Needs no
+    /// with no script and remote images only for explicitly allowed senders,
+    /// never in `Junk` or for a message with a decrypted part. Needs no
     /// print service (save as HTML, or print from the frontend).
     ExportPrint { account: AccountId, message: MessageId },
     /// [`Command::ExportPrint`], then hands the result to the OS print service.
@@ -208,7 +208,7 @@ pub enum Command {
     ImportPublicKey { account: AccountId, data: Vec<u8> },
     /// The user compared the fingerprint out of band: the key becomes `Verified`.
     ConfirmKeyFingerprint { account: AccountId, fingerprint: String },
-    /// Remote images for this sender (never on a message with a decrypted part, nor in Junk).
+    /// Allow this sender's remote images in print output. Ordinary reading already permits them.
     AllowRemoteImages { account: AccountId, sender: String, allow: bool },
     /// The account's sender-checking settings.
     SetSecurityPolicy { account: AccountId, policy: SecurityPolicy },
@@ -518,6 +518,9 @@ pub struct SignatureView {
 pub struct MessageView {
     /// Every displayable part, converted in isolation (`PartBoundary` between parts).
     pub blocks: Vec<DisplayBlock>,
+    /// Validated MIME images for the local reader only. Never include part bytes in JSON.
+    #[serde(skip)]
+    pub inline_images: std::collections::BTreeMap<String, std::sync::Arc<[u8]>>,
     /// Names of the attached files, those inside decrypted parts included (sanitised).
     #[serde(default)]
     pub attachments: Vec<SafeFileName>,

@@ -65,14 +65,14 @@ async fn a_label_lists_its_conversations_from_every_folder_but_junk() {
 
     // No label open: the folder's conversations, on the chosen tab.
     let (tag, query) =
-        thread_list_query(account, Some(inbox), None, ThreadSort::DateDesc, true, None).unwrap();
+        thread_list_query(account, Some(inbox), None, ThreadSort::DateDesc, true, None, ALL).unwrap();
     assert_eq!(tag, Tag::Threads(account, inbox));
     assert!(matches!(query, Query::Threads { mailbox, pinned_first: true, .. } if mailbox == inbox));
-    assert!(thread_list_query(account, None, None, ThreadSort::DateDesc, true, None).is_none());
+    assert!(thread_list_query(account, None, None, ThreadSort::DateDesc, true, None, ALL).is_none());
 
     // A label open: the engine's account-wide label query, sort and pinned-first passed on.
     let (tag, query) =
-        thread_list_query(account, Some(inbox), Some(LABEL), ThreadSort::DateAsc, false, None).unwrap();
+        thread_list_query(account, Some(inbox), Some(LABEL), ThreadSort::DateAsc, false, None, ALL).unwrap();
     assert_eq!(tag, Tag::LabelThreads(account, LABEL.to_owned()));
     assert!(matches!(
         &query,
@@ -84,7 +84,7 @@ async fn a_label_lists_its_conversations_from_every_folder_but_junk() {
     assert!(ids.contains(&in_inbox.id) && ids.contains(&in_sent.id), "{listed:?}");
     assert!(!ids.contains(&in_junk.id), "Junk stays out of label views");
     let (_, newest_first) =
-        thread_list_query(account, Some(inbox), Some(LABEL), ThreadSort::DateDesc, false, None).unwrap();
+        thread_list_query(account, Some(inbox), Some(LABEL), ThreadSort::DateDesc, false, None, ALL).unwrap();
     let reversed: Vec<_> = threads(&host, newest_first).await.into_iter().map(|t| t.id).rev().collect();
     assert_eq!(reversed, listed.iter().map(|t| t.id).collect::<Vec<_>>());
 }

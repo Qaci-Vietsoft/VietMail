@@ -7,7 +7,7 @@
 
 mod speech;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -44,10 +44,22 @@ use crate::widgets::{self, Kind};
 
 pub use crate::prefs::{Density, Pane};
 
-/// Biggest list page the demo asks for.
-const PAGE: Page = Page { offset: 0, limit: 500 };
+/// Initial local page size for the conversation list.
+const INITIAL_LOCAL_LIMIT: usize = 500;
+/// How much the local page grows when scrolling past the current page.
+const LOCAL_LIMIT_STEP: usize = 200;
+/// Older messages requested per scroll step from the server.
+const LOAD_OLDER_PAGE: usize = 50;
+/// Distance from the bottom of the list (points) that triggers loading older mail.
+const SCROLL_LOAD_THRESHOLD: f32 = 200.0;
+/// Server search page size.
+const SERVER_SEARCH_PAGE: Page = Page { offset: 0, limit: 500 };
 /// Events closer together than this cause one refresh.
 const REFRESH_DEBOUNCE: Duration = Duration::from_millis(250);
+/// Interval between progressive list reloads during an account's first sync.
+const PROGRESSIVE_REFRESH: Duration = Duration::from_millis(1500);
+/// Cooldown before automatically retrying a transient older-mail failure.
+const OLDER_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
 
 /// What a reply belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,8 +122,10 @@ pub enum Tag {
     },
     /// "Xem thử hộp thư mẫu" seeded: the accounts as they are now.
     DemoSeeded,
-    /// The first sync of an account just signed in (or reconnected): ends its progress line.
+    /// The first sync of an account just signed in (or reconnected).
     FirstSync(AccountId),
+    /// Older messages fetched from the server for `(account, mailbox)`.
+    Older(AccountId, MailboxId),
     Print,
     ImmersiveReader(AccountId, MessageId),
     ReadAloud,
@@ -219,6 +233,188 @@ enum UndoAction {
     Send(UndoTarget),
     /// Messages moved into Thùng rác: each goes back to the folder it left.
     Trash { account: AccountId, moves: Vec<TrashMove> },
+    /// Messages archived: each returns to Hộp thư đến (`Command::UnarchiveMessage`).
+    Archive { account: AccountId, messages: Vec<MessageId> },
+}
+
+/// Paging state for loading older mail on scroll in one folder (`DateDesc`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OlderPaging {
+    key: Option<(AccountId, MailboxId)>,
+    in_flight: bool,
+    exhausted: bool,
+    local_limit: usize,
+    armed: bool,
+    growing_local: bool,
+    was_at_bottom: bool,
+    transient_failures: u32,
+    retry_after: Option<Instant>,
+}
+
+impl OlderPaging {
+    fn new(key: Option<(AccountId, MailboxId)>) -> Self {
+        Self {
+            key,
+            in_flight: false,
+            exhausted: false,
+            local_limit: INITIAL_LOCAL_LIMIT,
+            armed: true,
+            growing_local: false,
+            was_at_bottom: false,
+            transient_failures: 0,
+            retry_after: None,
+        }
+    }
+}
+
+/// View context passed to [`next_page`] to decide whether scrolling to the bottom should grow the
+/// local page or ask the server for older mail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PagingContext {
+    searching: bool,
+    label_view: bool,
+    sort: ThreadSort,
+    has_server: bool,
+    first_syncing: bool,
+}
+
+/// The next paging action when the list is near the bottom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageStep {
+    None,
+    GrowLocal,
+    LoadOlder { page_size: usize },
+}
+
+fn next_page(p: &OlderPaging, at_bottom: bool, local_returned: usize, ctx: PagingContext) -> PageStep {
+    if !at_bottom
+        || ctx.searching
+        || ctx.label_view
+        || ctx.sort != ThreadSort::DateDesc
+        || !ctx.has_server
+        || ctx.first_syncing
+        || p.in_flight
+        || p.exhausted
+        || !p.armed
+    {
+        return PageStep::None;
+    }
+    if local_returned >= p.local_limit {
+        PageStep::GrowLocal
+    } else {
+        PageStep::LoadOlder { page_size: LOAD_OLDER_PAGE }
+    }
+}
+
+/// Whether another progressive list reload is due during an account's first sync.
+fn progressive_due(last: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(last) >= PROGRESSIVE_REFRESH
+}
+
+/// Flattens every thread's in-scope messages into single rows ordered by `sort`, with no duplicate
+/// message IDs.
+fn flatten(
+    threads: &[ThreadView],
+    records: &HashMap<MessageId, MessageRecord>,
+    sort: ThreadSort,
+) -> Vec<MessageId> {
+    let mut seen = HashSet::new();
+    let mut fallback_at: HashMap<MessageId, UtcTimestamp> = HashMap::new();
+    let mut ids = Vec::new();
+    for t in threads {
+        for &id in &t.messages {
+            if seen.insert(id) {
+                fallback_at.insert(id, t.latest_at);
+                ids.push(id);
+            }
+        }
+    }
+    let timestamp = |id: &MessageId| {
+        records
+            .get(id)
+            .map(|r| r.sent_at.unwrap_or(r.received_at))
+            .or_else(|| fallback_at.get(id).copied())
+            .unwrap_or_else(|| UtcTimestamp::from_millis(0))
+    };
+    let sender_key = |id: &MessageId| {
+        records
+            .get(id)
+            .and_then(|r| r.from.first())
+            .map(|a| {
+                a.name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(a.addr.as_str())
+                    .to_lowercase()
+            })
+            .unwrap_or_default()
+    };
+    let subject_key = |id: &MessageId| records.get(id).map(|r| r.subject.to_lowercase()).unwrap_or_default();
+    match sort {
+        ThreadSort::DateDesc => ids.sort_by_key(|a| std::cmp::Reverse(timestamp(a))),
+        ThreadSort::DateAsc => ids.sort_by_key(|a| timestamp(a)),
+        ThreadSort::Sender => {
+            ids.sort_by(|a, b| sender_key(a).cmp(&sender_key(b)).then_with(|| timestamp(b).cmp(&timestamp(a))));
+        }
+        ThreadSort::Subject => {
+            ids.sort_by(|a, b| subject_key(a).cmp(&subject_key(b)).then_with(|| timestamp(b).cmp(&timestamp(a))));
+        }
+    }
+    ids
+}
+
+/// Identifies one selectable row in the list: a conversation when grouped, or a single message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RowKey {
+    Thread(vietmail_core_types::ThreadId),
+    Message(MessageId),
+}
+
+/// Expands the selected rows into distinct message IDs in deterministic order.
+fn bulk_targets(selection: &HashSet<RowKey>, threads: &[ThreadView], grouped: bool) -> Vec<MessageId> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    if grouped {
+        for t in threads {
+            if selection.contains(&RowKey::Thread(t.id)) {
+                for &id in &t.messages {
+                    if seen.insert(id) {
+                        out.push(id);
+                    }
+                }
+            }
+        }
+    } else {
+        for t in threads {
+            for &id in &t.messages {
+                if selection.contains(&RowKey::Message(id)) && seen.insert(id) {
+                    out.push(id);
+                }
+            }
+        }
+    }
+    let mut extra: Vec<MessageId> = selection
+        .iter()
+        .filter_map(|k| match k {
+            RowKey::Message(id) if !seen.contains(id) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    extra.sort();
+    for id in extra {
+        if seen.insert(id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+/// Target value for `$seen` when toggling read status: mark read if any target is unread, else
+/// mark unread.
+#[must_use]
+const fn toggle_read_target(unread: u64) -> bool {
+    unread > 0
 }
 
 /// How "Xóa" treats messages: moved into Thùng rác (with "Hoàn tác"), or removed for good, after
@@ -375,6 +571,14 @@ pub struct DesktopApp {
     quick_steps: Vec<vietmail_model::QuickStep>,
     pane: Pane,
     density: Density,
+    /// Group messages by conversation in the list (`Prefs.conversations`).
+    conversations: bool,
+    /// Older-mail scroll paging state for the open folder.
+    paging: OlderPaging,
+    /// Last time the list was reloaded progressively during first sync.
+    last_progressive: Instant,
+    /// Multi-selected rows in the message list.
+    selected_rows: HashSet<RowKey>,
     templates: Vec<TemplateInfo>,
     outbox: Vec<OutboxItem>,
     draft_subjects: HashMap<DraftId, String>,
@@ -498,6 +702,10 @@ impl DesktopApp {
             quick_steps: Vec::new(),
             pane: prefs.pane,
             density: prefs.density,
+            conversations: prefs.conversations,
+            paging: OlderPaging::new(None),
+            last_progressive: Instant::now(),
+            selected_rows: HashSet::new(),
             templates: Vec::new(),
             outbox: Vec::new(),
             draft_subjects: HashMap::new(),
@@ -646,16 +854,80 @@ impl DesktopApp {
             self.query(Tag::Record(account, fetch), Query::Message { account, message });
         }
         let label = self.label.as_ref().map(|(_, name)| name.as_str());
+        let page = Page { offset: 0, limit: self.paging.local_limit };
         let Some((tag, query)) =
-            thread_list_query(account, self.mailbox, label, self.sort, self.pinned_first, self.focus)
+            thread_list_query(account, self.mailbox, label, self.sort, self.pinned_first, self.focus, page)
         else {
             return;
         };
         self.query(tag, query);
         if let (None, Some(mailbox)) = (label, self.mailbox) {
             let fetch = self.next_fetch();
-            self.query(Tag::Records(account, mailbox, fetch), Query::Messages { account, mailbox, page: PAGE });
+            self.query(Tag::Records(account, mailbox, fetch), Query::Messages { account, mailbox, page });
         }
+    }
+
+    /// Whether the open account is currently running its first sync.
+    fn is_first_syncing(&self) -> bool {
+        self.account.is_some_and(|open| self.syncing.iter().any(|(a, _)| *a == open))
+    }
+
+    /// Whether the currently open folder is backed by a server mailbox (so `LoadOlder` can run).
+    fn open_mailbox_has_server(&self) -> bool {
+        self.mailbox.is_some_and(|id| self.mailboxes.iter().any(|m| m.record.id == id && m.record.server.is_some()))
+    }
+
+    /// Quiet manual refresh (header button and F5): triggers server sync and reloads the view
+    /// without a success toast.
+    fn trigger_refresh(&mut self) {
+        if let Some(account) = self.account {
+            self.changed("", None, Command::SyncNow { account });
+            self.refresh();
+        }
+    }
+
+    /// When conversations are ungrouped, asks for any individual message record missing from the
+    /// cache so every flat row can show its own sender, subject, date and flags.
+    fn fetch_missing_flat_records(&mut self) {
+        if self.conversations {
+            return;
+        }
+        let Some(account) = self.account else { return };
+        let mut missing = Vec::new();
+        let mut seen = HashSet::new();
+        for t in &self.threads {
+            for &id in &t.messages {
+                if !self.records.contains_key(&id) && seen.insert(id) {
+                    missing.push(id);
+                }
+            }
+        }
+        for message in missing {
+            let fetch = self.next_fetch();
+            self.query(Tag::Record(account, fetch), Query::Message { account, message });
+        }
+    }
+
+    /// Drops multi-select keys that are no longer present in `self.threads`.
+    fn prune_selected_rows(&mut self) {
+        if self.hits.is_some() || self.selected_rows.is_empty() {
+            return;
+        }
+        if self.conversations {
+            self.selected_rows
+                .retain(|k| matches!(k, RowKey::Thread(id) if self.threads.iter().any(|t| t.id == *id)));
+        } else {
+            self.selected_rows
+                .retain(|k| matches!(k, RowKey::Message(id) if self.threads.iter().any(|t| t.messages.contains(id))));
+        }
+    }
+
+    fn start_load_older(&mut self, account: AccountId, mailbox: MailboxId, page_size: usize) {
+        self.paging.key = Some((account, mailbox));
+        self.paging.in_flight = true;
+        self.paging.armed = false;
+        self.paging.retry_after = None;
+        self.command(Tag::Older(account, mailbox), Command::LoadOlder { account, mailbox, page_size });
     }
 
     fn close_reader(&mut self) {
@@ -711,6 +983,9 @@ impl DesktopApp {
             self.records.clear();
             self.record_fetch.clear();
             self.close_reader();
+            self.selected_thread = None;
+            self.selected_rows.clear();
+            self.paging = OlderPaging::new(None);
             self.label_names.clear();
             self.label = None;
             self.clear_search_results();
@@ -925,8 +1200,10 @@ impl DesktopApp {
     fn select_mailbox(&mut self, mailbox: MailboxId) {
         self.mailbox = Some(mailbox);
         self.label = None;
+        self.paging = OlderPaging::new(self.account.map(|a| (a, mailbox)));
         self.close_reader();
         self.selected_thread = None;
+        self.selected_rows.clear();
         self.clear_search_results();
         self.search.clear();
         self.load_list();
@@ -936,9 +1213,12 @@ impl DesktopApp {
     /// open folder.
     fn select_label(&mut self, label: Option<(String, String)>) {
         self.label = label;
+        self.paging =
+            if self.label.is_some() { OlderPaging::new(None) } else { OlderPaging::new(self.account.zip(self.mailbox)) };
         self.threads.clear();
         self.close_reader();
         self.selected_thread = None;
+        self.selected_rows.clear();
         self.clear_search_results();
         self.search.clear();
         self.load_list();
@@ -997,6 +1277,17 @@ impl DesktopApp {
                     Ok(done) => self.on_done(tag, done),
                     Err(e) => self.on_error(tag, &e),
                 },
+            }
+        }
+        if self.is_first_syncing() {
+            let now = Instant::now();
+            if progressive_due(self.last_progressive, now) {
+                self.last_progressive = now;
+                self.dirty_quiet = true;
+                ctx.request_repaint_after(PROGRESSIVE_REFRESH);
+            } else {
+                let wait = PROGRESSIVE_REFRESH.saturating_sub(now.saturating_duration_since(self.last_progressive));
+                ctx.request_repaint_after(wait);
             }
         }
         if self.dirty || self.dirty_quiet {
@@ -1131,12 +1422,22 @@ impl DesktopApp {
             (Tag::Threads(account, mailbox), Done::Query(QueryResult::Threads { threads, .. }))
                 if Some(account) == self.account && Some(mailbox) == self.mailbox && self.label.is_none() =>
             {
+                let prev_len = self.threads.len();
                 self.threads = threads;
+                if self.paging.key == Some((account, mailbox)) && self.paging.growing_local {
+                    self.paging.growing_local = false;
+                    if self.threads.len() > prev_len || self.threads.len() < self.paging.local_limit {
+                        self.paging.armed = true;
+                    }
+                }
+                self.prune_selected_rows();
             }
             (Tag::LabelThreads(account, name), Done::Query(QueryResult::Threads { threads, .. }))
                 if Some(account) == self.account && self.label.as_ref().is_some_and(|(_, n)| *n == name) =>
             {
                 self.threads = threads;
+                self.prune_selected_rows();
+                self.fetch_missing_flat_records();
             }
             (Tag::Record(account, fetch), Done::Query(QueryResult::Message { message: Some(record) }))
                 if Some(account) == self.account =>
@@ -1163,6 +1464,7 @@ impl DesktopApp {
                 if Some(account) == self.account && Some(mailbox) == self.mailbox =>
             {
                 self.store_records(fetch, messages);
+                self.fetch_missing_flat_records();
             }
             // An answer newer than the one shown is shown even while a newer request is on its
             // way, so that searches asked faster than they answer still show results; its rows
@@ -1500,12 +1802,24 @@ impl DesktopApp {
                 self.open_synced(&record);
             }
             (Tag::GoogleSignIn { attempt }, Done::Account(record)) => self.signed_in(attempt, &record),
-            (Tag::FirstSync(account), Done::Command(CommandResult::Synced { report })) => {
-                if let Some(i) = self.syncing.iter().position(|(a, _)| *a == account) {
-                    let (_, address) = self.syncing.remove(i);
-                    self.toast(texts::google::synced(&address, report.new_messages), false);
-                }
+            (Tag::FirstSync(account), Done::Command(CommandResult::Synced { .. })) => {
+                self.syncing.retain(|(a, _)| *a != account);
                 self.dirty = true;
+            }
+            (Tag::Older(account, mailbox), Done::Command(CommandResult::OlderLoaded { loaded, more_on_server })) => {
+                if self.paging.key == Some((account, mailbox)) {
+                    self.paging.in_flight = false;
+                    self.paging.exhausted = !more_on_server;
+                    self.paging.armed = loaded > 0;
+                    self.paging.transient_failures = 0;
+                    self.paging.retry_after = None;
+                    if loaded > 0 {
+                        self.paging.local_limit = self.paging.local_limit.saturating_add(loaded);
+                    }
+                    if Some(account) == self.account && Some(mailbox) == self.mailbox && self.label.is_none() {
+                        self.load_list();
+                    }
+                }
             }
             (Tag::Print, Done::Command(CommandResult::Print { document, html })) => {
                 self.save_print(&document.subject, &html)
@@ -1622,6 +1936,29 @@ impl DesktopApp {
                     self.error_toast(format!("Đồng bộ thất bại: {}", texts::error(e)), e);
                 }
                 self.dirty = true;
+            }
+            Tag::Older(account, mailbox) => {
+                if self.paging.key == Some((account, mailbox)) {
+                    self.paging.in_flight = false;
+                    match e {
+                        ErrorCode::InvalidInput { .. } => {
+                            self.paging.exhausted = true;
+                            self.paging.armed = false;
+                        }
+                        other if outbox::is_transient(other) => {
+                            self.paging.armed = true;
+                            self.paging.transient_failures = self.paging.transient_failures.saturating_add(1);
+                            self.paging.retry_after = Some(Instant::now() + OLDER_RETRY_COOLDOWN);
+                            if self.paging.transient_failures >= 2 {
+                                self.error_toast(format!("Không tải được thư cũ hơn: {}", texts::error(other)), other);
+                            }
+                        }
+                        other => {
+                            self.paging.armed = false;
+                            self.error_toast(format!("Không tải được thư cũ hơn: {}", texts::error(other)), other);
+                        }
+                    }
+                }
             }
             Tag::DemoSeeded => self.toast(format!("Không tạo được hộp thư mẫu: {}", texts::error(e)), true),
             Tag::Saved
@@ -1802,22 +2139,12 @@ impl DesktopApp {
             }
             // The bar acts on the whole open conversation, like Gmail and Outlook.
             ReadIntent::Archive => {
-                // Only what sits in the open folder: archiving takes mail out of Hộp thư đến,
-                // never the user's own replies out of Đã gửi.
-                let mut ids = self.conversation_of(message);
-                if let Some(open) = self.mailbox {
-                    ids.retain(|m| *m == message || self.records.get(m).is_none_or(|r| r.mailboxes.contains(&open)));
-                }
-                let n = ids.len();
+                let ids = self.conversation_of(message);
                 let whole = self.open.contains(&message);
-                for message in ids {
-                    self.remove_from_reader(message);
-                    self.changed("", None, Command::ArchiveMessage { account, message });
-                }
+                self.archive_messages(account, ids);
                 if whole {
                     self.close_reader();
                 }
-                self.toast(if n == 1 { "Đã lưu trữ.".to_owned() } else { format!("Đã lưu trữ {n} thư.") }, false);
             }
             ReadIntent::Delete => {
                 let ids = self.conversation_of(message);
@@ -2475,12 +2802,13 @@ impl DesktopApp {
         }
     }
 
-    /// Opens `record`'s account and syncs it, with a progress line until the first sync answers.
+    /// Opens `record`'s account and syncs it, reloading progressively while the first sync runs.
     fn open_synced(&mut self, record: &AccountRecord) {
         let account = record.id;
         if !self.syncing.iter().any(|(a, _)| *a == account) {
             self.syncing.push((account, record.address.addr.clone()));
         }
+        self.last_progressive = Instant::now();
         self.select_account(account);
         self.command(Tag::FirstSync(account), Command::SyncNow { account });
     }
@@ -2538,6 +2866,7 @@ impl DesktopApp {
             theme: if self.dark { Theme::Dark } else { Theme::Light },
             pane: self.pane,
             density: self.density,
+            conversations: self.conversations,
         }
     }
 
@@ -2651,18 +2980,16 @@ impl DesktopApp {
                 {
                     self.show_outbox = !self.show_outbox;
                 }
-                if widgets::header_button(ui, Icon::Refresh, word("Đồng bộ"), None, "Đồng bộ ngay").clicked()
-                    && let Some(account) = self.account
-                {
-                    self.changed("Đã đồng bộ.", None, Command::SyncNow { account });
+                if widgets::header_button(ui, Icon::Refresh, word("Làm mới"), None, "Làm mới (F5)").clicked() {
+                    self.trigger_refresh();
                 }
             });
         });
     }
 
-    /// "Hiển thị": reading pane place, density, sort order and pinned-first.
+    /// "Hiển thị": reading pane place, density, sort order, pinned-first and conversation grouping.
     fn view_menu(&mut self, anchor: &egui::Response) {
-        let before = (self.sort, self.pinned_first);
+        let before = (self.sort, self.pinned_first, self.conversations);
         egui::Popup::menu(anchor).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).width(220.0).show(
             |ui| {
                 ui.label(RichText::new("Khung đọc").weak());
@@ -2680,9 +3007,18 @@ impl DesktopApp {
                 ui.radio_value(&mut self.sort, ThreadSort::Sender, "Người gửi");
                 ui.radio_value(&mut self.sort, ThreadSort::Subject, "Tiêu đề");
                 ui.checkbox(&mut self.pinned_first, "Thư ghim lên đầu");
+                ui.separator();
+                ui.checkbox(&mut self.conversations, "Gom theo hội thoại");
             },
         );
-        if before != (self.sort, self.pinned_first) {
+        if before != (self.sort, self.pinned_first, self.conversations) {
+            if before.2 != self.conversations {
+                self.selected_rows.clear();
+                self.persist_prefs();
+                if !self.conversations {
+                    self.fetch_missing_flat_records();
+                }
+            }
             self.load_list();
         }
     }
@@ -2693,6 +3029,7 @@ impl DesktopApp {
         self.hits = None;
         self.server_hits = None;
         self.matched_files.clear();
+        self.selected_rows.clear();
     }
 
     fn run_search(&mut self) {
@@ -2868,16 +3205,72 @@ impl DesktopApp {
         }
     }
 
-    /// The middle column: search, the Hộp thư đến tabs or the open label, then the rows.
-    #[allow(clippy::too_many_lines)] // search, tabs, open label, hits, server hits, threads
+    /// Bulk action bar shown above the list whenever at least one row is selected.
+    fn bulk_action_bar(
+        &self,
+        ui: &mut egui::Ui,
+        count: usize,
+        mark_read: bool,
+    ) -> (Option<widgets::RowAction>, bool) {
+        let p = Palette::get(ui);
+        let mut action = None;
+        let mut clear = false;
+        egui::Frame::new()
+            .fill(p.brand_tint_bg)
+            .inner_margin(egui::Margin { left: 12, right: 8, top: 6, bottom: 6 })
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(theme::bold(format!("Đã chọn {count}"), 13.0).color(p.heading));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        if widgets::icon_button(ui, Icon::Close, "Bỏ chọn", 28.0).clicked() {
+                            clear = true;
+                        }
+                        let snooze = widgets::icon_button(ui, Icon::Clock, "Tạm ẩn", 28.0);
+                        egui::Popup::menu(&snooze).width(190.0).show(|ui| {
+                            for choice in reading::SnoozeChoice::ALL {
+                                if ui.button(choice.label()).clicked() {
+                                    action = Some(widgets::RowAction::Snooze(choice));
+                                }
+                            }
+                        });
+                        let (read_icon, read_tip) = if mark_read {
+                            (Icon::MailOpen, "Đánh dấu đã đọc")
+                        } else {
+                            (Icon::Mail, "Đánh dấu chưa đọc")
+                        };
+                        if widgets::icon_button(ui, read_icon, read_tip, 28.0).clicked() {
+                            action = Some(widgets::RowAction::ToggleRead);
+                        }
+                        if widgets::icon_button(ui, Icon::Trash, "Xóa", 28.0).clicked() {
+                            action = Some(widgets::RowAction::Delete);
+                        }
+                        if widgets::icon_button(ui, Icon::Archive, "Lưu trữ", 28.0).clicked() {
+                            action = Some(widgets::RowAction::Archive);
+                        }
+                    });
+                });
+            });
+        (action, clear)
+    }
+
+    /// The middle column: search, the Hộp thư đến tabs or the open label, bulk bar, then the rows.
+    #[allow(clippy::too_many_lines)] // search, tabs, open label, bulk bar, hits, grouped/flat rows, paging
     fn list(&mut self, ui: &mut egui::Ui) {
         let p = Palette::get(ui);
         let now = self.clock.now_utc();
         let compact = self.density == Density::Compact;
+        let first_syncing = self.is_first_syncing();
+        let has_server = self.open_mailbox_has_server();
         let mut open_thread = None;
         let mut open_hit = None;
+        let mut toggle_check = None;
+        let mut row_action: Option<(RowKey, Vec<MessageId>, u64, widgets::RowAction)> = None;
+        let mut bulk_action = None;
+        let mut clear_selection = false;
         let mut search_server = false;
         let mut fetch_hit = None;
+        let mut load_more_clicked = false;
         let mut submit = false;
         let mut cleared = false;
         egui::Frame::new().inner_margin(egui::Margin::same(12)).show(ui, |ui| {
@@ -2885,16 +3278,6 @@ impl DesktopApp {
             submit = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             field.on_hover_text("Gõ không dấu cũng được; Enter để tìm");
             cleared = clear;
-            let syncing = self.account.and_then(|open| self.syncing.iter().find(|(a, _)| *a == open));
-            if let Some((_, address)) = syncing {
-                ui.add_space(8.0);
-                widgets::banner(ui, Tone::Info, Some(Icon::Refresh), |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(texts::google::syncing(address));
-                    });
-                });
-            }
         });
         if submit {
             self.run_search();
@@ -2918,6 +3301,7 @@ impl DesktopApp {
                 );
             });
             if changed {
+                self.selected_rows.clear();
                 self.load_list();
             }
         }
@@ -2934,7 +3318,28 @@ impl DesktopApp {
                 self.select_label(None);
             }
         }
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        let grouped = self.hits.is_none() && self.conversations;
+        let selecting = !self.selected_rows.is_empty();
+        let bulk_ids = if selecting { bulk_targets(&self.selected_rows, &self.threads, grouped) } else { Vec::new() };
+        let bulk_unread: u64 = if !selecting {
+            0
+        } else if grouped {
+            self.threads.iter().filter(|t| self.selected_rows.contains(&RowKey::Thread(t.id))).map(|t| t.unread).sum()
+        } else {
+            bulk_ids
+                .iter()
+                .filter(|id| {
+                    self.records.get(id).is_some_and(|r| !r.keywords.iter().any(|k| k.as_str() == Keyword::SEEN))
+                })
+                .count() as u64
+        };
+        if selecting {
+            let (act, clear) = self.bulk_action_bar(ui, self.selected_rows.len(), toggle_read_target(bulk_unread));
+            bulk_action = act;
+            clear_selection = clear;
+        }
+        let scroll_id = ("mail-list", self.account, self.mailbox, self.label.as_ref().map(|(k, _)| k.clone()), self.hits.is_some());
+        let scroll = egui::ScrollArea::vertical().id_salt(scroll_id).auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             if let Some(hits) = &self.hits {
                 egui::Frame::new().inner_margin(egui::Margin { left: 16, right: 12, top: 0, bottom: 8 }).show(
@@ -2954,6 +3359,7 @@ impl DesktopApp {
                 for m in hits {
                     let s = MessageSummary::of(m);
                     let date = texts::short_date(s.at, now);
+                    let key = RowKey::Message(m.id);
                     let row = widgets::MailRow {
                         who: reading::sender_name(&s.from),
                         avatar: &s.from,
@@ -2968,8 +3374,16 @@ impl DesktopApp {
                         count: 1,
                         selected: self.open == [m.id],
                         compact,
+                        hover_actions: true,
+                        checked: Some(self.selected_rows.contains(&key)),
+                        selecting,
                     };
-                    if row.show(ui).clicked() {
+                    let res = ui.push_id(key, |ui| row.show(ui)).inner;
+                    if res.toggled_check {
+                        toggle_check = Some(key);
+                    } else if let Some(act) = res.action {
+                        row_action = Some((key, vec![m.id], u64::from(!s.seen), act));
+                    } else if res.clicked {
                         open_hit = Some(m.id);
                     }
                 }
@@ -3011,40 +3425,207 @@ impl DesktopApp {
             if self.threads.is_empty() {
                 ui.add_space(40.0);
                 ui.vertical_centered(|ui| {
-                    icons::show(ui, Icon::Inbox, 32.0, p.muted_fg);
-                    let text =
-                        if self.label.is_some() { "Không có thư mang nhãn này." } else { "Không có thư." };
-                    ui.label(RichText::new(text).color(p.muted_fg));
+                    if first_syncing && self.label.is_none() {
+                        ui.spinner();
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("Đang tải thư…").color(p.muted_fg));
+                    } else {
+                        icons::show(ui, Icon::Inbox, 32.0, p.muted_fg);
+                        let text =
+                            if self.label.is_some() { "Không có thư mang nhãn này." } else { "Không có thư." };
+                        ui.label(RichText::new(text).color(p.muted_fg));
+                    }
                 });
+            } else if self.conversations {
+                for t in &self.threads {
+                    let name = |a: &vietmail_core_types::EmailAddress| {
+                        a.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| a.addr.clone())
+                    };
+                    let who = t.participants.iter().map(name).collect::<Vec<_>>().join(", ");
+                    let first = t.participants.first().map(name).unwrap_or_default();
+                    let date = texts::short_date(t.latest_at, now);
+                    let key = RowKey::Thread(t.id);
+                    let row = widgets::MailRow {
+                        who: &who,
+                        avatar: &first,
+                        subject: if t.subject.is_empty() { "(không có tiêu đề)" } else { &t.subject },
+                        snippet: &t.snippet,
+                        date: &date,
+                        unread: t.unread > 0,
+                        pinned: t.pinned,
+                        flagged: t.flagged,
+                        important: t.important,
+                        junk: t.junk,
+                        count: usize::try_from(t.total).unwrap_or(usize::MAX),
+                        selected: self.selected_thread == Some(t.id),
+                        compact,
+                        hover_actions: true,
+                        checked: Some(self.selected_rows.contains(&key)),
+                        selecting,
+                    };
+                    let res = ui.push_id(key, |ui| row.show(ui)).inner;
+                    if res.toggled_check {
+                        toggle_check = Some(key);
+                    } else if let Some(act) = res.action {
+                        row_action = Some((key, t.messages.clone(), t.unread, act));
+                    } else if res.clicked {
+                        open_thread = Some((t.id, t.messages.clone()));
+                    }
+                }
+            } else {
+                let mut flat_ids = flatten(&self.threads, &self.records, self.sort);
+                if self.pinned_first {
+                    flat_ids.sort_by_key(|id| {
+                        !self.records.get(id).is_some_and(|r| r.keywords.iter().any(|k| k.as_str() == Keyword::PINNED))
+                    });
+                }
+                for id in flat_ids {
+                    let key = RowKey::Message(id);
+                    let res = if let Some(record) = self.records.get(&id) {
+                        let s = MessageSummary::of(record);
+                        let date = texts::short_date(s.at, now);
+                        let row = widgets::MailRow {
+                            who: reading::sender_name(&s.from),
+                            avatar: &s.from,
+                            subject: &s.subject,
+                            snippet: "",
+                            date: &date,
+                            unread: !s.seen,
+                            pinned: s.pinned,
+                            flagged: s.flagged,
+                            important: s.important,
+                            junk: s.junk,
+                            count: 1,
+                            selected: self.open == [id],
+                            compact,
+                            hover_actions: true,
+                            checked: Some(self.selected_rows.contains(&key)),
+                            selecting,
+                        };
+                        let r = ui.push_id(key, |ui| row.show(ui)).inner;
+                        (r, u64::from(!s.seen))
+                    } else if let Some(t) = self.threads.iter().find(|t| t.messages.contains(&id)) {
+                        let name = |a: &vietmail_core_types::EmailAddress| {
+                            a.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| a.addr.clone())
+                        };
+                        let first = t.participants.first().map(name).unwrap_or_default();
+                        let date = texts::short_date(t.latest_at, now);
+                        let row = widgets::MailRow {
+                            who: &first,
+                            avatar: &first,
+                            subject: if t.subject.is_empty() { "(không có tiêu đề)" } else { &t.subject },
+                            snippet: "",
+                            date: &date,
+                            unread: t.unread > 0,
+                            pinned: t.pinned,
+                            flagged: t.flagged,
+                            important: t.important,
+                            junk: t.junk,
+                            count: 1,
+                            selected: self.open == [id],
+                            compact,
+                            hover_actions: true,
+                            checked: Some(self.selected_rows.contains(&key)),
+                            selecting,
+                        };
+                        let r = ui.push_id(key, |ui| row.show(ui)).inner;
+                        (r, u64::from(t.unread > 0))
+                    } else {
+                        continue;
+                    };
+                    let (r, unread) = res;
+                    if r.toggled_check {
+                        toggle_check = Some(key);
+                    } else if let Some(act) = r.action {
+                        row_action = Some((key, vec![id], unread, act));
+                    } else if r.clicked {
+                        open_hit = Some(id);
+                    }
+                }
             }
-            for t in &self.threads {
-                let name = |a: &vietmail_core_types::EmailAddress| {
-                    a.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| a.addr.clone())
-                };
-                let who = t.participants.iter().map(name).collect::<Vec<_>>().join(", ");
-                let first = t.participants.first().map(name).unwrap_or_default();
-                let date = texts::short_date(t.latest_at, now);
-                let row = widgets::MailRow {
-                    who: &who,
-                    avatar: &first,
-                    subject: if t.subject.is_empty() { "(không có tiêu đề)" } else { &t.subject },
-                    snippet: &t.snippet,
-                    date: &date,
-                    unread: t.unread > 0,
-                    pinned: t.pinned,
-                    flagged: t.flagged,
-                    important: t.important,
-                    junk: t.junk,
-                    count: usize::try_from(t.total).unwrap_or(usize::MAX),
-                    selected: self.selected_thread == Some(t.id),
-                    compact,
-                };
-                if row.show(ui).clicked() {
-                    open_thread = Some((t.id, t.messages.clone()));
+            if self.label.is_none() && has_server && !first_syncing && !self.paging.exhausted {
+                if self.paging.in_flight {
+                    egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Đang tải thư cũ hơn…").size(theme::SIZE_SMALL).color(p.muted_fg),
+                            );
+                        });
+                    });
+                } else if self.sort != ThreadSort::DateDesc {
+                    egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            if ui.button("Tải thêm thư cũ hơn").clicked() {
+                                load_more_clicked = true;
+                            }
+                        });
+                    });
                 }
             }
         });
+
+        let at_bottom = scroll.state.clamped_offset().y + scroll.inner_rect.height()
+            >= scroll.content_size.y - SCROLL_LOAD_THRESHOLD;
+        if at_bottom && !self.paging.was_at_bottom {
+            self.paging.armed = true;
+        }
+        self.paging.was_at_bottom = at_bottom;
+
+        if let (Some(account), Some(mailbox)) = (self.account, self.mailbox) {
+            if load_more_clicked && !self.paging.in_flight && !self.paging.exhausted && has_server && !first_syncing {
+                if self.threads.len() >= self.paging.local_limit {
+                    self.paging.local_limit = self.paging.local_limit.saturating_add(LOCAL_LIMIT_STEP);
+                    self.paging.armed = false;
+                    self.paging.growing_local = true;
+                    self.load_list();
+                } else {
+                    self.start_load_older(account, mailbox, LOAD_OLDER_PAGE);
+                }
+            } else if self.paging.retry_after.is_none_or(|t| Instant::now() >= t) {
+                let ctx = PagingContext {
+                    searching: self.hits.is_some(),
+                    label_view: self.label.is_some(),
+                    sort: self.sort,
+                    has_server,
+                    first_syncing,
+                };
+                match next_page(&self.paging, at_bottom, self.threads.len(), ctx) {
+                    PageStep::None => {}
+                    PageStep::GrowLocal => {
+                        self.paging.local_limit = self.paging.local_limit.saturating_add(LOCAL_LIMIT_STEP);
+                        self.paging.armed = false;
+                        self.paging.growing_local = true;
+                        self.load_list();
+                    }
+                    PageStep::LoadOlder { page_size } => self.start_load_older(account, mailbox, page_size),
+                }
+            }
+        }
+
+        if clear_selection {
+            self.selected_rows.clear();
+        }
+        if let Some(key) = toggle_check
+            && !self.selected_rows.remove(&key)
+        {
+            self.selected_rows.insert(key);
+        }
         if let Some(account) = self.account {
+            if let Some(act) = bulk_action {
+                self.selected_rows.clear();
+                match act {
+                    widgets::RowAction::Archive => self.archive_messages(account, bulk_ids),
+                    widgets::RowAction::Delete => self.delete_messages(account, bulk_ids),
+                    widgets::RowAction::ToggleRead => {
+                        self.set_messages_read(account, bulk_ids, toggle_read_target(bulk_unread));
+                    }
+                    widgets::RowAction::Snooze(choice) => self.snooze_messages(account, bulk_ids, choice),
+                }
+            }
+            if let Some((key, ids, unread, act)) = row_action {
+                self.apply_row_action(account, key, ids, unread, act);
+            }
             if let Some((id, messages)) = open_thread {
                 self.selected_thread = Some(id);
                 self.read(account, messages);
@@ -3057,7 +3638,7 @@ impl DesktopApp {
                 let query = self.submitted_search.clone();
                 self.query(
                     Tag::ServerHits(self.search_revision),
-                    Query::SearchServer { account, query, mailbox: None, page: PAGE },
+                    Query::SearchServer { account, query, mailbox: None, page: SERVER_SEARCH_PAGE },
                 );
             }
             if let Some(hit) = fetch_hit {
@@ -3321,6 +3902,100 @@ impl DesktopApp {
             self.changed("", None, Command::MoveMessage { account: *account, message: m.message, from: m.trash, to: m.from });
         }
         self.toast("Đã hoàn tác.", false);
+    }
+
+    /// Archives `ids` and offers a 5-second "Hoàn tác" toast (`Command::UnarchiveMessage`).
+    fn archive_messages(&mut self, account: AccountId, mut ids: Vec<MessageId>) {
+        // Only what sits in the open folder: archiving takes mail out of Hộp thư đến, never the
+        // user's own replies out of Đã gửi (the engine refuses those anyway).
+        if let Some(open) = self.mailbox {
+            ids.retain(|m| self.records.get(m).is_none_or(|r| r.mailboxes.contains(&open)));
+        }
+        if ids.is_empty() {
+            return;
+        }
+        let n = ids.len();
+        for &message in &ids {
+            self.remove_from_reader(message);
+            self.changed("", None, Command::ArchiveMessage { account, message });
+        }
+        let text = if n == 1 { "Đã lưu trữ.".to_owned() } else { format!("Đã lưu trữ {n} thư.") };
+        self.toasts.push(Toast {
+            text,
+            error: false,
+            until: Instant::now() + Duration::from_secs(u64::from(UNDO_SEND_SECONDS)),
+            undo: Some(UndoAction::Archive { account, messages: ids }),
+            sending: None,
+            detail: None,
+            show_detail: false,
+        });
+    }
+
+    /// Puts archived messages back into Hộp thư đến.
+    fn undo_archive(&mut self, action: &UndoAction) {
+        let UndoAction::Archive { account, messages } = action else { return };
+        self.toasts.retain(|t| t.undo.as_ref() != Some(action));
+        for &message in messages {
+            self.changed("", None, Command::UnarchiveMessage { account: *account, message });
+        }
+        self.toast("Đã hoàn tác.", false);
+    }
+
+    /// Marks `ids` as read (`read = true`) or unread (`read = false`) with one combined toast.
+    fn set_messages_read(&mut self, account: AccountId, ids: Vec<MessageId>, read: bool) {
+        if ids.is_empty() {
+            return;
+        }
+        if let Ok(seen) = Keyword::new(Keyword::SEEN) {
+            for message in ids {
+                self.changed("", None, Command::SetKeyword { account, message, keyword: seen.clone(), set: read });
+            }
+            self.toast(if read { "Đã đánh dấu đã đọc." } else { "Đã đánh dấu chưa đọc." }, false);
+        }
+    }
+
+    /// Snoozes `ids` until `choice.wake_at(now)` with one combined toast.
+    fn snooze_messages(&mut self, account: AccountId, ids: Vec<MessageId>, choice: reading::SnoozeChoice) {
+        if ids.is_empty() {
+            return;
+        }
+        let n = ids.len();
+        let wake_at = choice.wake_at(self.clock.now_utc());
+        for message in ids {
+            self.remove_from_reader(message);
+            self.changed("", None, Command::Snooze { account, message, wake_at });
+        }
+        let when = texts::date_time(wake_at);
+        let text = if n == 1 { format!("Đã tạm ẩn đến {when}.") } else { format!("Đã tạm ẩn {n} thư đến {when}.") };
+        self.toast(text, false);
+    }
+
+    /// Applies a hover-icon action from one list row.
+    fn apply_row_action(
+        &mut self,
+        account: AccountId,
+        key: RowKey,
+        ids: Vec<MessageId>,
+        unread: u64,
+        action: widgets::RowAction,
+    ) {
+        match action {
+            widgets::RowAction::Archive => {
+                self.selected_rows.remove(&key);
+                self.archive_messages(account, ids);
+            }
+            widgets::RowAction::Delete => {
+                self.selected_rows.remove(&key);
+                self.delete_messages(account, ids);
+            }
+            widgets::RowAction::ToggleRead => {
+                self.set_messages_read(account, ids, toggle_read_target(unread));
+            }
+            widgets::RowAction::Snooze(choice) => {
+                self.selected_rows.remove(&key);
+                self.snooze_messages(account, ids, choice);
+            }
+        }
     }
 
     /// "Xóa vĩnh viễn?": asked once, since Thùng rác has nothing to restore from afterwards.
@@ -3606,6 +4281,7 @@ impl DesktopApp {
         match undo {
             Some(UndoAction::Send(target)) => self.undo_send(target),
             Some(action @ UndoAction::Trash { .. }) => self.undo_trash(&action),
+            Some(action @ UndoAction::Archive { .. }) => self.undo_archive(&action),
             None => {}
         }
     }
@@ -3626,6 +4302,9 @@ impl eframe::App for DesktopApp {
             form.finishing = finishing && form.waiting();
         }
 
+        if self.accounts_loaded && !self.first_run() && ctx.input(|i| i.key_pressed(egui::Key::F5)) {
+            self.trigger_refresh();
+        }
         if self.first_run() {
             match sign_in::welcome(ui, self.google_ready, &self.sign_in, Instant::now()) {
                 Some(WelcomeAction::Google) => self.start_google(Purpose::Add),
@@ -3894,13 +4573,14 @@ pub fn thread_list_query(
     sort: ThreadSort,
     pinned_first: bool,
     focus: Option<vietmail_model::Focus>,
+    page: Page,
 ) -> Option<(Tag, Query)> {
     if let Some(label) = label {
-        let query = Query::ThreadsByLabel { account, label: label.to_owned(), sort, pinned_first, page: PAGE };
+        let query = Query::ThreadsByLabel { account, label: label.to_owned(), sort, pinned_first, page };
         return Some((Tag::LabelThreads(account, label.to_owned()), query));
     }
     let mailbox = mailbox?;
-    Some((Tag::Threads(account, mailbox), Query::Threads { account, mailbox, sort, pinned_first, page: PAGE, focus }))
+    Some((Tag::Threads(account, mailbox), Query::Threads { account, mailbox, sort, pinned_first, page, focus }))
 }
 
 /// Now, for callers that need it outside the app (kept on the engine's clock type).
@@ -4680,5 +5360,378 @@ mod tests {
         assert!(header_compact(960.0, false));
         assert!(header_compact(1100.0, true));
         assert!(toast_width(960.0) <= 420.0 && toast_width(320.0) <= 296.0);
+    }
+
+    #[test]
+    fn next_page_grows_local_or_loads_older_and_respects_all_guards() {
+        let base_ctx = PagingContext {
+            searching: false,
+            label_view: false,
+            sort: ThreadSort::DateDesc,
+            has_server: true,
+            first_syncing: false,
+        };
+        let mut p = OlderPaging::new(Some((AccountId::new(), MailboxId::new())));
+
+        // Enough local results -> grow local limit before hitting the server.
+        assert_eq!(next_page(&p, true, INITIAL_LOCAL_LIMIT, base_ctx), PageStep::GrowLocal);
+        assert_eq!(next_page(&p, true, INITIAL_LOCAL_LIMIT + 10, base_ctx), PageStep::GrowLocal);
+        // Fewer than local_limit -> local data exhausted, fetch older from server.
+        assert_eq!(
+            next_page(&p, true, INITIAL_LOCAL_LIMIT - 1, base_ctx),
+            PageStep::LoadOlder { page_size: LOAD_OLDER_PAGE }
+        );
+        assert_eq!(next_page(&p, true, 0, base_ctx), PageStep::LoadOlder { page_size: LOAD_OLDER_PAGE });
+
+        // Not at bottom -> None.
+        assert_eq!(next_page(&p, false, 10, base_ctx), PageStep::None);
+        // View guards -> None.
+        assert_eq!(next_page(&p, true, 10, PagingContext { searching: true, ..base_ctx }), PageStep::None);
+        assert_eq!(next_page(&p, true, 10, PagingContext { label_view: true, ..base_ctx }), PageStep::None);
+        assert_eq!(
+            next_page(&p, true, 10, PagingContext { sort: ThreadSort::DateAsc, ..base_ctx }),
+            PageStep::None
+        );
+        assert_eq!(
+            next_page(&p, true, 10, PagingContext { sort: ThreadSort::Sender, ..base_ctx }),
+            PageStep::None
+        );
+        assert_eq!(next_page(&p, true, 10, PagingContext { has_server: false, ..base_ctx }), PageStep::None);
+        assert_eq!(next_page(&p, true, 10, PagingContext { first_syncing: true, ..base_ctx }), PageStep::None);
+
+        // State guards -> None.
+        p.in_flight = true;
+        assert_eq!(next_page(&p, true, 10, base_ctx), PageStep::None);
+        p.in_flight = false;
+        p.exhausted = true;
+        assert_eq!(next_page(&p, true, 10, base_ctx), PageStep::None);
+        p.exhausted = false;
+        // Disarmed (e.g. after loaded == 0 && more_on_server): must not loop.
+        p.armed = false;
+        assert_eq!(next_page(&p, true, 10, base_ctx), PageStep::None);
+    }
+
+    #[test]
+    fn progressive_due_fires_every_one_and_a_half_seconds() {
+        let start = Instant::now();
+        assert!(!progressive_due(start, start));
+        assert!(!progressive_due(start, start + Duration::from_millis(1499)));
+        assert!(progressive_due(start, start + Duration::from_millis(1500)));
+        assert!(progressive_due(start, start + Duration::from_secs(3)));
+    }
+
+    fn stub_record(id: MessageId, sender: &str, subject: &str, at_ms: i64) -> MessageRecord {
+        MessageRecord {
+            id,
+            mailboxes: std::collections::BTreeSet::new(),
+            keywords: std::collections::BTreeSet::new(),
+            thread: None,
+            server_thread_id: None,
+            received_at: UtcTimestamp::from_millis(at_ms),
+            sent_at: Some(UtcTimestamp::from_millis(at_ms)),
+            subject: subject.into(),
+            from: vec![vietmail_core_types::EmailAddress {
+                name: Some(sender.into()),
+                addr: format!("{}@example.vn", sender.to_lowercase().replace(' ', ".")),
+            }],
+            to: Vec::new(),
+            cc: Vec::new(),
+            rfc_message_id: None,
+            in_reply_to: Vec::new(),
+            references: Vec::new(),
+            size: 128,
+            has_attachment: false,
+            encrypted: false,
+            bulk: false,
+            body: None,
+        }
+    }
+
+    fn stub_thread(messages: Vec<MessageId>, latest_ms: i64) -> ThreadView {
+        ThreadView {
+            id: vietmail_core_types::ThreadId::new(),
+            total: messages.len() as u64,
+            unread: 0,
+            messages,
+            participants: Vec::new(),
+            pinned: false,
+            flagged: false,
+            important: false,
+            junk: false,
+            subject: String::new(),
+            latest_at: UtcTimestamp::from_millis(latest_ms),
+            snippet: String::new(),
+        }
+    }
+
+    #[test]
+    fn flatten_orders_messages_deduplicates_and_keeps_older_at_bottom() {
+        let (m1, m2, m3, m4) = (MessageId::new(), MessageId::new(), MessageId::new(), MessageId::new());
+        let mut records = HashMap::new();
+        records.insert(m1, stub_record(m1, "Cường", "Báo cáo", 1_000));
+        records.insert(m2, stub_record(m2, "Anh", "Zalo", 2_000));
+        records.insert(m3, stub_record(m3, "Bình", "Án lệ", 3_000));
+        // A 3-message thread plus a second thread repeating m2 (must deduplicate).
+        let t1 = stub_thread(vec![m1, m2, m3], 3_000);
+        let t2 = stub_thread(vec![m2], 2_000);
+        let threads = vec![t1.clone(), t2];
+
+        assert_eq!(flatten(&threads, &records, ThreadSort::DateDesc), vec![m3, m2, m1]);
+        assert_eq!(flatten(&threads, &records, ThreadSort::DateAsc), vec![m1, m2, m3]);
+        assert_eq!(flatten(&threads, &records, ThreadSort::Sender), vec![m2, m3, m1]);
+        assert_eq!(flatten(&threads, &records, ThreadSort::Subject), vec![m1, m2, m3]);
+
+        // Loading an older message appends at the end in DateDesc so the visible top never jumps.
+        records.insert(m4, stub_record(m4, "Dũng", "Cũ hơn", 500));
+        let with_older = vec![t1, stub_thread(vec![m4], 500)];
+        let flat = flatten(&with_older, &records, ThreadSort::DateDesc);
+        assert_eq!(flat, vec![m3, m2, m1, m4], "newer prefix stays fixed at the top and older appends at the bottom");
+    }
+
+    #[test]
+    fn bulk_targets_and_toggle_read_target_cover_grouped_flat_and_search() {
+        let (m1, m2, m3, m4) = (MessageId::new(), MessageId::new(), MessageId::new(), MessageId::new());
+        let t1 = stub_thread(vec![m1, m2], 2_000);
+        let t2 = stub_thread(vec![m2, m3], 3_000);
+        let threads = vec![t1.clone(), t2.clone()];
+
+        // Grouped: expands selected threads to all their messages without duplicates.
+        let sel_grouped: HashSet<RowKey> = [RowKey::Thread(t1.id), RowKey::Thread(t2.id)].into_iter().collect();
+        assert_eq!(bulk_targets(&sel_grouped, &threads, true), vec![m1, m2, m3]);
+
+        // Flat: returns only the selected message IDs.
+        let sel_flat: HashSet<RowKey> = [RowKey::Message(m1), RowKey::Message(m3)].into_iter().collect();
+        assert_eq!(bulk_targets(&sel_flat, &threads, false), vec![m1, m3]);
+
+        // Search hit (not in `threads`): still included.
+        let sel_hit: HashSet<RowKey> = [RowKey::Message(m4)].into_iter().collect();
+        assert_eq!(bulk_targets(&sel_hit, &threads, false), vec![m4]);
+
+        // Toggle read target: unread > 0 -> mark read (true), else mark unread (false).
+        assert!(!toggle_read_target(0));
+        assert!(toggle_read_target(1));
+        assert!(toggle_read_target(5));
+    }
+
+    #[test]
+    fn older_loaded_updates_paging_ignores_stale_folder_and_handles_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let account = rig.account;
+        rig.until(|app| app.mailbox.is_some() && !app.threads.is_empty());
+        let inbox = rig.app.mailbox.unwrap();
+        let other = MailboxId::new();
+
+        // Simulate in-flight LoadOlder for inbox.
+        rig.app.paging = OlderPaging::new(Some((account, inbox)));
+        rig.app.paging.in_flight = true;
+        rig.app.paging.armed = false;
+        let limit_before = rig.app.paging.local_limit;
+
+        // Stale answer from another folder is ignored.
+        rig.app.on_done(
+            Tag::Older(account, other),
+            Done::Command(CommandResult::OlderLoaded { loaded: 5, more_on_server: false }),
+        );
+        assert!(rig.app.paging.in_flight, "stale folder result must not clear current in_flight");
+        assert!(!rig.app.paging.exhausted);
+        assert_eq!(rig.app.paging.local_limit, limit_before);
+
+        // Real answer with loaded = 3, more_on_server = false.
+        rig.app.on_done(
+            Tag::Older(account, inbox),
+            Done::Command(CommandResult::OlderLoaded { loaded: 3, more_on_server: false }),
+        );
+        assert!(!rig.app.paging.in_flight);
+        assert!(rig.app.paging.exhausted);
+        assert_eq!(rig.app.paging.local_limit, limit_before + 3);
+        let ctx = PagingContext {
+            searching: false,
+            label_view: false,
+            sort: ThreadSort::DateDesc,
+            has_server: true,
+            first_syncing: false,
+        };
+        assert_eq!(next_page(&rig.app.paging, true, rig.app.threads.len(), ctx), PageStep::None);
+
+        // loaded == 0 && more_on_server == true leaves armed = false so it never loops.
+        rig.app.paging = OlderPaging::new(Some((account, inbox)));
+        rig.app.paging.in_flight = true;
+        rig.app.on_done(
+            Tag::Older(account, inbox),
+            Done::Command(CommandResult::OlderLoaded { loaded: 0, more_on_server: true }),
+        );
+        assert!(!rig.app.paging.in_flight && !rig.app.paging.exhausted && !rig.app.paging.armed);
+        assert_eq!(next_page(&rig.app.paging, true, rig.app.threads.len(), ctx), PageStep::None);
+
+        // InvalidInput marks exhausted silently (no toast).
+        rig.app.toasts.clear();
+        rig.app.paging = OlderPaging::new(Some((account, inbox)));
+        rig.app.paging.in_flight = true;
+        rig.app.on_error(
+            Tag::Older(account, inbox),
+            &ErrorCode::InvalidInput { field: vietmail_core_types::InputField::Mailbox },
+        );
+        assert!(rig.app.paging.exhausted && !rig.app.paging.in_flight && rig.app.toasts.is_empty());
+
+        // Transient failure: first time arms without toast, second time shows an error toast.
+        rig.app.paging = OlderPaging::new(Some((account, inbox)));
+        rig.app.paging.in_flight = true;
+        rig.app.on_error(Tag::Older(account, inbox), &ErrorCode::NetworkUnavailable);
+        assert!(rig.app.paging.armed && !rig.app.paging.in_flight && rig.app.toasts.is_empty());
+        rig.app.paging.in_flight = true;
+        rig.app.on_error(Tag::Older(account, inbox), &ErrorCode::NetworkUnavailable);
+        assert!(rig.app.paging.armed && rig.app.toasts.iter().any(|t| t.error));
+    }
+
+    #[test]
+    fn f5_refreshes_quietly_and_first_sync_reloads_progressively_without_toast() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let account = rig.account;
+        rig.until(|app| app.mailbox.is_some() && !app.threads.is_empty());
+        rig.app.toasts.clear();
+
+        // F5 / trigger_refresh reloads quietly with no success toast.
+        let fetches_before = rig.app.fetches;
+        rig.app.trigger_refresh();
+        assert!(rig.app.fetches > fetches_before, "refresh queried the list again");
+        assert!(rig.app.toasts.is_empty(), "refresh does not show a success toast");
+        // Successful SyncNow via Tag::Changed { toast: "" } also produces no toast.
+        rig.app.on_done(
+            Tag::Changed { toast: String::new(), reread: None },
+            Done::Command(CommandResult::Synced { report: vietmail_engine::SyncReport::default() }),
+        );
+        assert!(rig.app.toasts.is_empty());
+
+        // First sync: periodically triggers quiet reload without re-running active search.
+        rig.search_a_message();
+        rig.app.dirty = false;
+        rig.app.dirty_quiet = false;
+        let search_before = rig.app.search_request;
+        let fetches_before = rig.app.fetches;
+        rig.app.syncing.push((account, "test@vietsoft.vn".into()));
+        rig.app.last_progressive = Instant::now().checked_sub(PROGRESSIVE_REFRESH).unwrap();
+        rig.app.last_refresh = Instant::now().checked_sub(REFRESH_DEBOUNCE).unwrap();
+        rig.app.handle(&rig.ctx);
+        assert!(rig.app.fetches > fetches_before, "progressive reload fetched the list");
+        assert_eq!(rig.app.search_request, search_before, "progressive reload does not re-run search");
+
+        // Finishing FirstSync removes syncing entry with no "Đã đồng bộ" toast.
+        rig.app.toasts.clear();
+        rig.app.on_done(
+            Tag::FirstSync(account),
+            Done::Command(CommandResult::Synced {
+                report: vietmail_engine::SyncReport { new_messages: 12, ..Default::default() },
+            }),
+        );
+        assert!(rig.app.syncing.is_empty());
+        assert!(rig.app.toasts.is_empty(), "FirstSync no longer shows a synced toast");
+    }
+
+    #[test]
+    fn archive_from_reading_pane_and_list_offers_undo_that_restores_to_inbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let account = rig.account;
+        rig.until(|app| {
+            app.mailbox.is_some()
+                && !app.records.is_empty()
+                && app.mailboxes.iter().any(|m| m.record.role == Some(MailboxRole::Inbox))
+        });
+        let inbox =
+            rig.app.mailboxes.iter().find(|m| m.record.role == Some(MailboxRole::Inbox)).map(|m| m.record.id).unwrap();
+        let target = rig.app.records.values().find(|r| r.mailboxes.contains(&inbox)).map(|r| r.id).expect("a message");
+        let (runtime, host) = (Arc::clone(&rig.runtime), Arc::clone(&rig.host));
+        let folders = move || {
+            let q = Query::Message { account, message: target };
+            let QueryResult::Message { message: Some(r) } = runtime.block_on(host.engine().query(q)).unwrap() else {
+                panic!("the message is still stored")
+            };
+            r.mailboxes
+        };
+        let wait = |rig: &mut Rig, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !done() {
+                assert!(Instant::now() < deadline, "the engine did not apply archive/unarchive");
+                rig.app.handle(&rig.ctx);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // 1. Reading-pane archive produces 5-second Hoàn tác toast and UnarchiveMessage brings it back.
+        rig.app.open = vec![target];
+        rig.app.on_read_intent(target, ReadIntent::Archive);
+        assert!(rig.app.open.is_empty());
+        let undo = rig.app.toasts.iter().find_map(|t| t.undo.clone()).expect("archive undo toast");
+        assert_eq!(undo, UndoAction::Archive { account, messages: vec![target] });
+        wait(&mut rig, &|| !folders().contains(&inbox));
+
+        rig.app.undo_archive(&undo);
+        assert!(rig.app.toasts.iter().all(|t| t.undo.is_none()));
+        wait(&mut rig, &|| folders().contains(&inbox));
+
+        // 2. List hover/bulk archive reuses the same UndoAction::Archive flow.
+        rig.app.toasts.clear();
+        rig.app.apply_row_action(account, RowKey::Message(target), vec![target], 0, widgets::RowAction::Archive);
+        let undo2 = rig.app.toasts.iter().find_map(|t| t.undo.clone()).expect("list archive undo toast");
+        assert_eq!(undo2, UndoAction::Archive { account, messages: vec![target] });
+        wait(&mut rig, &|| !folders().contains(&inbox));
+
+        rig.app.undo_archive(&undo2);
+        wait(&mut rig, &|| folders().contains(&inbox));
+    }
+
+    #[test]
+    fn list_delete_reuses_trash_undo_and_asks_before_purging_in_trash() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let account = rig.account;
+        rig.until(|app| {
+            app.mailbox.is_some()
+                && !app.records.is_empty()
+                && app.mailboxes.iter().any(|m| m.record.role == Some(MailboxRole::Trash))
+        });
+        let inbox = rig.app.mailbox.unwrap();
+        let trash =
+            rig.app.mailboxes.iter().find(|m| m.record.role == Some(MailboxRole::Trash)).map(|m| m.record.id).unwrap();
+        let target = rig.app.records.values().find(|r| r.mailboxes.contains(&inbox)).map(|r| r.id).expect("a message");
+        let (runtime, host) = (Arc::clone(&rig.runtime), Arc::clone(&rig.host));
+        let folders = move || {
+            let q = Query::Message { account, message: target };
+            let QueryResult::Message { message: Some(r) } = runtime.block_on(host.engine().query(q)).unwrap() else {
+                panic!("the message is still stored")
+            };
+            r.mailboxes
+        };
+        let wait = |rig: &mut Rig, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !done() {
+                assert!(Instant::now() < deadline, "the engine did not apply list delete");
+                rig.app.handle(&rig.ctx);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        rig.app.selected_rows.insert(RowKey::Message(target));
+        rig.app.apply_row_action(account, RowKey::Message(target), vec![target], 0, widgets::RowAction::Delete);
+        assert!(!rig.app.selected_rows.contains(&RowKey::Message(target)));
+        let undo = rig.app.toasts.iter().find_map(|t| t.undo.clone()).expect("Hoàn tác");
+        assert_eq!(undo, UndoAction::Trash { account, moves: vec![TrashMove { message: target, from: inbox, trash }] });
+        wait(&mut rig, &|| {
+            let f = folders();
+            f.contains(&trash) && !f.contains(&inbox)
+        });
+
+        rig.app.undo_trash(&undo);
+        wait(&mut rig, &|| {
+            let f = folders();
+            f.contains(&inbox) && !f.contains(&trash)
+        });
+
+        // In Trash, list delete asks for permanent purge confirmation.
+        rig.app.mailbox = Some(trash);
+        rig.app.apply_row_action(account, RowKey::Message(target), vec![target], 0, widgets::RowAction::Delete);
+        assert_eq!(rig.app.pending_purge, Some((account, vec![target])));
     }
 }

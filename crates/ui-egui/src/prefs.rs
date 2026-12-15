@@ -45,12 +45,20 @@ pub enum Density {
 
 /// Everything the window remembers between runs. Missing fields take their defaults and unknown
 /// fields from older builds (e.g. `undo_send_seconds`) are ignored, so saved files always load.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
     pub theme: Theme,
     pub pane: Pane,
     pub density: Density,
+    /// Group messages by conversation in the list (on by default).
+    pub conversations: bool,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self { theme: Theme::default(), pane: Pane::default(), density: Density::default(), conversations: true }
+    }
 }
 
 impl Prefs {
@@ -102,7 +110,7 @@ mod tests {
     #[test]
     fn preferences_round_trip_through_the_data_directory() {
         let dir = tempfile::tempdir().unwrap();
-        let prefs = Prefs { theme: Theme::Dark, pane: Pane::Bottom, density: Density::Compact };
+        let prefs = Prefs { theme: Theme::Dark, pane: Pane::Bottom, density: Density::Compact, conversations: false };
         prefs.save(dir.path()).unwrap();
         assert_eq!(Prefs::load(dir.path()), prefs);
         assert!(!dir.path().join("ui-prefs.json.tmp").exists(), "the temporary file is renamed away");
@@ -124,24 +132,38 @@ mod tests {
         assert_eq!(Prefs::parse(br#"{"theme":"purple"}"#), Prefs::default(), "an unknown value is not guessed");
         let defaults = Prefs::default();
         assert_eq!(defaults.theme, Theme::Light);
-        assert_eq!((defaults.pane, defaults.density), (Pane::Right, Density::Comfortable));
+        assert_eq!((defaults.pane, defaults.density, defaults.conversations), (Pane::Right, Density::Comfortable, true));
     }
 
     #[test]
     fn missing_fields_keep_their_defaults() {
         let prefs = Prefs::parse(br#"{"theme":"dark"}"#);
         assert_eq!(prefs, Prefs { theme: Theme::Dark, ..Prefs::default() });
+        assert!(prefs.conversations, "old prefs without conversations default to true");
     }
 
     #[test]
     fn old_prefs_with_removed_undo_send_seconds_still_load() {
         let legacy = br#"{"theme":"dark","undo_send_seconds":20,"pane":"bottom","density":"compact"}"#;
         let prefs = Prefs::parse(legacy);
-        assert_eq!(prefs, Prefs { theme: Theme::Dark, pane: Pane::Bottom, density: Density::Compact });
+        assert_eq!(
+            prefs,
+            Prefs { theme: Theme::Dark, pane: Pane::Bottom, density: Density::Compact, conversations: true }
+        );
 
         // Out-of-range or unexpected legacy values are also ignored without failing the file.
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(Prefs::path(dir.path()), br#"{"theme":"dark","undo_send_seconds":600}"#).unwrap();
         assert_eq!(Prefs::load(dir.path()), Prefs { theme: Theme::Dark, ..Prefs::default() });
+    }
+
+    #[test]
+    fn conversations_off_survives_save_and_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefs = Prefs { conversations: false, ..Prefs::default() };
+        prefs.save(dir.path()).unwrap();
+        let loaded = Prefs::load(dir.path());
+        assert!(!loaded.conversations);
+        assert_eq!(loaded, prefs);
     }
 }

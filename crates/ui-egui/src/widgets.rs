@@ -561,9 +561,44 @@ pub fn account_row(ui: &mut Ui, address: &str, status: Option<(&str, Tone)>, sel
     named(response, ui, &label, Some(selected)).on_hover_text(address)
 }
 
-/// One row of the conversation list (Artboard 7): initials avatar, sender and time, subject,
-/// and in the comfortable density a one-line snippet. The open row is tinted with a 3px brand
-/// bar at its left.
+/// What the user triggered directly from a row's hover action icons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowAction {
+    Archive,
+    Delete,
+    ToggleRead,
+    Snooze(crate::reading::SnoozeChoice),
+}
+
+/// Outcome of drawing a [`MailRow`]. Clicking the checkbox or an action icon never sets `clicked`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RowResponse {
+    pub clicked: bool,
+    pub toggled_check: bool,
+    pub action: Option<RowAction>,
+}
+
+/// The 4 hover-action icon rects at the right edge of row 1 (`Archive`, `Delete`, `ToggleRead`,
+/// `Snooze`), laid out left to right.
+#[must_use]
+pub fn action_rects(row_rect: Rect, pad_x: f32, pad_y: f32) -> [Rect; 4] {
+    const SIZE: f32 = 24.0;
+    const GAP: f32 = 2.0;
+    let center_y = row_rect.top() + pad_y + 10.0;
+    let top = (center_y - SIZE / 2.0).max(row_rect.top() + 2.0);
+    let right = row_rect.right() - pad_x;
+    let mut rects = [Rect::NOTHING; 4];
+    for (i, slot) in rects.iter_mut().enumerate() {
+        let from_right = (3 - i) as f32;
+        let max_x = right - from_right * (SIZE + GAP);
+        *slot = Rect::from_min_size(egui::pos2(max_x - SIZE, top), Vec2::splat(SIZE));
+    }
+    rects
+}
+
+/// One row of the conversation list (Artboard 7): initials avatar (or multi-select checkbox on
+/// hover / while selecting), sender and time (or 4 hover action icons), subject, and in the
+/// comfortable density a one-line snippet. The open row is tinted with a 3px brand bar at its left.
 pub struct MailRow<'a> {
     /// Who the row is from (participants of a conversation).
     pub who: &'a str,
@@ -581,10 +616,17 @@ pub struct MailRow<'a> {
     pub count: usize,
     pub selected: bool,
     pub compact: bool,
+    /// Show the 4 quick-action icons at the right edge while the row is hovered.
+    pub hover_actions: bool,
+    /// Multi-select checkbox state (`None`: row is not checkable).
+    pub checked: Option<bool>,
+    /// True while at least one row in the list is checked (keeps every row's checkbox visible).
+    pub selecting: bool,
 }
 
 impl MailRow<'_> {
-    pub fn show(&self, ui: &mut Ui) -> Response {
+    #[allow(clippy::too_many_lines)] // row layout, hover icons, snooze popup, checkbox
+    pub fn show(&self, ui: &mut Ui) -> RowResponse {
         let p = Palette::get(ui);
         let (pad_y, pad_x, av): (f32, f32, f32) = if self.compact { (8.0, 12.0, 30.0) } else { (12.0, 16.0, 36.0) };
         let line: f32 = 20.0;
@@ -592,37 +634,126 @@ impl MailRow<'_> {
         let height = (pad_y * 2.0 + line * lines + 2.0 * (lines - 1.0)).max(av + pad_y * 2.0);
         let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
         if !ui.is_rect_visible(rect) {
-            return response;
+            return RowResponse::default();
         }
-        let painter = ui.painter();
-        let fill = if self.selected {
+        let snooze_popup_id = response.id.with("snooze_popup");
+        let snooze_open = egui::Popup::is_id_open(ui.ctx(), snooze_popup_id);
+        let row_hovered = response.hovered() || ui.rect_contains_pointer(rect);
+        let show_actions = self.hover_actions && (row_hovered || snooze_open);
+        let is_checked = self.checked == Some(true);
+        let show_checkbox = match self.checked {
+            Some(true) => true,
+            Some(false) => self.selecting || row_hovered || snooze_open,
+            None => false,
+        };
+
+        let fill = if self.selected || is_checked {
             p.brand_tint_bg
-        } else if response.hovered() {
+        } else if row_hovered || snooze_open {
             p.bg
         } else {
             p.card
         };
-        painter.rect_filled(rect, 0.0, fill);
-        painter.rect_filled(Rect::from_min_size(rect.min, vec2(rect.width(), 1.0)), 0.0, p.muted);
+        ui.painter().rect_filled(rect, 0.0, fill);
+        ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2(rect.width(), 1.0)), 0.0, p.muted);
         if self.selected {
-            painter.rect_filled(Rect::from_min_size(rect.min, vec2(3.0, rect.height())), 0.0, p.brand);
+            ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2(3.0, rect.height())), 0.0, p.brand);
         }
+
         let av_rect = Rect::from_min_size(egui::pos2(rect.left() + pad_x, rect.top() + pad_y), Vec2::splat(av));
-        paint_avatar(ui, av_rect, self.avatar, if self.compact { 8.0 } else { 10.0 });
+        let mut toggled_check = false;
+        let mut action = None;
+        let mut snooze_clicked = false;
+
+        if show_checkbox {
+            let check_resp = ui.interact(av_rect, response.id.with("check"), Sense::click());
+            let box_rect = Rect::from_center_size(av_rect.center(), Vec2::splat(18.0));
+            if is_checked {
+                ui.painter().rect_filled(box_rect, theme::radius(4.0), p.brand);
+                icons::paint(
+                    ui.painter(),
+                    Rect::from_center_size(box_rect.center(), Vec2::splat(13.0)),
+                    Icon::Check,
+                    Color32::WHITE,
+                );
+            } else {
+                let box_fill = if check_resp.hovered() { p.muted } else { p.card };
+                let stroke_color = if check_resp.hovered() { p.brand } else { p.muted_fg };
+                ui.painter().rect_filled(box_rect, theme::radius(4.0), box_fill);
+                ui.painter().rect_stroke(
+                    box_rect,
+                    theme::radius(4.0),
+                    Stroke::new(1.5, stroke_color),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if check_resp.clicked() {
+                toggled_check = true;
+            }
+            let tip = if is_checked { "Bỏ chọn" } else { "Chọn" };
+            named(check_resp, ui, tip, Some(is_checked)).on_hover_text(tip);
+        } else {
+            paint_avatar(ui, av_rect, self.avatar, if self.compact { 8.0 } else { 10.0 });
+        }
 
         let left = av_rect.right() + 12.0;
         let right = rect.right() - pad_x;
         let weight = if self.unread { theme::bold_family() } else { theme::medium_family() };
         let mut y = rect.top() + pad_y;
 
-        // Row 1: sender … indicators, time.
-        let date = painter.layout_no_wrap(
-            self.date.to_owned(),
-            FontId::new(theme::SIZE_SMALL, FontFamily::Proportional),
-            p.muted_fg,
-        );
-        let mut x = right - date.size().x;
-        painter.galley(egui::pos2(x, y + (line - date.size().y) / 2.0), date, p.muted_fg);
+        // Row 1: sender … indicators, time (or the 4 hover action icons).
+        let mut x = if show_actions {
+            let rects = action_rects(rect, pad_x, pad_y);
+            let (read_icon, read_tip) =
+                if self.unread { (Icon::MailOpen, "Đánh dấu đã đọc") } else { (Icon::Mail, "Đánh dấu chưa đọc") };
+            let items = [
+                (Icon::Archive, "Lưu trữ", Some(RowAction::Archive)),
+                (Icon::Trash, "Xóa", Some(RowAction::Delete)),
+                (read_icon, read_tip, Some(RowAction::ToggleRead)),
+                (Icon::Clock, "Tạm ẩn", None),
+            ];
+            for (i, ((icon, tip, act), r)) in items.into_iter().zip(rects).enumerate() {
+                let resp = ui.interact(r, response.id.with(("act", i)), Sense::click());
+                let active = resp.hovered() || (i == 3 && snooze_open);
+                if active {
+                    ui.painter().rect_filled(r, theme::radius(theme::R_SM), p.muted);
+                }
+                let fg = if i == 1 && resp.hovered() {
+                    p.danger
+                } else if active {
+                    p.heading
+                } else {
+                    p.muted_fg
+                };
+                icons::paint(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(16.0)), icon, fg);
+                if i == 3 {
+                    if resp.clicked() {
+                        snooze_clicked = true;
+                    }
+                    egui::Popup::menu(&resp).id(snooze_popup_id).width(190.0).show(|ui| {
+                        for choice in crate::reading::SnoozeChoice::ALL {
+                            if ui.button(choice.label()).clicked() {
+                                action = Some(RowAction::Snooze(choice));
+                            }
+                        }
+                    });
+                } else if resp.clicked() {
+                    action = act;
+                }
+                named(resp, ui, tip, None).on_hover_text(tip);
+            }
+            rects[0].left() - 4.0
+        } else {
+            let date = ui.painter().layout_no_wrap(
+                self.date.to_owned(),
+                FontId::new(theme::SIZE_SMALL, FontFamily::Proportional),
+                p.muted_fg,
+            );
+            let date_x = right - date.size().x;
+            ui.painter().galley(egui::pos2(date_x, y + (line - date.size().y) / 2.0), date, p.muted_fg);
+            date_x
+        };
+
         let mut marks: Vec<(Icon, Color32)> = Vec::new();
         if self.junk {
             marks.push((Icon::Junk, p.danger));
@@ -641,34 +772,36 @@ impl MailRow<'_> {
                 break;
             }
             x -= 20.0;
-            icons::paint(painter, Rect::from_min_size(egui::pos2(x, y + 3.0), Vec2::splat(14.0)), icon, color);
+            icons::paint(ui.painter(), Rect::from_min_size(egui::pos2(x, y + 3.0), Vec2::splat(14.0)), icon, color);
         }
-        if self.count > 1 {
-            let g = painter.layout_no_wrap(self.count.to_string(), FontId::new(11.5, theme::bold_family()), p.muted_fg);
+        if self.count > 1 && x >= left + 36.0 {
+            let g =
+                ui.painter().layout_no_wrap(self.count.to_string(), FontId::new(11.5, theme::bold_family()), p.muted_fg);
             let w = g.size().x + 10.0;
             x -= w + 6.0;
             let r = Rect::from_min_size(egui::pos2(x, y + 2.0), vec2(w, 16.0));
-            painter.rect_filled(r, theme::radius(theme::R_PILL), p.muted);
-            painter.galley(r.center() - g.size() / 2.0, g, p.muted_fg);
+            ui.painter().rect_filled(r, theme::radius(theme::R_PILL), p.muted);
+            ui.painter().galley(r.center() - g.size() / 2.0, g, p.muted_fg);
         }
         let who = one_line(ui, self.who, FontId::new(theme::SIZE_BODY, weight.clone()), p.heading, x - 8.0 - left);
-        painter.galley(egui::pos2(left, y + (line - who.size().y) / 2.0), who, p.heading);
+        ui.painter().galley(egui::pos2(left, y + (line - who.size().y) / 2.0), who, p.heading);
         y += line + 2.0;
 
         // Row 2: subject.
         let subject = one_line(ui, self.subject, FontId::new(theme::SIZE_BODY, weight), p.heading, right - left);
-        painter.galley(egui::pos2(left, y + (line - subject.size().y) / 2.0), subject, p.heading);
+        ui.painter().galley(egui::pos2(left, y + (line - subject.size().y) / 2.0), subject, p.heading);
         y += line + 2.0;
 
         // Row 3: snippet.
         if !self.compact && !self.snippet.is_empty() {
             let snippet =
                 one_line(ui, self.snippet, FontId::new(13.0, FontFamily::Proportional), p.muted_fg, right - left);
-            painter.galley(egui::pos2(left, y + (line - snippet.size().y) / 2.0), snippet, p.muted_fg);
+            ui.painter().galley(egui::pos2(left, y + (line - snippet.size().y) / 2.0), snippet, p.muted_fg);
         }
         if response.has_focus() {
-            painter.rect_stroke(rect, 0.0, Stroke::new(2.0, p.ring), egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(rect, 0.0, Stroke::new(2.0, p.ring), egui::StrokeKind::Inside);
         }
+        let clicked = response.clicked() && !toggled_check && action.is_none() && !snooze_clicked;
         let states = [
             (self.unread, "Chưa đọc"),
             (self.junk, "Thư rác"),
@@ -685,7 +818,8 @@ impl MailRow<'_> {
             label.push_str(&state);
             response.on_hover_text(state)
         };
-        named(response, ui, &label, Some(self.selected))
+        named(response, ui, &label, Some(self.selected));
+        RowResponse { clicked, toggled_check, action }
     }
 }
 
@@ -738,5 +872,111 @@ mod tests {
         for c in AVATAR_COLORS {
             assert!(theme::contrast(Color32::WHITE, c) >= 4.5, "{c:?}");
         }
+    }
+
+    #[test]
+    fn action_rects_fit_inside_row_left_to_right_without_overlap() {
+        for (pad_x, pad_y, h) in [(16.0, 12.0, 88.0), (12.0, 8.0, 58.0)] {
+            let row = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(320.0, h));
+            let rects = action_rects(row, pad_x, pad_y);
+            let mut prev_right: Option<f32> = None;
+            for (i, r) in rects.into_iter().enumerate() {
+                assert!(row.contains_rect(r), "icon {i} stays inside row: {r:?}");
+                if let Some(pr) = prev_right {
+                    assert!(pr < r.left(), "icons {i}-1 and {i} do not overlap");
+                }
+                prev_right = Some(r.right());
+            }
+            let [_, _, _, last] = rects;
+            assert!((last.right() - (row.right() - pad_x)).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn mail_row_click_on_hover_icon_or_checkbox_does_not_open_row() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx, false);
+        let draw = |ctx: &egui::Context, input: egui::RawInput, checked: bool, selecting: bool| -> (RowResponse, Rect) {
+            let mut out = RowResponse::default();
+            let mut row_rect = Rect::NOTHING;
+            let mut input = input;
+            input.screen_rect = Some(Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(340.0, 200.0)));
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+                    ui.set_max_width(340.0);
+                    let before = ui.cursor().min;
+                    let row = MailRow {
+                        who: "Nguyễn Minh Anh",
+                        avatar: "Nguyễn Minh Anh",
+                        subject: "Báo cáo tuần",
+                        snippet: "Nội dung tóm tắt",
+                        date: "09:30",
+                        unread: true,
+                        pinned: false,
+                        flagged: false,
+                        important: false,
+                        junk: false,
+                        count: 2,
+                        selected: false,
+                        compact: false,
+                        hover_actions: true,
+                        checked: Some(checked),
+                        selecting,
+                    };
+                    out = row.show(ui);
+                    let after = ui.min_rect();
+                    row_rect = Rect::from_min_max(before, after.max);
+                });
+            });
+            output.textures_delta.clear();
+            (out, row_rect)
+        };
+        let click_at = |ctx: &egui::Context, pos: egui::Pos2, checked: bool, selecting: bool| -> RowResponse {
+            // Frame 1: hover over target so hover icons / checkbox are laid out.
+            let mut hover = egui::RawInput::default();
+            hover.events.push(egui::Event::PointerMoved(pos));
+            let _ = draw(ctx, hover, checked, selecting);
+            // Frame 2: press.
+            let mut down = egui::RawInput::default();
+            down.events.push(egui::Event::PointerMoved(pos));
+            down.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = draw(ctx, down, checked, selecting);
+            // Frame 3: release -> click.
+            let mut up = egui::RawInput::default();
+            up.events.push(egui::Event::PointerMoved(pos));
+            up.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            draw(ctx, up, checked, selecting).0
+        };
+
+        // Warm-up layout frame to learn exact row_rect.
+        let (_, row_rect) = draw(&ctx, egui::RawInput::default(), false, false);
+        let [archive_rect, delete_rect, toggle_rect, _] = action_rects(row_rect, 16.0, 12.0);
+
+        let archive = click_at(&ctx, archive_rect.center(), false, false);
+        assert_eq!(archive, RowResponse { clicked: false, toggled_check: false, action: Some(RowAction::Archive) });
+
+        let delete = click_at(&ctx, delete_rect.center(), false, false);
+        assert_eq!(delete, RowResponse { clicked: false, toggled_check: false, action: Some(RowAction::Delete) });
+
+        let toggle = click_at(&ctx, toggle_rect.center(), false, false);
+        assert_eq!(toggle, RowResponse { clicked: false, toggled_check: false, action: Some(RowAction::ToggleRead) });
+
+        let av_center = egui::pos2(row_rect.left() + 16.0 + 18.0, row_rect.top() + 12.0 + 18.0);
+        let check = click_at(&ctx, av_center, false, false);
+        assert_eq!(check, RowResponse { clicked: false, toggled_check: true, action: None });
+
+        let body_pos = egui::pos2(row_rect.left() + 120.0, row_rect.top() + 44.0);
+        let open = click_at(&ctx, body_pos, false, false);
+        assert_eq!(open, RowResponse { clicked: true, toggled_check: false, action: None });
     }
 }

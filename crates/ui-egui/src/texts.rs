@@ -570,21 +570,6 @@ pub mod google {
     pub const NOT_PACKAGED: &str = "Bản VietMail này thiếu cấu hình đăng nhập Google (lỗi đóng gói). Hãy báo bên \
          phát hành VietMail; trong lúc chờ, bạn vẫn có thể xem thử hộp thư mẫu hoặc thêm tài khoản khác.";
 
-    /// The progress line while an account just signed in syncs for the first time.
-    #[must_use]
-    pub fn syncing(address: &str) -> String {
-        format!("Đang đồng bộ {address}… Thư mới hiện dần trong Hộp thư đến.")
-    }
-
-    /// The first sync of an account just signed in finished.
-    #[must_use]
-    pub fn synced(address: &str, new_messages: u32) -> String {
-        match new_messages {
-            0 => format!("Đã đồng bộ {address}."),
-            n => format!("Đã đồng bộ {address}: {n} thư mới."),
-        }
-    }
-
     /// "Hết hạn sau m:ss" for the browser wait.
     #[must_use]
     pub fn countdown(seconds_left: u64) -> String {

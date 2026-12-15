@@ -40,6 +40,7 @@ pub enum Icon {
     ChevronDown,
     Plus,
     Mail,
+    MailOpen,
     Alert,
     Info,
     Lock,
@@ -279,6 +280,10 @@ fn parts(icon: Icon) -> Vec<Part> {
         Icon::ArrowLeft => vec![line(&[(19.0, 12.0), (5.0, 12.0)]), line(&[(11.0, 6.0), (5.0, 12.0), (11.0, 18.0)])],
         Icon::Plus => vec![line(&[(12.0, 5.0), (12.0, 19.0)]), line(&[(5.0, 12.0), (19.0, 12.0)])],
         Icon::Mail => vec![rounded(3.0, 5.0, 18.0, 14.0, 2.0), line(&[(3.5, 7.5), (12.0, 13.0), (20.5, 7.5)])],
+        Icon::MailOpen => vec![
+            shape(&[(3.0, 9.0), (12.0, 4.0), (21.0, 9.0), (21.0, 19.0), (3.0, 19.0)]),
+            line(&[(3.5, 9.5), (12.0, 14.5), (20.5, 9.5)]),
+        ],
         Icon::Alert => vec![
             shape(&[(12.0, 3.5), (21.5, 20.0), (2.5, 20.0)]),
             line(&[(12.0, 9.5), (12.0, 14.0)]),
@@ -468,7 +473,7 @@ pub fn logo(painter: &egui::Painter, rect: Rect) {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 56] = [
+    const ALL: [Icon; 57] = [
         Icon::Pen,
         Icon::Inbox,
         Icon::Star,
@@ -502,6 +507,7 @@ mod tests {
         Icon::ChevronDown,
         Icon::Plus,
         Icon::Mail,
+        Icon::MailOpen,
         Icon::Alert,
         Icon::Info,
         Icon::Lock,

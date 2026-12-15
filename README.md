@@ -28,10 +28,13 @@ Toolchain được pin trong `rust-toolchain.toml` (stable MSVC). Crate nằm tr
 | Apps | `vietmail-cli` (CLI headless JSON), `vietmail-mcp` (cổng MCP stdio) — xem [`docs/engine-api.md`](docs/engine-api.md) |
 
 Chạy độc lập trên Windows bằng `cargo run -p vietmail-ui-egui --bin vietmail-desktop -- --data-dir "<thư mục>"`.
-Khi chưa có tài khoản, chọn **Đăng nhập với Google** rồi cấp quyền trong trình duyệt mặc định.
-Khi trình duyệt trả kết quả, VietMail yêu cầu Windows đưa cửa sổ ứng dụng lên trước.
-Nếu biểu tượng VietMail chỉ nhấp nháy trên thanh tác vụ, hãy bấm vào đó để quay lại.
-VietMail tự nhận địa chỉ Gmail. Chọn **Xem thử hộp thư mẫu** nếu muốn tạo dữ liệu mẫu ngoại tuyến.
+Trong bản v0.1.0 (không nhúng sẵn Google OAuth client), người dùng thêm tài khoản Gmail thủ công qua
+**Thêm tài khoản Gmail** bằng **Mật khẩu ứng dụng**: bật **Xác minh 2 bước** cho tài khoản
+Google rồi dán mã 16 ký tự (có hoặc không có khoảng trắng) tạo tại [myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords).
+Nút **Đăng nhập với Google** một chạm chỉ hiển thị khi bản dựng hoặc máy có cấu hình Google Desktop OAuth client
+(khi dùng luồng này, trình duyệt mặc định trả kết quả và VietMail yêu cầu Windows đưa cửa sổ ứng dụng lên trước;
+nếu biểu tượng chỉ nhấp nháy trên thanh tác vụ, hãy bấm vào đó để quay lại).
+Chọn **Xem thử hộp thư mẫu** nếu muốn tạo dữ liệu mẫu ngoại tuyến.
 Thư mục đã có tài khoản sẽ mở lại hộp thư cũ. Dùng **+ Tài khoản** để thêm tài khoản khác.
 Khi đăng nhập lại, chọn đúng địa chỉ cũ để giữ nguyên hộp thư và thư nháp.
 
@@ -50,10 +53,12 @@ Trong **Hộp thư đi**, nếu chưa xác định được thư đã gửi thà
 đối chiếu, đánh dấu xác nhận và chọn **Xác nhận đã gửi** hoặc **Gửi lại**. Nếu vẫn
 chưa chắc, giữ nguyên thư trong hàng đợi để tránh gửi trùng.
 
-Bên đóng gói cần cung cấp OAuth client loại Desktop. VietMail ưu tiên biến môi trường
+Bản v0.1.0 phát hành không nhúng sẵn Google OAuth client; người dùng thêm tài khoản Gmail thủ công
+bằng mật khẩu ứng dụng (IMAP/SMTP). Khi bên đóng gói muốn bật tùy chọn **Đăng nhập với Google**
+một chạm, cần cung cấp OAuth client loại Desktop: VietMail ưu tiên biến môi trường
 `VIETMAIL_GOOGLE_CLIENT_ID` và `VIETMAIL_GOOGLE_CLIENT_SECRET`, sau đó đến `google-oauth.json` trong
-thư mục dữ liệu, tệp cùng tên cạnh EXE, cuối cùng là cấu hình lúc biên dịch. Nếu thiếu cấu hình,
-hãy báo bên phát hành. Không đưa tệp thông tin đăng nhập vào Git.
+thư mục dữ liệu, tệp cùng tên cạnh EXE, cuối cùng là cấu hình lúc biên dịch. Không đưa tệp thông tin
+đăng nhập vào Git.
 
 Trong bản Preview Windows, mỗi tài khoản thư có một cấu hình AI riêng trong **Cài đặt → AI**;
 đăng nhập Gmail không tự liên kết tài khoản AI. Bản Desktop chỉ kết nối điểm cuối chính thức của
@@ -113,6 +118,12 @@ ghi đè thư mục đầu ra đã tồn tại và dựng vào `target\launcher-
 powershell -ExecutionPolicy Bypass -File scripts/package-launcher.ps1
 # Chỉ kiểm tra manifest f-app.toml:
 powershell -ExecutionPolicy Bypass -File scripts/package-launcher.ps1 -ValidateManifestOnly
+# Ký Authenticode bằng chứng thư trong Windows Certificate Store (không truyền mật khẩu hay tệp khóa):
+powershell -ExecutionPolicy Bypass -File scripts/package-launcher.ps1 `
+  -CertThumbprint "<40-hex-SHA1-thumbprint>" `
+  -CertStoreLocation CurrentUser `
+  -CertStoreName My `
+  -TimestampUrl "http://timestamp.digicert.com"
 # Kiểm tra và đóng gói lại từ binary đã dựng sẵn:
 powershell -ExecutionPolicy Bypass -File scripts/package-launcher.ps1 -SkipBuild
 ```
@@ -121,10 +132,23 @@ Script thực hiện các bước:
 - Kiểm tra `f-app.toml` theo lược đồ F-Eco 1.1 (kể cả độ dài từng dòng `features` ≤ 120 ký tự,
   khớp `version` với `Cargo.toml`, kiểm tra `entry`, `scopes`, `permissions`) và chạy thêm
   `f-dev validate` nếu có sẵn `f-dev` trên `PATH` hoặc truyền qua `-FDevPath`.
-- Dựng 3 tệp release thường (`vietmail-desktop.exe`, `vietmail-cli.exe`, `vietmail-mcp.exe`) trong
-  môi trường sạch (gỡ các biến `VIETMAIL_GOOGLE_*`, `VIETMAIL_GEMINI_*`, `FECO_*`), chạy
-  `cargo xtask release-check --output`, kiểm tra PE x64 (GUI cho desktop, Console cho CLI/MCP),
-  chặn dấu hiệu `preview-profile`, packer và thông tin OAuth lọt ngoài ý muốn.
+- Dựng 3 tệp release thường (`vietmail-desktop.exe`, `vietmail-cli.exe`, `vietmail-mcp.exe`) cho
+  đích `x86_64-pc-windows-msvc` với CRT tĩnh (`-C target-feature=+crt-static`, chỉ áp dụng trong
+  script đóng gói) trong môi trường sạch (gỡ các biến `VIETMAIL_GOOGLE_*`, `VIETMAIL_GEMINI_*`,
+  `FECO_*`; giữ công tắc `-AllowEmbeddedGoogleOAuth` khi bản dựng có chủ đích nhúng OAuth).
+  `crates/ui-egui/build.rs` gắn sẵn thông tin phiên bản PE (`VS_VERSION_INFO`) vào `vietmail-desktop.exe`
+  bằng `rc.exe` của Windows SDK mà không thêm crate phụ thuộc mới.
+- **Ký số Authenticode tùy chọn trước khi băm và nén:** nếu truyền `-CertThumbprint`, script tra cứu
+  chứng thư chỉ-đọc trong Windows Certificate Store (`Cert:\<CurrentUser|LocalMachine>\<StoreName>`),
+  ký cả 3 tệp `.exe` với máy chủ dấu thời gian RFC 3161 (`-TimestampUrl`) qua `signtool.exe`, rồi
+  xác minh chữ ký (`signtool verify /pa` và `Get-AuthenticodeSignature`). Script tuyệt đối không nhận
+  mật khẩu hay tệp khóa trên dòng lệnh và không bao giờ tạo hoặc tin cậy chứng thư mới. Nếu không có
+  `-CertThumbprint`, script vẫn hoàn tất để kiểm thử cục bộ nhưng báo rõ gói **chưa ký số và không
+  thể nộp lên F-Eco**.
+- Chạy `cargo xtask release-check --output`, kiểm tra PE x64 (GUI cho desktop, Console cho CLI/MCP),
+  liệt kê toàn bộ DLL nhập khẩu để chứng minh không phụ thuộc `VCRUNTIME140.dll`/UCRT động, kiểm tra
+  thông tin phiên bản PE trên `vietmail-desktop.exe`, chặn dấu hiệu `preview-profile`, packer và
+  thông tin OAuth lọt ngoài ý muốn.
 - Gom gói sạch vào `<OutDir>\staging\windows-x64\` chỉ gồm đúng 4 tệp phát hành
   (`vietmail-desktop.exe` ở gốc gói, `vietmail-cli.exe`, `vietmail-mcp.exe`,
   `OFL-be-vietnam-pro.txt`) — không kèm hồ sơ người dùng, `.pdb`, `.env` hay `google-oauth.json` —
@@ -132,25 +156,23 @@ Script thực hiện các bước:
   chạy smoke test ngoại tuyến cho `vietmail-cli.exe` trên thư mục tạm, rồi ghi `SHA256SUMS.txt` và
   `package-report.json`.
 
-**Điều kiện OAuth trên máy sạch và giới hạn trước khi nộp F-Eco:**
-- **Gmail OAuth 1 chạm:** trên máy sạch, nếu bản dựng không nhúng Google Desktop OAuth client
-  (`VIETMAIL_GOOGLE_CLIENT_ID`/`VIETMAIL_GOOGLE_CLIENT_SECRET` lúc build phát hành có kiểm soát)
-  và máy không có `google-oauth.json` (trong `FECO_APP_DATA_DIR`, `%LOCALAPPDATA%\VietMail` hoặc
-  cạnh `vietmail-desktop.exe`) hay biến môi trường tương ứng, màn hình đầu tiên sẽ báo lỗi đóng gói
-  cho nút **Đăng nhập với Google** (người dùng vẫn dùng được **Xem thử hộp thư mẫu** hoặc
-  **Tài khoản khác…**). Ngoài ra máy sạch cần trình duyệt mặc định, cho phép callback vòng lặp
-  `127.0.0.1`, Windows Credential Manager hoạt động, và Google OAuth client phải vượt qua xác minh
-  của Google cho phạm vi `https://mail.google.com/` nếu phát hành rộng rãi (chế độ Testing chỉ cho
-  tài khoản thử nghiệm và refresh token hết hạn sau 7 ngày).
+**Đăng nhập trên máy sạch và giới hạn trước khi nộp F-Eco:**
+- **Thêm tài khoản Gmail trong v0.1.0:** bản v0.1.0 không nhúng sẵn Google Desktop OAuth client;
+  trên máy sạch, người dùng thêm Gmail thủ công qua **Thêm tài khoản Gmail** bằng **Mật khẩu
+  ứng dụng** (bật xác minh 2 bước tại tài khoản Google rồi tạo tại `myaccount.google.com/apppasswords`),
+  hoặc chọn **Xem thử hộp thư mẫu**. Nút **Đăng nhập với Google** một chạm chỉ xuất hiện khi bản dựng
+  hoặc máy cung cấp Google Desktop OAuth client (lúc đó cần trình duyệt mặc định, callback vòng lặp
+  `127.0.0.1`, Windows Credential Manager và xác minh phạm vi `https://mail.google.com/` của Google).
 - **Liên kết Google Gemini:** 3 biến `VIETMAIL_GEMINI_CLIENT_ID`, `VIETMAIL_GEMINI_CLIENT_SECRET`,
   `VIETMAIL_GEMINI_PROJECT` chỉ đọc lúc chạy và không được F-Launcher tự cấp; thiếu chúng thì chỉ
   dùng được AI BYOK (API key) trong **Cài đặt → AI**.
-- **Giới hạn đóng gói hiện tại:** binary cục bộ chưa ký **Authenticode** (máy chủ F-Eco từ chối
-  gói Windows chưa ký với lỗi `invalid_package` và SmartScreen có thể cảnh báo); bản dựng MSVC mặc
-  định liên kết CRT động nên máy sạch có thể cần **Visual C++ Redistributable x64**; EXE chưa gắn
-  version resource/icon nhúng và thông báo Windows Toast cần shortcut Start Menu có
-  `AppUserModelID` là `VietSoft.VietMail`; các URL `privacy_policy`/`website` phải truy cập HTTPS
-  thực tế trước khi gửi duyệt; bản phát hành chính thức cần dựng từ commit sạch đã gắn tag.
+- **Giới hạn đóng gói hiện tại:** gói cục bộ chưa ký **Authenticode** không thể nộp lên F-Eco
+  (máy chủ từ chối với lỗi `invalid_package` và SmartScreen có thể cảnh báo — cần chứng thư ký mã
+  hợp lệ trong Windows Certificate Store và truyền `-CertThumbprint`); chưa nhúng biểu tượng `.ico`
+  vào EXE vì repo chưa có tệp biểu tượng VietMail đã duyệt; thông báo Windows Toast cần shortcut
+  Start Menu có `AppUserModelID` là `VietSoft.VietMail`; các URL `privacy_policy`/`website` phải
+  truy cập HTTPS thực tế trước khi gửi duyệt; bản phát hành chính thức cần dựng từ commit sạch đã
+  gắn tag.
 
 Cổng chất lượng (chạy trước mỗi commit):
 

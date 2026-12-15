@@ -1,17 +1,25 @@
 ﻿<#
 .SYNOPSIS
-  Build, stage, and validate a local Windows x64 V-Launcher (F-Eco) package for VietMail.
+  Build, optionally sign, stage, and validate a local Windows x64 V-Launcher (F-Eco) package for VietMail.
 
 .DESCRIPTION
   Repeatable local release packaging and validation for VietMail (windows-x64):
   - Validates f-app.toml against F-Eco 1.1 manifest rules and Cargo.toml workspace version
     (also invokes f-dev validate if -FDevPath is provided or f-dev is on PATH).
   - Performs an ordinary release build WITHOUT preview-profile (offline + locked by default,
-    -j 2) into an isolated Cargo target directory (default: target\launcher-build) so prior
+    -j 2) for target x86_64-pc-windows-msvc with static MSVC CRT (-C target-feature=+crt-static)
+    into an isolated Cargo target directory (default: target\launcher-build) so prior
     target\release\vietmail-desktop.exe artifacts are never overwritten.
+  - Optionally signs all three executables (vietmail-desktop.exe, vietmail-cli.exe,
+    vietmail-mcp.exe) BEFORE hashing and zipping using signtool.exe with a certificate chosen
+    by SHA-1 thumbprint from the Windows certificate store and an RFC 3161 timestamp server,
+    then verifies every signature. Never accepts a password or key file on the command line,
+    and never creates or trusts any certificate.
   - Runs `cargo run --quiet --package xtask -- release-check --output`.
-  - Inspects PE headers (x64, GUI/Console subsystem, packer check, Authenticode status),
-    verifies no preview-profile markers and no unintended embedded OAuth secrets.
+  - Inspects PE headers (x64, GUI/Console subsystem, packer check, Authenticode status,
+    imported DLL list proving no dynamic MSVC runtime dependency, embedded PE version info
+    on vietmail-desktop.exe), verifies no preview-profile markers and no unintended embedded
+    OAuth secrets.
   - Stages a clean windows-x64 package containing only allowlisted release files
     (vietmail-desktop.exe at root matching `entry`, vietmail-cli.exe, vietmail-mcp.exe,
     OFL-be-vietnam-pro.txt) with zero user profiles, .pdb, .env, or credential files.
@@ -23,6 +31,7 @@
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File scripts/package-launcher.ps1
   powershell -ExecutionPolicy Bypass -File scripts/package-launcher.ps1 -ValidateManifestOnly
+  powershell -ExecutionPolicy Bypass -File scripts/package-launcher.ps1 -CertThumbprint <40-hex-sha1> -TimestampUrl http://timestamp.digicert.com
   powershell -ExecutionPolicy Bypass -File scripts/package-launcher.ps1 -SkipBuild -OutDir target\launcher-packages\manual-check
 #>
 [CmdletBinding()]
@@ -37,7 +46,13 @@ param(
     [switch]$AllowEmbeddedGoogleOAuth,
     [switch]$RequireSigned,
     [switch]$NoRustcWrapper,
-    [string]$FDevPath
+    [string]$FDevPath,
+    [string]$CertThumbprint,
+    [ValidateSet('CurrentUser', 'LocalMachine')]
+    [string]$CertStoreLocation = 'CurrentUser',
+    [string]$CertStoreName = 'My',
+    [string]$TimestampUrl = 'http://timestamp.digicert.com',
+    [string]$SignToolPath
 )
 
 Set-StrictMode -Version Latest
@@ -50,6 +65,7 @@ $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $ManifestPath = Join-Path $RepoRoot 'f-app.toml'
 $CargoTomlPath = Join-Path $RepoRoot 'Cargo.toml'
 $FontLicenseSource = Join-Path $RepoRoot 'crates\ui-egui\assets\fonts\OFL-be-vietnam-pro.txt'
+$RustTarget = 'x86_64-pc-windows-msvc'
 $Utf8NoBom = New-Object System.Text.UTF8Encoding $false
 $Latin1 = [System.Text.Encoding]::GetEncoding('ISO-8859-1')
 
@@ -263,6 +279,18 @@ function Test-HttpsUrl([string]$Url) {
     return (-not [string]::IsNullOrEmpty($rest)) -and (-not $rest.StartsWith('/')) -and (-not $rest.Contains(' '))
 }
 
+function Test-HttpOrHttpsUrl([string]$Url) {
+    if ([string]::IsNullOrWhiteSpace($Url)) { return $false }
+    if ($Url.StartsWith('https://')) {
+        $rest = $Url.Substring(8)
+    } elseif ($Url.StartsWith('http://')) {
+        $rest = $Url.Substring(7)
+    } else {
+        return $false
+    }
+    return (-not [string]::IsNullOrEmpty($rest)) -and (-not $rest.StartsWith('/')) -and ($rest -notmatch '\s')
+}
+
 function Test-SafeEntry([string]$EntryPath) {
     if ([string]::IsNullOrEmpty($EntryPath) -or $EntryPath.Length -gt 255) { return $false }
     if ($EntryPath -notmatch '^[A-Za-z0-9._/-]+$') { return $false }
@@ -433,6 +461,163 @@ function Test-FAppManifest([hashtable]$Parsed, [string]$ExpectedVersion) {
     }
 }
 
+function Resolve-SignTool([string]$ExplicitPath) {
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
+        if (-not (Test-Path -LiteralPath $ExplicitPath)) {
+            throw "-SignToolPath not found: $ExplicitPath"
+        }
+        return (Resolve-Path -LiteralPath $ExplicitPath).Path
+    }
+    $cmd = Get-Command 'signtool.exe' -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+
+    $kitRoots = @(
+        'C:\Program Files (x86)\Windows Kits\10\bin',
+        'C:\Program Files\Windows Kits\10\bin'
+    )
+    foreach ($root in $kitRoots) {
+        if (-not (Test-Path -LiteralPath $root)) { continue }
+        $candidates = @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending |
+            ForEach-Object { Join-Path $_.FullName 'x64\signtool.exe' } |
+            Where-Object { Test-Path -LiteralPath $_ })
+        if ($candidates.Count -gt 0) {
+            return $candidates[0]
+        }
+    }
+    return $null
+}
+
+function Resolve-SigningConfig(
+    [string]$Thumbprint,
+    [string]$StoreLocation,
+    [string]$StoreName,
+    [string]$TimestampServer,
+    [string]$ExplicitSignTool,
+    [switch]$NeedSigned,
+    [switch]$IsSkipBuild
+) {
+    if ([string]::IsNullOrWhiteSpace($StoreName) -or $StoreName -notmatch '^[A-Za-z0-9 _.-]+$') {
+        throw "Invalid -CertStoreName '$StoreName'. Use a valid Windows certificate store name (e.g. My)."
+    }
+
+    if ([string]::IsNullOrWhiteSpace($Thumbprint)) {
+        if ($NeedSigned -and (-not $IsSkipBuild)) {
+            throw "-RequireSigned requires -CertThumbprint (from the Windows certificate store) unless -SkipBuild is used with pre-signed binaries."
+        }
+        return @{
+            Enabled        = $false
+            Thumbprint     = $null
+            StoreLocation  = $StoreLocation
+            StoreName      = $StoreName
+            TimestampUrl   = $null
+            SignToolPath   = $null
+            CertSubject    = $null
+            CertNotAfter   = $null
+        }
+    }
+
+    $normalized = ($Thumbprint -replace '[\s:-]', '').ToUpperInvariant()
+    if ($normalized -notmatch '^[0-9A-F]{40}$') {
+        throw "Invalid -CertThumbprint '$Thumbprint': expected a 40-character hexadecimal SHA-1 thumbprint from the Windows certificate store."
+    }
+    if (-not (Test-HttpOrHttpsUrl $TimestampServer)) {
+        throw "Invalid -TimestampUrl '$TimestampServer': expected an http:// or https:// RFC 3161 timestamp server URL."
+    }
+
+    $resolvedSignTool = Resolve-SignTool $ExplicitSignTool
+    if ([string]::IsNullOrWhiteSpace($resolvedSignTool)) {
+        throw "signtool.exe not found on PATH or in Windows Kits 10. Install the Windows SDK Signing Tools or pass -SignToolPath."
+    }
+
+    # Read-only lookup in the Windows certificate store (never creates or trusts a certificate).
+    $certPath = "Cert:\$StoreLocation\$StoreName\$normalized"
+    if (-not (Test-Path -LiteralPath $certPath)) {
+        throw "Code signing certificate not found at '$certPath'. Import or attach the certificate in the Windows store first (never pass key files or passwords to this script)."
+    }
+    $cert = Get-Item -LiteralPath $certPath
+    if (-not $cert.HasPrivateKey) {
+        throw "Certificate at '$certPath' does not have an accessible private key."
+    }
+    $now = Get-Date
+    if ($now -lt $cert.NotBefore -or $now -gt $cert.NotAfter) {
+        throw "Certificate at '$certPath' is outside its validity window ($($cert.NotBefore.ToString('o')) .. $($cert.NotAfter.ToString('o')))."
+    }
+
+    return @{
+        Enabled        = $true
+        Thumbprint     = $normalized
+        StoreLocation  = $StoreLocation
+        StoreName      = $StoreName
+        TimestampUrl   = $TimestampServer
+        SignToolPath   = $resolvedSignTool
+        CertSubject    = $cert.Subject
+        CertNotAfter   = $cert.NotAfter.ToString('o')
+    }
+}
+
+function Invoke-SignAndVerifyExecutable([string]$ExePath, [hashtable]$SignConfig) {
+    $signArgs = @(
+        'sign',
+        '/fd', 'sha256',
+        '/sha1', $SignConfig.Thumbprint,
+        '/s', $SignConfig.StoreName
+    )
+    if ($SignConfig.StoreLocation -eq 'LocalMachine') {
+        $signArgs += '/sm'
+    }
+    $signArgs += @(
+        '/tr', $SignConfig.TimestampUrl,
+        '/td', 'sha256',
+        '/d', 'VietMail',
+        '/du', 'https://vietsoft.vn',
+        $ExePath
+    )
+
+    $leaf = Split-Path -Leaf $ExePath
+    Invoke-Native "signtool sign ($leaf)" {
+        & $SignConfig.SignToolPath @signArgs
+    }
+    Invoke-Native "signtool verify /pa ($leaf)" {
+        & $SignConfig.SignToolPath verify /pa /v $ExePath
+    }
+
+    $authSig = Get-AuthenticodeSignature -LiteralPath $ExePath
+    if ($null -eq $authSig -or $authSig.Status -ne 'Valid') {
+        $statusText = if ($null -ne $authSig) { "$($authSig.Status): $($authSig.StatusMessage)" } else { 'null' }
+        throw "Get-AuthenticodeSignature failed for ${leaf}: $statusText"
+    }
+    if ($null -eq $authSig.TimeStamperCertificate) {
+        throw "Authenticode signature on $leaf is missing a verified timestamp countersignature."
+    }
+    Write-Output "OK signed & verified ${leaf}: subject=$($authSig.SignerCertificate.Subject), timestamped=true"
+}
+
+function Convert-PeRvaToOffset([uint32]$Rva, [object[]]$Sections) {
+    foreach ($sec in $Sections) {
+        $start = [uint32]$sec.VirtualAddress
+        $span = [Math]::Max([uint32]$sec.VirtualSize, [uint32]$sec.SizeOfRawData)
+        if ($Rva -ge $start -and $Rva -lt ($start + $span)) {
+            $delta = $Rva - $start
+            if ($delta -lt [uint32]$sec.SizeOfRawData) {
+                return [int]([uint32]$sec.PointerToRawData + $delta)
+            }
+        }
+    }
+    return -1
+}
+
+function Read-AsciiCString([byte[]]$Bytes, [int]$Offset) {
+    if ($Offset -lt 0 -or $Offset -ge $Bytes.Length) { return $null }
+    $end = $Offset
+    $limit = [Math]::Min($Bytes.Length, $Offset + 512)
+    while ($end -lt $limit -and $Bytes[$end] -ne 0) {
+        $end++
+    }
+    if ($end -eq $Offset) { return '' }
+    return [System.Text.Encoding]::ASCII.GetString($Bytes, $Offset, $end - $Offset)
+}
+
 function Get-PeInspection([string]$Path) {
     $bytes = [System.IO.File]::ReadAllBytes($Path)
     if ($bytes.Length -lt 0x40 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
@@ -482,19 +667,28 @@ function Get-PeInspection([string]$Path) {
 
     $packerSections = @('UPX0', 'UPX1', '.aspack', '.adata', 'MPRESS1', 'MPRESS2', '.petite', 'PEC2', '.nsp0', '.themida', '.vmp0', '.vmp1')
     $detectedPacker = $null
+    $sections = New-Object System.Collections.Generic.List[object]
     $secTable = $optional + $optSize
     $maxSecs = [Math]::Min([int]$sectionCount, 96)
     for ($s = 0; $s -lt $maxSecs; $s++) {
         $off = $secTable + ($s * 40)
-        if (($off + 8) -gt $bytes.Length) { break }
+        if (($off + 40) -gt $bytes.Length) { break }
         $rawName = [System.Text.Encoding]::ASCII.GetString($bytes, $off, 8).TrimEnd([char]0)
-        foreach ($ps in $packerSections) {
-            if ($rawName.Equals($ps, [System.StringComparison]::OrdinalIgnoreCase)) {
-                $detectedPacker = $ps
-                break
+        $sections.Add([PSCustomObject]@{
+            Name             = $rawName
+            VirtualSize      = [BitConverter]::ToUInt32($bytes, $off + 8)
+            VirtualAddress   = [BitConverter]::ToUInt32($bytes, $off + 12)
+            SizeOfRawData    = [BitConverter]::ToUInt32($bytes, $off + 16)
+            PointerToRawData = [BitConverter]::ToUInt32($bytes, $off + 20)
+        })
+        if (-not $detectedPacker) {
+            foreach ($ps in $packerSections) {
+                if ($rawName.Equals($ps, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $detectedPacker = $ps
+                    break
+                }
             }
         }
-        if ($detectedPacker) { break }
     }
     if (-not $detectedPacker) {
         $headLen = [Math]::Min(4096, $bytes.Length)
@@ -504,13 +698,59 @@ function Get-PeInspection([string]$Path) {
         }
     }
 
+    # Parse Import Directory (Data Directory index 1) to list every imported DLL.
+    $importedDlls = New-Object System.Collections.Generic.List[string]
+    $seenDlls = @{}
+    $sectionArr = $sections.ToArray()
+    if ($dirCount -gt 1) {
+        $importRva = [BitConverter]::ToUInt32($bytes, $directories + 8)
+        if ($importRva -gt 0) {
+            $descOffset = Convert-PeRvaToOffset $importRva $sectionArr
+            if ($descOffset -lt 0) {
+                throw "Failed to resolve PE import directory RVA 0x$('{0:X}' -f $importRva) in $Path"
+            }
+            $cursor = $descOffset
+            while (($cursor + 20) -le $bytes.Length) {
+                $oft = [BitConverter]::ToUInt32($bytes, $cursor)
+                $ts = [BitConverter]::ToUInt32($bytes, $cursor + 4)
+                $fc = [BitConverter]::ToUInt32($bytes, $cursor + 8)
+                $nameRva = [BitConverter]::ToUInt32($bytes, $cursor + 12)
+                $ft = [BitConverter]::ToUInt32($bytes, $cursor + 16)
+                if ($oft -eq 0 -and $ts -eq 0 -and $fc -eq 0 -and $nameRva -eq 0 -and $ft -eq 0) {
+                    break
+                }
+                if ($nameRva -gt 0) {
+                    $nameOff = Convert-PeRvaToOffset $nameRva $sectionArr
+                    if ($nameOff -ge 0) {
+                        $dllName = Read-AsciiCString $bytes $nameOff
+                        if (-not [string]::IsNullOrWhiteSpace($dllName)) {
+                            $key = $dllName.ToLowerInvariant()
+                            if (-not $seenDlls.ContainsKey($key)) {
+                                $seenDlls[$key] = $true
+                                $importedDlls.Add($dllName)
+                            }
+                        }
+                    }
+                }
+                $cursor += 20
+            }
+        }
+    }
+
+    $sortedDlls = @($importedDlls.ToArray() | Sort-Object)
+    $dynamicCrtDlls = @($sortedDlls | Where-Object {
+        $_ -match '^(vcruntime\d*(_\d+)?|msvcp\d*(_\d+)?|msvcr\d*|concrt\d*|vccorlib\d*|ucrtbase|api-ms-win-crt-.*)\.dll$'
+    })
+
     return @{
-        Bytes        = $bytes
-        Length       = $bytes.LongLength
-        Machine      = $machine
-        Subsystem    = $subsystem
-        Authenticode = if ($signed) { 'signed' } else { 'unsigned' }
-        Packer       = $detectedPacker
+        Bytes          = $bytes
+        Length         = $bytes.LongLength
+        Machine        = $machine
+        Subsystem      = $subsystem
+        Authenticode   = if ($signed) { 'signed' } else { 'unsigned' }
+        Packer         = $detectedPacker
+        ImportedDlls   = $sortedDlls
+        DynamicCrtDlls = $dynamicCrtDlls
     }
 }
 
@@ -548,6 +788,50 @@ function Invoke-Native([string]$Label, [scriptblock]$Action) {
     }
 }
 
+function Ensure-MsvcToolchainEnv {
+    # If link.exe is already on PATH, leave the caller's environment untouched.
+    if (Get-Command 'link.exe' -ErrorAction SilentlyContinue) { return }
+
+    $msvcLinks = @(Get-ChildItem 'C:\Program Files*\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*\bin\Hostx64\x64\link.exe' -ErrorAction SilentlyContinue |
+        Sort-Object FullName -Descending)
+    if ($msvcLinks.Count -eq 0) { return }
+    $vcBin = Split-Path -Parent $msvcLinks[0].FullName
+    $vcRoot = (Resolve-Path (Join-Path $vcBin '..\..\..')).Path
+
+    $kitLibs = @(Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Lib\*\um\x64\kernel32.lib' -ErrorAction SilentlyContinue |
+        Sort-Object FullName -Descending)
+    if ($kitLibs.Count -eq 0) { return }
+    $kitUmLib = Split-Path -Parent $kitLibs[0].FullName
+    $kitLibVer = Split-Path -Parent (Split-Path -Parent $kitUmLib)
+    $kitVerName = Split-Path -Leaf $kitLibVer
+    $kitRoot = 'C:\Program Files (x86)\Windows Kits\10'
+    $kitBin = Join-Path $kitRoot "bin\$kitVerName\x64"
+    $kitUcrtLib = Join-Path $kitLibVer 'ucrt\x64'
+    $kitIncVer = Join-Path $kitRoot "Include\$kitVerName"
+
+    $newPathParts = @($vcBin)
+    if (Test-Path -LiteralPath $kitBin) { $newPathParts += $kitBin }
+    if (-not [string]::IsNullOrWhiteSpace($env:PATH)) { $newPathParts += $env:PATH }
+    $env:PATH = ($newPathParts -join ';')
+
+    $libParts = @(
+        (Join-Path $vcRoot 'lib\x64'),
+        $kitUmLib,
+        $kitUcrtLib
+    ) | Where-Object { Test-Path -LiteralPath $_ }
+    if (-not [string]::IsNullOrWhiteSpace($env:LIB)) { $libParts += $env:LIB }
+    $env:LIB = ($libParts -join ';')
+
+    $incParts = @(
+        (Join-Path $vcRoot 'include'),
+        (Join-Path $kitIncVer 'um'),
+        (Join-Path $kitIncVer 'ucrt'),
+        (Join-Path $kitIncVer 'shared')
+    ) | Where-Object { Test-Path -LiteralPath $_ }
+    if (-not [string]::IsNullOrWhiteSpace($env:INCLUDE)) { $incParts += $env:INCLUDE }
+    $env:INCLUDE = ($incParts -join ';')
+}
+
 # ---- 1. Validate f-app.toml & Cargo version ----------------------------------------------------
 $Version = Get-WorkspaceVersion $CargoTomlPath
 $ParsedManifest = Parse-FAppManifest $ManifestPath
@@ -576,7 +860,23 @@ if ($ValidateManifestOnly) {
     exit 0
 }
 
-# ---- 2. Resolve isolated build target & non-overwriting output directory -----------------------
+# ---- 2. Validate signing options early (before any slow build) ---------------------------------
+$SignConfig = Resolve-SigningConfig `
+    -Thumbprint $CertThumbprint `
+    -StoreLocation $CertStoreLocation `
+    -StoreName $CertStoreName `
+    -TimestampServer $TimestampUrl `
+    -ExplicitSignTool $SignToolPath `
+    -NeedSigned:$RequireSigned `
+    -IsSkipBuild:$SkipBuild
+
+if ($SignConfig.Enabled) {
+    Write-Output "OK signing config: store=Cert:\$($SignConfig.StoreLocation)\$($SignConfig.StoreName), thumbprint=$($SignConfig.Thumbprint), timestamp=$($SignConfig.TimestampUrl)"
+} else {
+    Write-Output "NOTE signing disabled (no -CertThumbprint). Output will be UNSIGNED and CANNOT be submitted to F-Eco."
+}
+
+# ---- 3. Resolve isolated build target & non-overwriting output directory -----------------------
 if ([string]::IsNullOrWhiteSpace($TargetDir)) {
     if (-not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
         $TargetDir = $env:CARGO_TARGET_DIR
@@ -596,13 +896,14 @@ if (Test-Path -LiteralPath $OutDir) {
     throw "Refusing to overwrite existing output directory: $OutDir"
 }
 
+$TargetTripleReleaseDir = Join-Path $TargetDir "$RustTarget\release"
 $ReleaseDir = Join-Path $TargetDir 'release'
 $StagingRoot = Join-Path $OutDir 'staging'
 $StagingPlatform = Join-Path $StagingRoot 'windows-x64'
 $DistDir = Join-Path $OutDir 'dist'
 $ZipPath = Join-Path $DistDir 'windows-x64.zip'
 
-# ---- 3. Clean environment + ordinary release build (NO preview-profile) ------------------------
+# ---- 4. Clean environment + ordinary static-CRT release build (NO preview-profile) -------------
 $EnvKeysToIsolate = @(
     'VIETMAIL_GEMINI_CLIENT_ID',
     'VIETMAIL_GEMINI_CLIENT_SECRET',
@@ -617,14 +918,23 @@ $EnvKeysToIsolate = @(
     'FECO_LAUNCHER_URL',
     'FECO_LAUNCHER_SECRET',
     'FSDK_REDIRECT_URI',
-    'FSDK_SCOPES'
+    'FSDK_SCOPES',
+    'RUSTFLAGS'
 )
 if (-not $AllowEmbeddedGoogleOAuth) {
     $EnvKeysToIsolate += @('VIETMAIL_GOOGLE_CLIENT_ID', 'VIETMAIL_GOOGLE_CLIENT_SECRET')
 }
 
+$ExtraEnvKeysToRestore = @(
+    'CARGO_TARGET_DIR',
+    'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS',
+    'VIETMAIL_REQUIRE_VERSION_INFO',
+    'PATH',
+    'LIB',
+    'INCLUDE'
+)
 $SavedEnv = @{}
-foreach ($k in ($EnvKeysToIsolate + @('CARGO_TARGET_DIR'))) {
+foreach ($k in ($EnvKeysToIsolate + $ExtraEnvKeysToRestore)) {
     $SavedEnv[$k] = [Environment]::GetEnvironmentVariable($k, 'Process')
 }
 
@@ -634,6 +944,9 @@ try {
         [Environment]::SetEnvironmentVariable($k, $null, 'Process')
     }
     [Environment]::SetEnvironmentVariable('CARGO_TARGET_DIR', $TargetDir, 'Process')
+    [Environment]::SetEnvironmentVariable('CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS', '-C target-feature=+crt-static', 'Process')
+    [Environment]::SetEnvironmentVariable('VIETMAIL_REQUIRE_VERSION_INFO', '1', 'Process')
+    Ensure-MsvcToolchainEnv
 
     $CargoFlags = @('--locked', '-j', "$Jobs")
     if (-not $Online) {
@@ -644,12 +957,46 @@ try {
         $CargoFlags += @('--config', $wrapperCfg)
     }
 
+    $BinaryNames = @('vietmail-desktop.exe', 'vietmail-cli.exe', 'vietmail-mcp.exe')
+
     if (-not $SkipBuild) {
-        Invoke-Native "cargo build release (ordinary, no preview-profile, target=$TargetDir)" {
-            cargo build @CargoFlags --release -p vietmail-ui-egui --bin vietmail-desktop -p vietmail-cli --bin vietmail-cli -p vietmail-mcp --bin vietmail-mcp
+        Invoke-Native "cargo build release (ordinary, no preview-profile, target=$RustTarget, +crt-static)" {
+            cargo build @CargoFlags --target $RustTarget --release -p vietmail-ui-egui --bin vietmail-desktop -p vietmail-cli --bin vietmail-cli -p vietmail-mcp --bin vietmail-mcp
+        }
+        New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
+        foreach ($binName in $BinaryNames) {
+            $builtPath = Join-Path $TargetTripleReleaseDir $binName
+            if (-not (Test-Path -LiteralPath $builtPath)) {
+                throw "Missing built executable: $builtPath"
+            }
+            Copy-Item -LiteralPath $builtPath -Destination (Join-Path $ReleaseDir $binName) -Force
         }
     } else {
-        Write-Output "==> Skipping cargo build (-SkipBuild); validating existing binaries in $ReleaseDir"
+        Write-Output "==> Skipping cargo build (-SkipBuild); preparing existing binaries"
+        $hasTripleBuilt = $true
+        foreach ($binName in $BinaryNames) {
+            if (-not (Test-Path -LiteralPath (Join-Path $TargetTripleReleaseDir $binName))) {
+                $hasTripleBuilt = $false
+                break
+            }
+        }
+        if ($hasTripleBuilt) {
+            New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
+            foreach ($binName in $BinaryNames) {
+                Copy-Item -LiteralPath (Join-Path $TargetTripleReleaseDir $binName) -Destination (Join-Path $ReleaseDir $binName) -Force
+            }
+        }
+    }
+
+    # ---- 5. Optional Authenticode signing BEFORE hashing and zipping ---------------------------
+    if ($SignConfig.Enabled) {
+        foreach ($binName in $BinaryNames) {
+            $binPath = Join-Path $ReleaseDir $binName
+            if (-not (Test-Path -LiteralPath $binPath)) {
+                throw "Missing executable to sign: $binPath"
+            }
+            Invoke-SignAndVerifyExecutable -ExePath $binPath -SignConfig $SignConfig
+        }
     }
 
     Invoke-Native "cargo xtask release-check --output" {
@@ -662,7 +1009,7 @@ try {
     }
     $PreviewJson = Get-Content -LiteralPath $PreviewManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
 
-    # ---- 4. Inspect built executables (PE, non-preview, no leaked OAuth, Authenticode) ---------
+    # ---- 6. Inspect executables (PE, static CRT DLL imports, version info, non-preview, OAuth) -
     $BinarySpecs = @(
         @{ Name = 'vietmail-desktop.exe'; ExpectedSubsystem = 2; Role = 'gui-entry' },
         @{ Name = 'vietmail-cli.exe';     ExpectedSubsystem = 3; Role = 'cli' },
@@ -686,15 +1033,19 @@ try {
         if ($pe.Packer) {
             throw "$($spec.Name): detected packer '$($pe.Packer)' (rejected by F-Eco scan)"
         }
+        if ($pe.DynamicCrtDlls.Count -gt 0) {
+            throw "$($spec.Name): links dynamic MSVC/UCRT runtime DLL(s): $($pe.DynamicCrtDlls -join ', '). Build with -C target-feature=+crt-static so clean Windows needs no VC++ Redistributable."
+        }
         if ($pe.Authenticode -ne 'signed') {
             $AnyUnsigned = $true
-            if ($RequireSigned) {
-                throw "$($spec.Name): missing Authenticode signature (-RequireSigned)"
+            if ($RequireSigned -or $SignConfig.Enabled) {
+                throw "$($spec.Name): missing Authenticode signature"
             }
         }
 
         $hasPreviewMarker = $false
         $embeddedOAuthDetected = $false
+        $versionInfoReport = $null
         if ($spec.Name -eq 'vietmail-desktop.exe') {
             $previewNeedles = @('VietMail Preview R3 (thử nghiệm)', 'VietMail-Preview-20261215-R3')
             foreach ($needle in $previewNeedles) {
@@ -712,6 +1063,20 @@ try {
                     }
                 }
             }
+
+            $vi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($binPath)
+            if ($vi.ProductName -ne 'VietMail' -or $vi.OriginalFilename -ne 'vietmail-desktop.exe' -or -not ($vi.ProductVersion -like "$Version*")) {
+                throw "$($spec.Name): missing or mismatched PE version info (ProductName='$($vi.ProductName)', ProductVersion='$($vi.ProductVersion)', OriginalFilename='$($vi.OriginalFilename)')"
+            }
+            $versionInfoReport = [ordered]@{
+                product_name      = $vi.ProductName
+                product_version   = $vi.ProductVersion
+                file_version      = $vi.FileVersion
+                file_description  = $vi.FileDescription
+                company_name      = $vi.CompanyName
+                original_filename = $vi.OriginalFilename
+                icon_embedded     = $false
+            }
         }
 
         $sha256 = Get-FileSha256 $binPath
@@ -722,13 +1087,17 @@ try {
             pe_subsystem      = $pe.Subsystem
             authenticode      = $pe.Authenticode
             packer            = 'none'
+            static_crt        = ($pe.DynamicCrtDlls.Count -eq 0)
+            imported_dlls     = $pe.ImportedDlls
+            dynamic_crt_dlls  = $pe.DynamicCrtDlls
             preview_profile   = $hasPreviewMarker
             embedded_oauth    = $embeddedOAuthDetected
+            version_info      = $versionInfoReport
         }
-        Write-Output "OK $($spec.Name): x64, subsystem=$($pe.Subsystem), authenticode=$($pe.Authenticode), sha256=$sha256"
+        Write-Output "OK $($spec.Name): x64, subsystem=$($pe.Subsystem), static_crt=true ($($pe.ImportedDlls.Count) OS DLLs), authenticode=$($pe.Authenticode), sha256=$sha256"
     }
 
-    # ---- 5. Clean staging (allowlist only, zero profiles or secrets) ---------------------------
+    # ---- 7. Clean staging (allowlist only, zero profiles or secrets) ---------------------------
     if (-not (Test-Path -LiteralPath $FontLicenseSource)) {
         throw "Missing font license: $FontLicenseSource"
     }
@@ -746,7 +1115,6 @@ try {
     Copy-Item -LiteralPath $ManifestPath -Destination (Join-Path $OutDir 'f-app.toml')
     Copy-Item -LiteralPath $PreviewManifestPath -Destination (Join-Path $OutDir 'release-manifest-preview.json')
 
-    # Verify staging contains ONLY the allowlisted files (no profiles, .pdb, .env, google-oauth.json, etc.)
     $stagedItems = @(Get-ChildItem -LiteralPath $StagingPlatform -Force -Recurse)
     $expectedNames = @($AllowlistedFiles | ForEach-Object { $_.Name } | Sort-Object)
     $actualNames = @($stagedItems | ForEach-Object {
@@ -757,7 +1125,7 @@ try {
         throw "Staging file mismatch. Expected: $($expectedNames -join ', '). Actual: $($actualNames -join ', ')"
     }
 
-    # ---- 6. Create windows-x64.zip with forward-slash paths & verify ---------------------------
+    # ---- 8. Create windows-x64.zip with forward-slash paths & verify ---------------------------
     $zip = [System.IO.Compression.ZipFile]::Open($ZipPath, [System.IO.Compression.ZipArchiveMode]::Create)
     try {
         foreach ($name in $expectedNames) {
@@ -776,7 +1144,6 @@ try {
         throw "ZIP exceeds F-Eco 2 GB limit: $($zipFileInfo.Length) bytes"
     }
 
-    # Re-open ZIP and validate F-Eco layout + SHA-256 against staged files & release-manifest-preview.json
     $zipRead = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
     $zipEntryReports = @{}
     $seenKeys = @{}
@@ -837,7 +1204,7 @@ try {
     $ZipSha256 = Get-FileSha256 $ZipPath
     Write-Output "OK windows-x64.zip: $($zipFileInfo.Length) bytes, $($zipEntryReports.Count) entries verified, sha256=$ZipSha256"
 
-    # ---- 7. Safe offline CLI smoke test in throwaway temp dir ----------------------------------
+    # ---- 9. Safe offline CLI smoke test in throwaway temp dir ----------------------------------
     $SmokeDir = Join-Path $OutDir '_smoke_tmp'
     New-Item -ItemType Directory -Force -Path $SmokeDir | Out-Null
     $CliSmokeOk = $false
@@ -857,7 +1224,7 @@ try {
         Remove-Item -LiteralPath $SmokeDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 
-    # ---- 8. Write SHA256SUMS.txt and package-report.json ---------------------------------------
+    # ---- 10. Write SHA256SUMS.txt and package-report.json --------------------------------------
     $gitHead = (git -C $RepoRoot rev-parse HEAD 2>$null)
     $gitDirty = [bool](git -C $RepoRoot status --porcelain 2>$null)
 
@@ -883,6 +1250,14 @@ try {
             entry     = 'vietmail-desktop.exe'
             sha256    = $manifestSha
         }
+        signing             = [ordered]@{
+            requested           = $SignConfig.Enabled
+            status              = if ($AnyUnsigned) { 'unsigned' } else { 'signed' }
+            submittable_to_feco = (-not $AnyUnsigned)
+            store               = if ($SignConfig.Enabled) { "Cert:\$($SignConfig.StoreLocation)\$($SignConfig.StoreName)" } else { $null }
+            thumbprint          = $SignConfig.Thumbprint
+            timestamp_url       = $SignConfig.TimestampUrl
+        }
         package_zip         = [ordered]@{
             path      = 'dist/windows-x64.zip'
             length    = $zipFileInfo.Length
@@ -894,17 +1269,18 @@ try {
             f_eco_manifest_schema = $true
             f_dev_validate_ran    = [bool]$ResolvedFDev
             xtask_release_check   = $true
+            static_crt_verified   = $true
+            desktop_version_info  = $true
             ordinary_non_preview  = $true
             clean_staging_only    = $true
             cli_offline_smoke     = $CliSmokeOk
             published             = $false
         }
         limitations         = @(
-            $(if ($AnyUnsigned) { 'Binaries are unsigned (no Authenticode); F-Eco server rejects unsigned Windows packages with invalid_package.' }),
-            $(if (-not $AllowEmbeddedGoogleOAuth) { 'No Google Desktop OAuth client embedded; clean machines show NOT_PACKAGED for 1-click Gmail unless VIETMAIL_GOOGLE_CLIENT_ID/SECRET or google-oauth.json is supplied.' }),
+            $(if ($AnyUnsigned) { 'Package is UNSIGNED (no Authenticode certificate supplied); it CANNOT be submitted to F-Eco (server rejects unsigned Windows packages with invalid_package).' }),
+            $(if (-not $AllowEmbeddedGoogleOAuth) { 'No Google Desktop OAuth client embedded (v0.1.0 ships for manual Gmail setup via app passwords over IMAP/SMTP; 1-click Google sign-in appears only when a build or machine supplies an OAuth client).' }),
             'Optional Gemini OAuth reads VIETMAIL_GEMINI_CLIENT_ID/SECRET/PROJECT at runtime only and is not injected by F-Launcher.',
-            'Ordinary MSVC build links dynamic CRT (VCRUNTIME140.dll / UCRT); clean Windows machines may require Visual C++ Redistributable x64.',
-            'No embedded PE version resource / icon; Windows Toast notifications require Start Menu shortcut with AppUserModelID VietSoft.VietMail.',
+            'No embedded EXE icon yet (no approved VietMail .ico asset exists in the repository); Windows Toast notifications require Start Menu shortcut with AppUserModelID VietSoft.VietMail.',
             $(if ($gitDirty) { 'Built from a dirty working tree; official 0.1.0 release must be built from a clean tagged commit.' })
         ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
     }
@@ -916,7 +1292,10 @@ try {
     Write-Output "  Package ZIP: $ZipPath"
     Write-Output "  ZIP SHA-256: $ZipSha256"
     if ($AnyUnsigned) {
-        Write-Warning "Executables are UNSIGNED (Authenticode required before F-Eco portal submission)."
+        Write-Output "  Signing    : UNSIGNED - CANNOT BE SUBMITTED TO F-ECO (pass -CertThumbprint from Windows store to sign)."
+        Write-Warning "Gói chưa ký Authenticode và KHÔNG thể nộp lên F-Eco (máy chủ từ chối invalid_package nếu thiếu chữ ký số)."
+    } else {
+        Write-Output "  Signing    : SIGNED & VERIFIED (Authenticode + RFC 3161 timestamp)."
     }
 } finally {
     Pop-Location

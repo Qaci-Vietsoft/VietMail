@@ -3,14 +3,15 @@ name = "VietMail"
 version = "0.1.0"
 license = "Proprietary"
 privacy_policy = "https://vietsoft.vn/privacy/vietmail"
-summary = "Ứng dụng email Windows thuần Rust, tập trung luồng Gmail cốt lõi, đọc ngoại tuyến và chống lừa đảo"
-description = "VietMail 0.1.0 là ứng dụng email desktop thuần Rust cho Windows, tập trung luồng Gmail cốt lõi (đăng nhập OAuth 2.0 PKCE, đồng bộ hai chiều, đọc và soạn ngoại tuyến, tự lưu nháp, hoàn tác gửi 5 giây, tìm kiếm tiếng Việt không dấu) cùng lớp bảo vệ chống lừa đảo và tệp đính kèm nguy hiểm. Các kết nối IMAP/SMTP, Stalwart JMAP, trợ lý AI tùy chọn, hóa đơn điện tử XML, S/MIME/OpenPGP và cầu nối VietCalendar/VietSoft có sẵn trong lõi nhưng phụ thuộc cấu hình hoặc môi trường đi kèm."
+summary = "Ứng dụng email Windows thuần Rust, hỗ trợ Gmail qua mật khẩu ứng dụng (IMAP/SMTP), đọc ngoại tuyến và chống lừa đảo"
+description = "VietMail 0.1.0 là ứng dụng email desktop thuần Rust cho Windows, cho phép thêm tài khoản Gmail thủ công bằng mật khẩu ứng dụng (IMAP/SMTP, bật xác minh 2 bước tại myaccount.google.com/apppasswords) và tài khoản IMAP/SMTP khác; nút Đăng nhập với Google một chạm chỉ hiện khi bản dựng có kèm OAuth client. Ứng dụng hỗ trợ đồng bộ hai chiều, đọc và soạn ngoại tuyến, tự lưu nháp, hoàn tác gửi 5 giây, tìm kiếm tiếng Việt không dấu cùng lớp bảo vệ chống lừa đảo và tệp đính kèm nguy hiểm. Các kết nối Stalwart JMAP, trợ lý AI tùy chọn, hóa đơn điện tử XML, S/MIME/OpenPGP và cầu nối VietCalendar/VietSoft có sẵn trong lõi nhưng phụ thuộc cấu hình hoặc môi trường đi kèm."
 category = "productivity"
 terminal = false
 website = "https://vietsoft.vn"
 features = [
-  "Đăng nhập Gmail bằng OAuth 2.0 PKCE (cần Google Desktop OAuth từ bên phát hành) và hộp thư mẫu ngoại tuyến",
-  "Đọc, soạn, tự lưu bản nháp ngoại tuyến, hoàn tác gửi 5 giây và đồng bộ hai chiều với Gmail",
+  "Thêm Gmail thủ công bằng mật khẩu ứng dụng (IMAP/SMTP) và thử hộp thư mẫu ngoại tuyến",
+  "Đăng nhập với Google một chạm chỉ hiện khi bản dựng hoặc máy có cấu hình OAuth client",
+  "Đọc, soạn, tự lưu bản nháp ngoại tuyến, hoàn tác gửi 5 giây và đồng bộ hai chiều",
   "Tìm kiếm tiếng Việt không dấu cục bộ, gồm nội dung tệp đính kèm TXT, PDF, DOCX và XLSX",
   "Cảnh báo giả mạo tên miền, liên kết đáng ngờ, chặn tệp macro/nén mật khẩu và gắn Mark-of-the-Web",
   "Tích hợp đăng nhập V-Launcher (F-Eco) và tự động chạy độc lập khi không có phiên launcher",
@@ -18,7 +19,7 @@ features = [
   "Xem tóm tắt hóa đơn điện tử XML (TT78/NĐ123) và kiểm tra chuỗi chứng thư nhúng (chưa xác minh XMLDSig)",
   "Kèm công cụ dòng lệnh vietmail-cli và cổng vietmail-mcp chỉ đọc/tạo nháp, không tự gửi thư",
 ]
-release_notes = "Phiên bản 0.1.0 (Windows x64): tập trung luồng Gmail cốt lõi trên desktop (đăng nhập OAuth 2.0 PKCE khi có cấu hình Google Desktop client, đồng bộ hai chiều, tự lưu nháp, hoàn tác gửi 5 giây, tìm kiếm tiếng Việt không dấu, chống lừa đảo và chặn tệp nguy hiểm), tích hợp V-Launcher (F-Eco), kèm vietmail-cli và vietmail-mcp. Các phần phụ thuộc môi trường ngoài (Stalwart JMAP, Outlook/Microsoft 365, CA Việt Nam/USB Token, Gpg4win, cầu nối VietCalendar/VietSoft, vs-proof-vi và liên kết Gemini OAuth) chưa nghiệm thu đầy đủ trên hạ tầng thật."
+release_notes = "Phiên bản 0.1.0 (Windows x64): bản phát hành không nhúng Google OAuth client; người dùng thêm Gmail thủ công bằng mật khẩu ứng dụng qua IMAP/SMTP (bật xác minh 2 bước và tạo mật khẩu tại myaccount.google.com/apppasswords), nút Đăng nhập với Google chỉ hiện khi bản dựng có kèm OAuth client. Hỗ trợ đồng bộ hai chiều, đọc và soạn ngoại tuyến, tự lưu nháp, hoàn tác gửi 5 giây, tìm kiếm tiếng Việt không dấu, chống lừa đảo, chặn tệp nguy hiểm, tích hợp V-Launcher (F-Eco), kèm vietmail-cli và vietmail-mcp. Các phần phụ thuộc môi trường ngoài (Stalwart JMAP, Outlook/Microsoft 365, CA Việt Nam/USB Token, Gpg4win, cầu nối VietCalendar/VietSoft, vs-proof-vi và liên kết Gemini OAuth) chưa nghiệm thu đầy đủ trên hạ tầng thật."
 
 [[platforms]]
 os = "windows"

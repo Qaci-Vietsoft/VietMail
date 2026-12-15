@@ -197,6 +197,35 @@ async fn report_spam_on_gmail_relabels_to_spam() {
     assert!(m.keywords.contains(&kw(Keyword::JUNK)));
 }
 
+/// Hoàn tác of Lưu trữ: the message is back in Inbox, out of Archive (Gmail: Inbox label back).
+#[tokio::test(flavor = "multi_thread")]
+async fn unarchive_puts_an_archived_message_back_in_the_inbox() {
+    for flavor in [Flavor::Jmap, Flavor::Imap, Flavor::Gmail] {
+        let h = Harness::new();
+        let (server, a) = account(&h, flavor).await;
+        server.deliver(raw("An <an@x.vn>", "Ke hoach", "", "<p>ke hoach</p>"), &[inbox_name(flavor)], at(T0 - HOUR_MS));
+        h.sync(a).await;
+        let id = inbox_message(&h, a, "Ke hoach");
+        let inbox = h.role(a, MailboxRole::Inbox);
+        assert_eq!(h.exec(Command::ArchiveMessage { account: a, message: id }).await, CommandResult::Done);
+        h.sync(a).await;
+        assert!(!h.message(a, id).unwrap().mailboxes.contains(&inbox));
+
+        assert_eq!(h.exec(Command::UnarchiveMessage { account: a, message: id }).await, CommandResult::Done);
+        let local = h.message(a, id).unwrap();
+        assert!(local.mailboxes.contains(&inbox), "{flavor:?}");
+        h.sync(a).await;
+        assert_eq!(h.pending(a), 0);
+        assert!(server.texts_in(inbox_name(flavor)).iter().any(|t| t.contains("Ke hoach")), "{flavor:?}");
+        if flavor != Flavor::Gmail {
+            assert!(!server.texts_in("Archive").iter().any(|t| t.contains("Ke hoach")), "{flavor:?}");
+            assert_eq!(h.message(a, id).unwrap().mailboxes.len(), 1, "out of Archive: {flavor:?}");
+        }
+        // Again: nothing to do.
+        assert_eq!(h.exec(Command::UnarchiveMessage { account: a, message: id }).await, CommandResult::Done);
+    }
+}
+
 /// "Không phải thư rác": `$notjunk` replaces `$junk` and the message goes from Junk back to
 /// Inbox, queued while offline; on Gmail the Spam label gives way to Inbox.
 #[tokio::test(flavor = "multi_thread")]

@@ -240,6 +240,7 @@ impl Core {
             Command::ConfirmForwarding { account, target } => self.cmd_confirm_forwarding(account, &target),
             Command::DisableForwarding { account, target } => self.cmd_disable_forwarding(account, &target).await,
             Command::ArchiveMessage { account, message } => self.cmd_archive(account, message).await,
+            Command::UnarchiveMessage { account, message } => self.cmd_unarchive(account, message),
             Command::ReportMessage { account, message, kind } => self.cmd_report(account, message, kind),
             Command::MarkNotJunk { account, message } => self.cmd_not_junk(account, message),
             Command::Unsubscribe { account, message } => self.cmd_unsubscribe(account, message).await,

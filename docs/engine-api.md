@@ -49,7 +49,7 @@ Thao tác trên thư được ghi cục bộ trước và đưa vào hàng đợ
 |---|---|---|
 | Tài khoản | `sync_now`, `resume_account` (sau khi đăng nhập lại), `remove_account {purge_local_data}`, `refresh_shared_mailboxes` | `synced` / `done` / `shared_mounted` |
 | Thư cũ | `load_older {account, mailbox, page_size}` (IMAP, nhãn Gmail, JMAP) | `older_loaded {loaded, more_on_server}` |
-| Thư | `set_keyword`, `move_message`, `delete_message`, `add_label`, `remove_label`, `set_pinned`, `archive_message`, `report_message {kind: spam\|phishing}`, `mark_not_junk` (đặt `$notjunk`, bỏ `$junk`, Junk → Inbox; chạy được ngoại tuyến), `unsubscribe`, `set_workflow` (hộp thư dùng chung) | `done` / `conflict` |
+| Thư | `set_keyword`, `move_message`, `delete_message`, `add_label`, `remove_label`, `set_pinned`, `archive_message`, `unarchive_message` (hoàn tác lưu trữ: về Inbox), `report_message {kind: spam\|phishing}`, `mark_not_junk` (đặt `$notjunk`, bỏ `$junk`, Junk → Inbox; chạy được ngoại tuyến), `unsubscribe`, `set_workflow` (hộp thư dùng chung) | `done` / `conflict` |
 | Tải | `load_body`, `open_server_hit` | `body` / `message` |
 | Đọc | `read_message` (giải mã, xác minh chữ ký, hiển thị an toàn EFAIL) | `reading {view: MessageView}` |
 | In | `export_print` (không cần dịch vụ in), `print_message` (qua `PrintService`) | `print {document, html}` |

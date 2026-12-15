@@ -58,6 +58,9 @@ pub enum Command {
     /// use), or on Gmail by removing the `Inbox` label (the message stays in All Mail). Never
     /// into Trash.
     ArchiveMessage { account: AccountId, message: MessageId },
+    /// Undo of [`Command::ArchiveMessage`]: back into `Inbox` (out of the Archive folder; on
+    /// Gmail the `Inbox` label returns). Already in `Inbox`: done, nothing queued.
+    UnarchiveMessage { account: AccountId, message: MessageId },
     /// One-button report: `$junk` set (`$notjunk` removed), moved to `Junk` through
     /// `pending-ops`, its images blocked at once, and [`DomainEvent::MessageReported`] emitted.
     ReportMessage { account: AccountId, message: MessageId, kind: ReportKind },

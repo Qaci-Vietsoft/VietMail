@@ -52,6 +52,33 @@ impl Core {
         Ok(CommandResult::Done)
     }
 
+    /// Undoes [`Self::cmd_archive`]: the message goes back into Inbox (out of the Archive folder
+    /// where there is one; on Gmail the Inbox label comes back). Already in Inbox: nothing to do.
+    pub(crate) fn cmd_unarchive(&self, account: AccountId, message: MessageId) -> Result<CommandResult, ErrorCode> {
+        let rec = self.record(account)?;
+        let msg = self.message(account, message)?;
+        let inbox = self.mailbox_by_role(account, MailboxRole::Inbox)?;
+        if msg.mailboxes.contains(&inbox.id) {
+            return Ok(CommandResult::Done);
+        }
+        let remove: Vec<MailboxId> = match rec.capabilities.label_model {
+            LabelModel::GmailLabels => Vec::new(),
+            LabelModel::JmapMultiMailbox | LabelModel::ImapKeywords => {
+                let all = self.mailboxes(account)?;
+                let archive = all.iter().find(|m| m.role == Some(MailboxRole::Archive)).or_else(|| {
+                    all.iter().find(|m| {
+                        m.role.is_none() && m.parent.is_none() && m.name.eq_ignore_ascii_case(ARCHIVE_FOLDER)
+                    })
+                });
+                archive.map(|m| m.id).filter(|id| msg.mailboxes.contains(id)).into_iter().collect()
+            }
+        };
+        self.require(&rec, &[inbox.id], |r| r.may_add_items)?;
+        self.require(&rec, &remove, |r| r.may_remove_items)?;
+        self.queue(account, msg, vec![PendingOpKind::PatchMailboxes { message, add: vec![inbox.id], remove }])?;
+        Ok(CommandResult::Done)
+    }
+
     /// The server's Archive folder, else a top-level `Archive` folder, created when missing.
     async fn archive_mailbox(&self, account: AccountId) -> Result<MailboxId, ErrorCode> {
         let all = self.mailboxes(account)?;

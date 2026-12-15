@@ -10,7 +10,7 @@ use std::time::Duration;
 use support::{DAY_MS, FakeServer, Flavor, HOUR_MS, Harness, T0, kw, mail};
 use vietmail_core_types::{EmailAddress, ErrorCode, Keyword, MailboxRole, ProviderKind, UtcTimestamp};
 use vietmail_engine::{Command, CommandResult, Conflict, DomainEvent, DraftContent, DraftKind, Query, QueryResult};
-use vietmail_ports::{MailStore, Page, RemoteOp};
+use vietmail_ports::{MailStore, Page, RemoteOp, SyncScope};
 
 fn at(ms: i64) -> UtcTimestamp {
     UtcTimestamp::from_millis(ms)
@@ -318,6 +318,12 @@ async fn a_draft_edited_on_two_devices_keeps_both_versions_and_raises_a_conflict
     }
 }
 
+async fn wait_for_pass(server: &FakeServer, count: usize) {
+    while server.wait_calls.load(std::sync::atomic::Ordering::SeqCst) < count {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn imap_push_refreshes_flags_on_existing_messages_alongside_new_arrivals() {
     let h = Harness::background();
@@ -325,21 +331,107 @@ async fn imap_push_refreshes_flags_on_existing_messages_alongside_new_arrivals()
     let server = FakeServer::new(Flavor::Imap, "me@company.example");
     let key = server.deliver(mail("a@x.example", "me@company.example", "Existing", "a@x", "hi"), &["INBOX"], at(T0));
     let a = h.add("me@company.example", ProviderKind::GenericImap, &server).await;
-    let wait_for_pass = async |count| {
-        while server.wait_calls.load(std::sync::atomic::Ordering::SeqCst) < count {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(10), wait_for_pass(1)).await.expect("initial sync");
+    tokio::time::timeout(Duration::from_secs(10), wait_for_pass(&server, 1)).await.expect("initial sync");
     let inbox = h.role(a, MailboxRole::Inbox);
     let existing = h.by_subject(a, inbox, "Existing");
     assert!(!existing.keywords.contains(&kw(Keyword::SEEN)));
+    assert_eq!(server.st().list_mailbox_calls, 1);
+    let _ = server.take_fetched_scopes();
 
     server.touch_keywords(key, &[Keyword::SEEN], &[]);
     server.deliver(mail("a@x.example", "me@company.example", "New", "b@x", "hi"), &["INBOX"], at(T0));
-    tokio::time::timeout(Duration::from_secs(4), wait_for_pass(2)).await.expect("push before the five-second poll");
+    tokio::time::timeout(Duration::from_secs(4), wait_for_pass(&server, 2)).await.expect("push before the five-second poll");
     assert_eq!(h.messages(a, inbox).len(), 2);
     assert!(h.message(a, existing.id).unwrap().keywords.contains(&kw(Keyword::SEEN)));
+    assert_eq!(server.st().list_mailbox_calls, 1, "push does not refresh mailbox tree");
+    assert_eq!(server.take_fetched_scopes(), vec![SyncScope::Mailbox { id: inbox }], "push checks only Inbox");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn imap_checks_inbox_after_five_seconds_without_push() {
+    let h = Harness::background_with_push_timeout(Duration::from_secs(7));
+    h.engine.start().await.unwrap();
+    let server = FakeServer::new(Flavor::Imap, "me@company.example");
+    let a = h.add("me@company.example", ProviderKind::GenericImap, &server).await;
+
+    tokio::time::timeout(Duration::from_secs(10), wait_for_pass(&server, 1)).await.expect("initial sync");
+    let inbox = h.role(a, MailboxRole::Inbox);
+    let sent = h.role(a, MailboxRole::Sent);
+    assert_eq!(server.st().list_mailbox_calls, 1);
+    let initial_scopes = server.take_fetched_scopes();
+    assert!(initial_scopes.contains(&SyncScope::Mailbox { id: inbox }));
+    assert!(initial_scopes.contains(&SyncScope::Mailbox { id: sent }));
+    assert_eq!(server.st().wait_timeouts[0], Duration::from_secs(5), "wait caps at the 5s Inbox fallback");
+
+    let silent_started = tokio::time::Instant::now();
+    server.add_mailbox("Archive");
+    server.deliver_silently(mail("a@x.example", "me@company.example", "Silent", "silent@x", "hi"), &["INBOX"], at(T0));
+    server.deliver_silently(mail("a@x.example", "me@company.example", "Silent Sent", "silent-sent@x", "hi"), &["Sent"], at(T0));
+
+    tokio::time::timeout(Duration::from_secs(7), wait_for_pass(&server, 2)).await.expect("Inbox fallback");
+    assert!(silent_started.elapsed() >= Duration::from_millis(4500), "fallback waited for the 5s interval");
+    assert_eq!(h.messages(a, inbox).len(), 1);
+    assert_eq!(h.by_subject(a, inbox, "Silent").subject, "Silent");
+    assert!(h.messages(a, sent).is_empty(), "5s fallback must stay Inbox-only until the full deadline");
+    assert_eq!(server.st().list_mailbox_calls, 1, "5s fallback must not refresh mailbox tree");
+    assert!(!h.mailboxes(a).iter().any(|m| m.name == "Archive"));
+    assert_eq!(server.take_fetched_scopes(), vec![SyncScope::Mailbox { id: inbox }]);
+    let remaining_wait = server.st().wait_timeouts[1];
+    assert!(remaining_wait < Duration::from_secs(3), "Inbox fallback must preserve the remaining full deadline: {remaining_wait:?}");
+
+    tokio::time::timeout(Duration::from_secs(5), wait_for_pass(&server, 3)).await.expect("full refresh at deadline");
+    assert_eq!(server.st().list_mailbox_calls, 2, "full deadline refreshes the mailbox tree");
+    let archive = h.mailbox_named(a, "Archive");
+    assert_eq!(h.messages(a, sent).len(), 1);
+    assert_eq!(h.by_subject(a, sent, "Silent Sent").subject, "Silent Sent");
+    let full_scopes = server.take_fetched_scopes();
+    assert!(full_scopes.contains(&SyncScope::Mailbox { id: inbox }));
+    assert!(full_scopes.contains(&SyncScope::Mailbox { id: sent }));
+    assert!(full_scopes.contains(&SyncScope::Mailbox { id: archive }));
+    assert_eq!(server.st().wait_timeouts[2], Duration::from_secs(5), "after full refresh, wait caps at 5s again");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn imap_push_stays_inbox_only_and_preserves_full_refresh_deadline() {
+    let push_timeout = Duration::from_secs(2);
+    let h = Harness::background_with_push_timeout(push_timeout);
+    h.engine.start().await.unwrap();
+    let server = FakeServer::new(Flavor::Imap, "me@company.example");
+    let a = h.add("me@company.example", ProviderKind::GenericImap, &server).await;
+
+    tokio::time::timeout(Duration::from_secs(10), wait_for_pass(&server, 1)).await.expect("initial sync");
+    let inbox = h.role(a, MailboxRole::Inbox);
+    let sent = h.role(a, MailboxRole::Sent);
+    assert_eq!(server.st().list_mailbox_calls, 1);
+    let _ = server.take_fetched_scopes();
+
+    server.add_mailbox("Archive");
+    server.deliver_silently(mail("a@x.example", "me@company.example", "Sent Later", "sent-later@x", "hi"), &["Sent"], at(T0));
+    server.deliver(mail("a@x.example", "me@company.example", "Push 1", "push1@x", "hi"), &["INBOX"], at(T0));
+
+    tokio::time::timeout(Duration::from_millis(1500), wait_for_pass(&server, 2)).await.expect("first push");
+    assert_eq!(h.messages(a, inbox).len(), 1);
+    assert!(h.messages(a, sent).is_empty(), "push must not sync non-Inbox folders");
+    assert_eq!(server.st().list_mailbox_calls, 1, "push must not refresh mailbox tree");
+    assert_eq!(server.take_fetched_scopes(), vec![SyncScope::Mailbox { id: inbox }]);
+
+    server.deliver(mail("a@x.example", "me@company.example", "Push 2", "push2@x", "hi"), &["INBOX"], at(T0));
+    tokio::time::timeout(Duration::from_millis(1500), wait_for_pass(&server, 3)).await.expect("second push");
+    assert_eq!(h.messages(a, inbox).len(), 2);
+    assert!(h.messages(a, sent).is_empty(), "repeated pushes stay Inbox-only");
+    assert_eq!(server.st().list_mailbox_calls, 1);
+    assert_eq!(server.take_fetched_scopes(), vec![SyncScope::Mailbox { id: inbox }]);
+    assert!(server.st().wait_timeouts[2] < push_timeout, "push must not reset the full refresh deadline");
+
+    tokio::time::timeout(Duration::from_secs(4), wait_for_pass(&server, 4)).await.expect("full refresh at deadline");
+    assert_eq!(server.st().list_mailbox_calls, 2);
+    let archive = h.mailbox_named(a, "Archive");
+    assert_eq!(h.messages(a, sent).len(), 1);
+    assert_eq!(h.by_subject(a, sent, "Sent Later").subject, "Sent Later");
+    let full_scopes = server.take_fetched_scopes();
+    assert!(full_scopes.contains(&SyncScope::Mailbox { id: inbox }));
+    assert!(full_scopes.contains(&SyncScope::Mailbox { id: sent }));
+    assert!(full_scopes.contains(&SyncScope::Mailbox { id: archive }));
 }
 
 /// email-messaging › push (IMAP IDLE / JMAP EventSource).

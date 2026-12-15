@@ -166,6 +166,9 @@ pub struct State {
     pub identities: Vec<RemoteIdentity>,
     pub shared: Vec<(RemoteSharedAccount, Arc<FakeServer>)>,
     pub calls: usize,
+    pub list_mailbox_calls: usize,
+    pub fetched_scopes: Vec<SyncScope>,
+    pub wait_timeouts: Vec<Duration>,
     /// The messages asked for by each `fetch_raw_many` call.
     pub raw_batches: Vec<Vec<ServerMessageRef>>,
     /// IMAP with CONDSTORE (Gmail): an incremental pass also reports flag changes of messages
@@ -285,6 +288,9 @@ impl FakeServer {
                 }],
                 shared: Vec::new(),
                 calls: 0,
+                list_mailbox_calls: 0,
+                fetched_scopes: Vec::new(),
+                wait_timeouts: Vec::new(),
                 raw_batches: Vec::new(),
                 condstore_past_window: false,
             }),
@@ -302,6 +308,10 @@ impl FakeServer {
         self.st.lock().unwrap()
     }
 
+    pub fn take_fetched_scopes(&self) -> Vec<SyncScope> {
+        std::mem::take(&mut self.st().fetched_scopes)
+    }
+
     /// The server reference of a mailbox by name.
     pub fn mailbox(&self, name: &str) -> ServerMailboxRef {
         self.st().mailboxes.iter().find(|m| m.name == name).map(|m| m.server.clone()).unwrap()
@@ -316,8 +326,14 @@ impl FakeServer {
 
     /// Delivers a message into mailboxes (by name); returns its key.
     pub fn deliver(&self, raw: Vec<u8>, boxes: &[&str], received_at: UtcTimestamp) -> u64 {
+        let key = self.deliver_silently(raw, boxes, received_at);
+        self.changed.notify_waiters();
+        key
+    }
+
+    pub fn deliver_silently(&self, raw: Vec<u8>, boxes: &[&str], received_at: UtcTimestamp) -> u64 {
         let refs: Vec<ServerMailboxRef> = boxes.iter().map(|b| self.mailbox(b)).collect();
-        let key = {
+        {
             let mut st = self.st();
             st.state += 1;
             let key = st.next_key;
@@ -326,9 +342,7 @@ impl FakeServer {
             st.msgs.push(Msg { key, raw, boxes: refs, keywords: BTreeSet::new(), received_at, changed_at });
             st.log.push((changed_at, key, false));
             key
-        };
-        self.changed.notify_waiters();
-        key
+        }
     }
 
     /// Another client changes a message's keywords.
@@ -497,11 +511,14 @@ impl MailBackend for FakeServer {
 
     async fn list_mailboxes(&self) -> Result<Vec<RemoteMailbox>, ErrorCode> {
         self.gate(self.account_id())?;
-        Ok(self.st().mailboxes.clone())
+        let mut st = self.st();
+        st.list_mailbox_calls += 1;
+        Ok(st.mailboxes.clone())
     }
 
     async fn fetch_changes(&self, req: &ChangesRequest) -> Result<ChangesOutcome, ErrorCode> {
         self.gate(self.account_id())?;
+        self.st().fetched_scopes.push(req.scope.clone());
         let window = req.window_start.unwrap_or(UtcTimestamp::from_millis(i64::MIN));
         match (&req.scope, self.flavor) {
             (SyncScope::Account, Flavor::Jmap) => {
@@ -867,8 +884,12 @@ impl MailBackend for FakeServer {
 
     async fn wait_for_change(&self, timeout: Duration) -> Result<PushSignal, ErrorCode> {
         self.gate(self.account_id())?;
+        let notified = self.changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        self.st().wait_timeouts.push(timeout);
         self.wait_calls.fetch_add(1, Ordering::SeqCst);
-        match tokio::time::timeout(timeout, self.changed.notified()).await {
+        match tokio::time::timeout(timeout, notified).await {
             Ok(()) => Ok(PushSignal::Changed),
             Err(_) => Ok(PushSignal::Idle),
         }
@@ -906,6 +927,7 @@ pub struct Harness {
     pub events: broadcast::Receiver<DomainEvent>,
     pub dir: Arc<tempfile::TempDir>,
     pub background: bool,
+    pub push_timeout: Duration,
     pub crypto: Option<CryptoDeps>,
     pub adapters: Adapters,
 }
@@ -936,11 +958,31 @@ impl Harness {
     }
 
     pub fn with_adapters(adapters: Adapters) -> Self {
-        Self::open(Arc::new(tempfile::tempdir().unwrap()), ManualClock::new(T0), Arc::default(), false, None, adapters)
+        Self::open(
+            Arc::new(tempfile::tempdir().unwrap()),
+            ManualClock::new(T0),
+            Arc::default(),
+            false,
+            EngineConfig::default().push_timeout,
+            None,
+            adapters,
+        )
     }
 
     pub fn background() -> Self {
-        Self::open(Arc::new(tempfile::tempdir().unwrap()), ManualClock::new(T0), Arc::default(), true, None, Adapters::default())
+        Self::background_with_push_timeout(EngineConfig::default().push_timeout)
+    }
+
+    pub fn background_with_push_timeout(push_timeout: Duration) -> Self {
+        Self::open(
+            Arc::new(tempfile::tempdir().unwrap()),
+            ManualClock::new(T0),
+            Arc::default(),
+            true,
+            push_timeout,
+            None,
+            Adapters::default(),
+        )
     }
 
     /// An engine with key providers, its clock at `now_ms`.
@@ -950,7 +992,15 @@ impl Harness {
 
     /// An engine with key providers and adapters, its clock at `now_ms`.
     pub fn with_crypto_and_adapters(crypto: CryptoDeps, now_ms: i64, adapters: Adapters) -> Self {
-        Self::open(Arc::new(tempfile::tempdir().unwrap()), ManualClock::new(now_ms), Arc::default(), false, Some(crypto), adapters)
+        Self::open(
+            Arc::new(tempfile::tempdir().unwrap()),
+            ManualClock::new(now_ms),
+            Arc::default(),
+            false,
+            EngineConfig::default().push_timeout,
+            Some(crypto),
+            adapters,
+        )
     }
 
     fn open(
@@ -958,6 +1008,7 @@ impl Harness {
         clock: Arc<ManualClock>,
         secrets: Arc<MemorySecrets>,
         background: bool,
+        push_timeout: Duration,
         crypto: Option<CryptoDeps>,
         adapters: Adapters,
     ) -> Self {
@@ -965,7 +1016,7 @@ impl Harness {
         let notes = Arc::new(RecordingNotifier::default());
         let config = EngineConfig {
             background,
-            push_timeout: Duration::from_secs(5),
+            push_timeout,
             outbox_tick: Duration::from_millis(50),
             attachment_open_dir: Some(dir.path().join("open")),
             ..EngineConfig::default()
@@ -992,12 +1043,12 @@ impl Harness {
         )
         .unwrap();
         let events = engine.subscribe();
-        Self { engine, store, clock, secrets, notes, events, dir, background, crypto, adapters }
+        Self { engine, store, clock, secrets, notes, events, dir, background, push_timeout, crypto, adapters }
     }
 
     /// Simulates closing and reopening the application (same disk, same clock).
     pub async fn restart(self) -> Self {
-        let Self { engine, store, clock, secrets, dir, background, crypto, adapters, .. } = self;
+        let Self { engine, store, clock, secrets, dir, background, push_timeout, crypto, adapters, .. } = self;
         drop(engine);
         // Background tasks may still hold the store for a moment.
         let mut store = store;
@@ -1013,7 +1064,7 @@ impl Harness {
                 }
             }
         }
-        let h = Self::open(dir, clock, secrets, background, crypto, adapters);
+        let h = Self::open(dir, clock, secrets, background, push_timeout, crypto, adapters);
         h.engine.start().await.unwrap();
         h
     }

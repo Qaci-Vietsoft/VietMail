@@ -65,7 +65,7 @@ pub struct EngineConfig {
     pub utc_offset_minutes: i32,
     /// Shared-mailbox workflow keywords.
     pub workflow: StatusWorkflowConfig,
-    /// How long one push wait (IMAP IDLE / EventSource) lasts before a routine resync.
+    /// Interval between full mailbox syncs. Inbox checks can run more frequently.
     pub push_timeout: std::time::Duration,
     /// How often the outbox worker looks for due items.
     pub outbox_tick: std::time::Duration,

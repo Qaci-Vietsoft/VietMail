@@ -140,7 +140,7 @@ Desktop chỉ hiển thị `important`. Thao tác gắn cờ thay đổi `flagge
 
 ## 5. DomainEvent
 
-Khi IMAP IDLE báo thay đổi, engine đồng bộ nhanh `Inbox`. Lịch đồng bộ toàn bộ thư mục vẫn được giữ ngay cả khi liên tục có thông báo mới.
+Khi IMAP IDLE hoặc JMAP EventSource báo thay đổi, engine đồng bộ nhanh `Inbox`. Nếu không có thông báo, engine chờ tối đa 5 giây sau mỗi lượt đồng bộ thành công rồi kiểm tra lại `Inbox`. Lịch đồng bộ toàn bộ thư mục vẫn giữ mặc định 5 phút. Khi mất kết nối, thời gian chờ thử lại tăng dần.
 
 `account_added`, `account_removed`, `sync_completed {report}`, `sync_failed {error}`, `mailboxes_changed`,
 `message_arrived`, `outbox_state_changed {item, state}`, `outbox_needs_review`, `conflict_detected`,

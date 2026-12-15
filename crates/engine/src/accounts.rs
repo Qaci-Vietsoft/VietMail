@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use tokio::sync::Notify;
 use vietmail_core_types::{AccountId, AccountRecord, ErrorCode};
-use vietmail_ports::{MailBackend, PushSignal};
+use vietmail_ports::MailBackend;
 
 use crate::api::{CommandResult, DomainEvent};
 use crate::core::{AccountRuntime, Core, is_auth, is_transient, lock};
@@ -14,6 +14,7 @@ use crate::sync::SyncDepth;
 
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
+const INBOX_INTERVAL: Duration = Duration::from_secs(5);
 
 impl Core {
     /// Connects an account: stores its discovered capabilities and starts its loop.
@@ -110,9 +111,8 @@ fn jittered(core: &Core, base: Duration) -> Duration {
 /// Sync, then wait for a server push (IMAP IDLE / JMAP EventSource) or a local kick; back off
 /// exponentially with jitter while the server is unreachable; park while sign-in is needed.
 ///
-/// A push or a kick runs a quick Inbox pass (IDLE watches the Inbox; a kick pushes local
-/// operations), so new mail shows in seconds; a full pass of every mailbox runs when the push
-/// wait times out, after any failure, and at least once per push timeout.
+/// Check Inbox even when push stays silent. Keep the full mailbox deadline independent
+/// of quick passes and retry with a full pass after a failure.
 async fn account_loop(core: Arc<Core>, account: AccountId, backend: Arc<dyn MailBackend>, kick: Arc<Notify>) {
     let mut backoff = MIN_BACKOFF;
     let mut depth = SyncDepth::Full;
@@ -143,9 +143,8 @@ async fn account_loop(core: Arc<Core>, account: AccountId, backend: Arc<dyn Mail
         // A quick pass must not restart the full mailbox refresh interval.
         let remaining = core.config.push_timeout.saturating_sub(last_full.elapsed());
         let quick = tokio::select! {
-            r = backend.wait_for_change(remaining) => match r {
-                Ok(PushSignal::Changed) => true,
-                Ok(PushSignal::Idle) => false,
+            r = backend.wait_for_change(remaining.min(INBOX_INTERVAL)) => match r {
+                Ok(_) => true,
                 Err(e) => {
                     core.on_server_error(account, &e);
                     tokio::time::sleep(jittered(&core, backoff)).await;

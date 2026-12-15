@@ -401,13 +401,15 @@ impl AccountForm {
     pub fn show(&mut self, ctx: &eframe::egui::Context, open: &mut bool) -> Option<FormAction> {
         use eframe::egui;
         let mut action = None;
-        // Never wider than the window (960 px and up), never taller than it.
-        let width = (ctx.content_rect().width() - 48.0).clamp(320.0, 520.0);
-        let height = (ctx.content_rect().height() - 96.0).max(240.0);
+        // Never wider or taller than the window at any supported size or DPI scaling.
+        let screen = ctx.content_rect();
+        let width = (screen.width() - 24.0).clamp(280.0, 520.0);
+        let height = (screen.height() - 48.0).max(220.0);
         egui::Window::new("Thêm tài khoản")
             .open(open)
             .resizable(false)
             .collapsible(false)
+            .constrain_to(screen.shrink(8.0))
             .default_width(width)
             .max_width(width)
             .max_height(height)

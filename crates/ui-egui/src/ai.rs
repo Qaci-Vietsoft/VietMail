@@ -642,12 +642,16 @@ impl AiPanel {
         let request = self.confirm.as_ref()?;
         let mut answer = None;
         let mut open = true;
+        let screen = ctx.content_rect();
+        let width = (screen.width() - 24.0).clamp(280.0, 420.0);
         egui::Window::new(ai::CONFIRM_TITLE)
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .constrain_to(screen.shrink(8.0))
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .default_width(420.0)
+            .default_width(width)
+            .max_width(width)
             .show(ctx, |ui| {
                 ui.label(theme::bold(request.action.label(), theme::SIZE_BODY));
                 egui::Grid::new("ai-confirm").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {

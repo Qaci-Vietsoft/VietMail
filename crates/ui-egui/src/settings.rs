@@ -195,11 +195,16 @@ impl Settings {
         use eframe::egui;
         let mut intent = None;
         let tab_before = self.tab;
-        // Tall enough for the security cards at 1280×800; never taller than the window.
-        let height = (ctx.content_rect().height() - 120.0).clamp(320.0, 620.0);
+        // Tall enough for the security cards at 1280×800; never wider or taller than the window.
+        let screen = ctx.content_rect();
+        let max_w = (screen.width() - 24.0).clamp(280.0, 680.0);
+        let max_h = (screen.height() - 48.0).max(220.0);
+        let height = max_h.min(620.0);
         egui::Window::new(format!("Cài đặt — {}", self.address))
             .open(open)
-            .default_size([(ctx.content_rect().width() - 48.0).clamp(360.0, 680.0), height])
+            .constrain_to(screen.shrink(8.0))
+            .default_size([max_w, height])
+            .max_size([max_w, max_h])
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(&mut self.tab, Tab::General, "Chung");

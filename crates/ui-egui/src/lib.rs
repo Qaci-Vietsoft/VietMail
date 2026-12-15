@@ -19,6 +19,7 @@ pub mod reading;
 pub mod recipients;
 pub mod rich;
 pub mod sample;
+pub mod search;
 pub mod send_later;
 pub mod settings;
 pub mod sign_in;

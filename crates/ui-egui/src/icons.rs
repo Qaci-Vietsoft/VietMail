@@ -68,6 +68,7 @@ pub enum Icon {
     Maximize,
     Restore,
     List,
+    Menu,
 }
 
 /// A path in the 24×24 grid.
@@ -428,6 +429,11 @@ fn parts(icon: Icon) -> Vec<Part> {
             Part::Dot(pos2(5.0, 18.0), 1.2),
             line(&[(9.0, 18.0), (20.0, 18.0)]),
         ],
+        Icon::Menu => vec![
+            line(&[(4.0, 6.0), (20.0, 6.0)]),
+            line(&[(4.0, 12.0), (20.0, 12.0)]),
+            line(&[(4.0, 18.0), (20.0, 18.0)]),
+        ],
     }
 }
 
@@ -500,7 +506,7 @@ pub fn logo(painter: &egui::Painter, rect: Rect) {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 61] = [
+    const ALL: [Icon; 62] = [
         Icon::Pen,
         Icon::Inbox,
         Icon::Star,
@@ -562,6 +568,7 @@ mod tests {
         Icon::Maximize,
         Icon::Restore,
         Icon::List,
+        Icon::Menu,
     ];
 
     #[test]

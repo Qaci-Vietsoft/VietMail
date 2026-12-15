@@ -209,18 +209,27 @@ const MAXIMIZED_WIDTH: f32 = 1100.0;
 /// Where the window of `mode` goes on `screen` (the main window's content area).
 #[must_use]
 pub fn frame_rect(mode: WindowMode, screen: Rect) -> Rect {
-    let fit = |want: Vec2, margin: Vec2| Vec2::new(want.x.min(screen.width() - 2.0 * margin.x), want.y.min(screen.height() - 2.0 * margin.y));
+    let edge = if screen.width() < 560.0 || screen.height() < 500.0 { 8.0 } else { EDGE };
+    let fit = |want: Vec2, margin: Vec2| {
+        let max_w = (screen.width() - 2.0 * margin.x).max(0.0);
+        let max_h = (screen.height() - 2.0 * margin.y).max(0.0);
+        Vec2::new(want.x.min(max_w), want.y.min(max_h))
+    };
     match mode {
         WindowMode::Normal => {
-            let size = fit(NORMAL_SIZE, Vec2::splat(EDGE));
-            Rect::from_min_size(screen.max - Vec2::splat(EDGE) - size, size)
+            let size = fit(NORMAL_SIZE, Vec2::splat(edge));
+            Rect::from_min_size(screen.max - Vec2::splat(edge) - size, size)
         }
         WindowMode::Minimized => {
-            let size = fit(Vec2::new(MINIMIZED_WIDTH, TITLE_HEIGHT), Vec2::splat(EDGE));
-            Rect::from_min_size(screen.max - Vec2::splat(EDGE) - size, size)
+            let size = fit(Vec2::new(MINIMIZED_WIDTH, TITLE_HEIGHT), Vec2::splat(edge));
+            Rect::from_min_size(screen.max - Vec2::splat(edge) - size, size)
         }
         WindowMode::Maximized => {
-            let size = fit(Vec2::new(MAXIMIZED_WIDTH, f32::INFINITY), MAXIMIZED_MARGIN);
+            let margin = Vec2::new(
+                if screen.width() < 680.0 { 12.0 } else { MAXIMIZED_MARGIN.x },
+                if screen.height() < 520.0 { 12.0 } else { MAXIMIZED_MARGIN.y },
+            );
+            let size = fit(Vec2::new(MAXIMIZED_WIDTH, f32::INFINITY), margin);
             Rect::from_center_size(screen.center(), size)
         }
     }
@@ -1167,12 +1176,16 @@ impl Compose {
             && f == which
             && !hits.is_empty()
         {
+            let screen = ui.ctx().content_rect();
+            let suggest_w = (screen.width() - 24.0).clamp(180.0, 300.0);
             let area = egui::Area::new(input_id.with("suggest"))
                 .fixed_pos(rect.left_bottom() + Vec2::new(0.0, 2.0))
+                .constrain_to(screen.shrink(4.0))
                 .order(egui::Order::Foreground)
                 .show(ui.ctx(), |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.set_min_width(300.0);
+                        ui.set_min_width(suggest_w);
+                        ui.set_max_width((screen.width() - 16.0).max(180.0));
                         for (i, person) in hits.iter().enumerate() {
                             let text = match person.name.as_deref() {
                                 Some(name) if !name.trim().is_empty() => format!("{name}  ·  {}", person.addr),
@@ -1496,14 +1509,14 @@ impl Compose {
                     ui.spinner();
                 }
                 if self.closing {
-                    ui.label(RichText::new(texts::compose::SAVING_BEFORE_CLOSE).weak().small());
+                    ui.add(egui::Label::new(RichText::new(texts::compose::SAVING_BEFORE_CLOSE).weak().small()).truncate());
                 } else if self.autosaving {
-                    ui.label(RichText::new(texts::compose::AUTOSAVING).weak().small());
+                    ui.add(egui::Label::new(RichText::new(texts::compose::AUTOSAVING).weak().small()).truncate());
                 } else if self.autosave_error {
                     let danger = Palette::get(ui).danger;
-                    ui.label(RichText::new(texts::compose::AUTOSAVE_FAILED).color(danger).small());
+                    ui.add(egui::Label::new(RichText::new(texts::compose::AUTOSAVE_FAILED).color(danger).small()).truncate());
                 } else if self.saved_at.is_some() && !self.has_unsaved_changes() {
-                    ui.label(RichText::new(texts::compose::AUTOSAVED).weak().small());
+                    ui.add(egui::Label::new(RichText::new(texts::compose::AUTOSAVED).weak().small()).truncate());
                 }
             });
         });

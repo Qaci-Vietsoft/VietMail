@@ -35,6 +35,7 @@ use crate::outbox::{
 };
 use crate::prefs::{Prefs, Theme};
 use crate::reading::{self, MessageSummary, ReadContext, ReadIntent};
+use crate::search::{self, DateRange, FromFilter, SearchFilters};
 use crate::settings::{Settings, SettingsIntent};
 use crate::sign_in::{self, Purpose, ReconnectAction, SignInState, WelcomeAction};
 use crate::texts;
@@ -56,6 +57,8 @@ const SCROLL_LOAD_THRESHOLD: f32 = 200.0;
 const SERVER_SEARCH_PAGE: Page = Page { offset: 0, limit: 500 };
 /// Events closer together than this cause one refresh.
 const REFRESH_DEBOUNCE: Duration = Duration::from_millis(250);
+/// Wait briefly while typing before running a live local search.
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(180);
 /// Interval between progressive list reloads during an account's first sync.
 const PROGRESSIVE_REFRESH: Duration = Duration::from_millis(1500);
 /// Cooldown before automatically retrying a transient older-mail failure.
@@ -178,9 +181,16 @@ pub enum Tag {
     LabelNames(AccountId),
     /// The account's own templates (`Templates` folder).
     UserTemplates(AccountId),
-    ServerHits(u64),
+    ServerHits {
+        account: AccountId,
+        revision: u64,
+        request: u64,
+    },
     /// A server hit downloaded: open it.
-    ServerOpened,
+    ServerOpened {
+        account: AccountId,
+        revision: u64,
+    },
     FolderMade,
     Swept,
     Invoices(MessageId),
@@ -529,8 +539,88 @@ const MAX_TOASTS: usize = 4;
 
 /// Narrowest the folder sidebar gets.
 const SIDEBAR_MIN_WIDTH: f32 = 210.0;
-/// Narrowest the conversation list gets.
+/// Narrowest the conversation list gets beside another column.
 const LIST_MIN_WIDTH: f32 = 280.0;
+/// Narrowest the reading pane gets beside the list (margins, action bar, inline reply footer).
+const READING_MIN_WIDTH: f32 = 400.0;
+/// Header bar height in logical points.
+const HEADER_HEIGHT: f32 = 44.0;
+/// Minimum content height below the header to keep a bottom reading pane split usable.
+const BOTTOM_SPLIT_MIN_HEIGHT: f32 = 420.0;
+/// Viewport width from which three columns (`folders | list | reading`) fit comfortably:
+/// `SIDEBAR_MIN_WIDTH (210)` + comfortable list (`310`) + comfortable reading pane (`504`).
+const THREE_COL_MIN_WIDTH: f32 = 1024.0;
+/// Viewport width from which two columns (`list | reading`) fit without clipping:
+/// `LIST_MIN_WIDTH (280)` + `READING_MIN_WIDTH (400)`.
+/// Narrower viewports switch to a single column (list or reading pane with a Back button).
+const TWO_COL_MIN_WIDTH: f32 = LIST_MIN_WIDTH + READING_MIN_WIDTH;
+
+/// Effective arrangement of the list and reading pane after adapting to viewport size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EffectivePane {
+    /// Side-by-side list and reading pane.
+    Right,
+    /// List above, reading pane below.
+    Bottom,
+    /// Single column: list or open conversation with a clear Back button.
+    Single,
+}
+
+/// Adaptive layout derived each frame from viewport size and the user's `Pane` preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AdaptiveLayout {
+    /// Folder sidebar docked on the left; when `false`, folders open from the header menu button.
+    sidebar_docked: bool,
+    /// Effective list/reading arrangement for the current viewport size.
+    effective_pane: EffectivePane,
+}
+
+/// Derives the active column layout from viewport logical `size` and the user's `Pane` choice,
+/// never mutating the stored preference.
+#[must_use]
+fn compute_layout(size: egui::Vec2, pane: Pane) -> AdaptiveLayout {
+    let width = size.x;
+    let content_height = (size.y - HEADER_HEIGHT).max(0.0);
+    match pane {
+        Pane::Right => {
+            if width >= THREE_COL_MIN_WIDTH {
+                AdaptiveLayout { sidebar_docked: true, effective_pane: EffectivePane::Right }
+            } else if width >= TWO_COL_MIN_WIDTH {
+                AdaptiveLayout { sidebar_docked: false, effective_pane: EffectivePane::Right }
+            } else {
+                AdaptiveLayout { sidebar_docked: false, effective_pane: EffectivePane::Single }
+            }
+        }
+        Pane::Bottom => {
+            let sidebar_docked = width >= TWO_COL_MIN_WIDTH;
+            let effective_pane = if width >= TWO_COL_MIN_WIDTH && content_height >= BOTTOM_SPLIT_MIN_HEIGHT {
+                EffectivePane::Bottom
+            } else {
+                EffectivePane::Single
+            };
+            AdaptiveLayout { sidebar_docked, effective_pane }
+        }
+        Pane::Off => AdaptiveLayout {
+            sidebar_docked: width >= TWO_COL_MIN_WIDTH,
+            effective_pane: EffectivePane::Single,
+        },
+    }
+}
+
+/// Which container currently hosts the list scroll area (used to preserve scroll offset across
+/// layout panel switches).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListHost {
+    LeftPanel,
+    Central,
+}
+
+/// Which container currently hosts the reading pane scroll area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadingHost {
+    BottomPanel,
+    Central,
+}
 
 /// A toast's width: at most 420 points, and always inside the window.
 fn toast_width(screen_width: f32) -> f32 {
@@ -541,6 +631,12 @@ fn toast_width(screen_width: f32) -> f32 {
 /// folder name fit above it); the V-Eco pill needs room of its own.
 fn header_compact(width: f32, pill: bool) -> bool {
     width < if pill { 1200.0 } else { 1040.0 }
+}
+
+/// Below this width, secondary header controls move into an overflow menu so every button stays
+/// inside the viewport even on narrow single-column windows.
+fn header_overflow(width: f32, pill: bool) -> bool {
+    width < if pill { 660.0 } else { 560.0 }
 }
 
 /// Background sync failures of a transient kind (connection dropped, server busy) in a row
@@ -725,6 +821,19 @@ fn visible_toasts(toasts: &[Toast]) -> Vec<usize> {
     shown
 }
 
+/// State of server-side search expansion for the active search revision.
+#[derive(Debug, Clone, Default)]
+enum ServerSearchState {
+    #[default]
+    Idle,
+    Loading,
+    Offline {
+        reason: Option<String>,
+    },
+    Loaded(Vec<RemoteMessage>),
+    Failed(String),
+}
+
 /// The application state.
 pub struct DesktopApp {
     bridge: Bridge<Tag>,
@@ -748,6 +857,14 @@ pub struct DesktopApp {
     selected_thread: Option<vietmail_core_types::ThreadId>,
     search: String,
     submitted_search: String,
+    search_account: Option<AccountId>,
+    search_filters: SearchFilters,
+    search_notices: Vec<String>,
+    search_pending_at: Option<Instant>,
+    from_filter_input: String,
+    date_from_input: String,
+    date_to_input: String,
+    date_range_error: Option<String>,
     search_revision: u64,
     /// The fetch of the newest search request sent, and of the answer shown.
     search_request: u64,
@@ -768,6 +885,18 @@ pub struct DesktopApp {
     density: Density,
     /// Group messages by conversation in the list (`Prefs.conversations`).
     conversations: bool,
+    /// Slide-over folder drawer open when the sidebar is collapsed in narrower layouts.
+    sidebar_drawer: bool,
+    /// In single-column mode, whether the open conversation is currently shown instead of the list.
+    single_column_reading: bool,
+    /// Last vertical scroll offset of the conversation list, restored across layout switches.
+    list_scroll_y: f32,
+    restore_list_scroll: Option<f32>,
+    last_list_host: Option<ListHost>,
+    /// Last vertical scroll offset of the reading pane, restored across layout switches.
+    reading_scroll_y: f32,
+    restore_reading_scroll: Option<f32>,
+    last_reading_host: Option<ReadingHost>,
     /// Older-mail scroll paging state for the open folder.
     paging: OlderPaging,
     /// Last time the list was reloaded progressively during first sync.
@@ -820,7 +949,8 @@ pub struct DesktopApp {
     /// Keyword → display name of the account's labels.
     label_names: Vec<(String, String)>,
     user_templates: Vec<MessageRecord>,
-    server_hits: Option<Vec<RemoteMessage>>,
+    server_search: ServerSearchState,
+    server_search_request: u64,
     /// A suspicious link waiting for the user's word ([`reading::link_risk`]).
     pending_link: Option<(String, reading::LinkRisk)>,
     /// Messages waiting for the "Xóa vĩnh viễn?" confirmation.
@@ -894,6 +1024,14 @@ impl DesktopApp {
             selected_thread: None,
             search: String::new(),
             submitted_search: String::new(),
+            search_account: None,
+            search_filters: SearchFilters::default(),
+            search_notices: Vec::new(),
+            search_pending_at: None,
+            from_filter_input: String::new(),
+            date_from_input: String::new(),
+            date_to_input: String::new(),
+            date_range_error: None,
             search_revision: 0,
             search_request: 0,
             search_shown: 0,
@@ -907,6 +1045,14 @@ impl DesktopApp {
             pane: prefs.pane,
             density: prefs.density,
             conversations: prefs.conversations,
+            sidebar_drawer: false,
+            single_column_reading: false,
+            list_scroll_y: 0.0,
+            restore_list_scroll: None,
+            last_list_host: None,
+            reading_scroll_y: 0.0,
+            restore_reading_scroll: None,
+            last_reading_host: None,
             paging: OlderPaging::new(None),
             last_progressive: Instant::now(),
             selected_rows: HashSet::new(),
@@ -941,7 +1087,8 @@ impl DesktopApp {
             folder_dialog: None,
             label_names: Vec::new(),
             user_templates: Vec::new(),
-            server_hits: None,
+            server_search: ServerSearchState::Idle,
+            server_search_request: 0,
             pending_link: None,
             pending_purge: None,
             toasts: Vec::new(),
@@ -1232,6 +1379,9 @@ impl DesktopApp {
 
     fn close_reader(&mut self) {
         self.open.clear();
+        self.single_column_reading = false;
+        self.reading_scroll_y = 0.0;
+        self.restore_reading_scroll = None;
         self.ai_panel.reset();
         self.reconcile_inline_reply();
     }
@@ -1244,6 +1394,11 @@ impl DesktopApp {
     fn remove_from_reader(&mut self, message: MessageId) {
         if self.open.contains(&message) {
             self.open.retain(|m| *m != message);
+            if self.open.is_empty() {
+                self.single_column_reading = false;
+                self.reading_scroll_y = 0.0;
+                self.restore_reading_scroll = None;
+            }
             self.ai_panel.reset();
             self.reconcile_inline_reply();
         }
@@ -1270,8 +1425,11 @@ impl DesktopApp {
         if self.open != ids {
             // An AI result belongs to the conversation it was asked for.
             self.ai_panel.reset();
+            self.reading_scroll_y = 0.0;
+            self.restore_reading_scroll = None;
         }
         self.open = ids;
+        self.single_column_reading = !self.open.is_empty();
         self.reconcile_inline_reply();
     }
 
@@ -1287,16 +1445,35 @@ impl DesktopApp {
             self.close_reader();
             self.selected_thread = None;
             self.selected_rows.clear();
+            self.list_scroll_y = 0.0;
+            self.restore_list_scroll = None;
             self.paging = OlderPaging::new(None);
             self.label_names.clear();
             self.label = None;
-            self.clear_search_results();
+            self.reset_search();
             self.snoozed.clear();
             self.alerts.clear();
             self.ai_panel.reset();
             self.request_ai_settings(account);
+            self.ensure_correspondents(account);
         }
         self.refresh();
+    }
+
+    /// Loads correspondents for `account` once so the `Từ…` search filter has suggestions ready.
+    fn ensure_correspondents(&mut self, account: AccountId) {
+        if !self.correspondents.contains_key(&account) {
+            self.query(Tag::Correspondents(account), Query::Correspondents { account });
+        }
+    }
+
+    /// Whether `account` cannot reach its server right now (offline account or network outage).
+    fn is_account_offline(&self, account: AccountId) -> bool {
+        self.accounts.iter().find(|a| a.record.id == account).is_some_and(|a| a.status == AccountStatus::Offline)
+            || matches!(
+                self.sync_display(account),
+                Some(texts::sync::SyncDisplay::Offline { .. } | texts::sync::SyncDisplay::NetworkOffline { .. })
+            )
     }
 
     // ---- AI assistant ------------------------------------------------------------------
@@ -1507,8 +1684,9 @@ impl DesktopApp {
         self.close_reader();
         self.selected_thread = None;
         self.selected_rows.clear();
-        self.clear_search_results();
-        self.search.clear();
+        self.list_scroll_y = 0.0;
+        self.restore_list_scroll = None;
+        self.reset_search();
         self.load_list();
     }
 
@@ -1522,8 +1700,9 @@ impl DesktopApp {
         self.close_reader();
         self.selected_thread = None;
         self.selected_rows.clear();
-        self.clear_search_results();
-        self.search.clear();
+        self.list_scroll_y = 0.0;
+        self.restore_list_scroll = None;
+        self.reset_search();
         self.load_list();
     }
 
@@ -1585,6 +1764,14 @@ impl DesktopApp {
         let now = Instant::now();
         self.tick_autosave(ctx, now);
         self.expire_toasts(now);
+        if let Some(due) = self.search_pending_at {
+            if now >= due {
+                self.search_pending_at = None;
+                self.run_search();
+            } else {
+                ctx.request_repaint_after(due.saturating_duration_since(now));
+            }
+        }
         if self.is_first_syncing() {
             if progressive_due(self.last_progressive, now) {
                 self.last_progressive = now;
@@ -1794,14 +1981,21 @@ impl DesktopApp {
             // way, so that searches asked faster than they answer still show results; its rows
             // take the newest records held.
             (Tag::Search { revision, request }, Done::Query(QueryResult::Messages { messages }))
-                if revision == self.search_revision && request > self.search_shown =>
+                if revision == self.search_revision
+                    && self.search_account == self.account
+                    && request > self.search_shown =>
             {
                 self.search_shown = request;
                 let ids: Vec<MessageId> = messages.iter().map(|m| m.id).collect();
                 // The rows are rebuilt below: storing need not update the old ones one by one.
                 self.hits = None;
                 self.store_records(request, messages);
-                self.hits = Some(ids.iter().filter_map(|id| self.records.get(id).cloned()).collect());
+                let local: Vec<MessageRecord> = ids.iter().filter_map(|id| self.records.get(id).cloned()).collect();
+                if let ServerSearchState::Loaded(server) = &mut self.server_search {
+                    let prev = std::mem::take(server);
+                    *server = search::dedup_server_hits(&local, prev);
+                }
+                self.hits = Some(local);
             }
             (Tag::Read(id), Done::Command(CommandResult::Reading { view })) => {
                 self.views.insert(id, Ok(*view));
@@ -1822,7 +2016,7 @@ impl DesktopApp {
                 self.invoices.insert(id, invoices);
             }
             (Tag::Matches(id, revision), Done::Query(QueryResult::AttachmentMatches { names }))
-                if revision == self.search_revision =>
+                if revision == self.search_revision && self.search_account == self.account =>
             {
                 self.matched_files.insert(id, names.iter().map(|n| n.as_str().to_owned()).collect());
             }
@@ -2056,20 +2250,23 @@ impl DesktopApp {
             {
                 self.user_templates = messages;
             }
-            (Tag::ServerHits(revision), Done::Query(QueryResult::ServerHits { hits, .. }))
-                if revision == self.search_revision =>
+            (Tag::ServerHits { account, revision, request }, Done::Query(QueryResult::ServerHits { hits, .. }))
+                if Some(account) == self.account
+                    && revision == self.search_revision
+                    && request == self.server_search_request =>
             {
-                self.server_hits = Some(hits);
+                let local = self.hits.as_deref().unwrap_or(&[]);
+                let deduped = search::dedup_server_hits(local, hits);
+                self.server_search = ServerSearchState::Loaded(deduped);
             }
-            (Tag::ServerOpened, Done::Command(CommandResult::Message { message })) => {
-                if let Some(hits) = &mut self.server_hits {
-                    hits.clear();
-                }
+            (Tag::ServerOpened { account, revision }, Done::Command(CommandResult::Message { message }))
+                if Some(account) == self.account =>
+            {
                 self.dirty = true;
-                self.run_search();
-                if let Some(account) = self.account {
-                    self.read(account, vec![message]);
+                if revision == self.search_revision && !self.submitted_search.is_empty() {
+                    self.search_again();
                 }
+                self.read(account, vec![message]);
             }
             (Tag::FolderMade, _) => {
                 self.folder_dialog = None;
@@ -2423,6 +2620,32 @@ impl DesktopApp {
                 }
                 self.toast(format!("Không đính kèm được {filename}: {}", texts::error(e)), true);
                 self.compose_settled();
+            }
+            Tag::ServerHits { account, revision, request } => {
+                if Some(account) == self.account
+                    && revision == self.search_revision
+                    && request == self.server_search_request
+                {
+                    self.server_search = match e {
+                        ErrorCode::NetworkUnavailable | ErrorCode::CapabilityMissing { .. } => {
+                            ServerSearchState::Offline {
+                                reason: Some(
+                                    "Không có kết nối mạng — chỉ hiển thị kết quả trên máy, chưa tìm trên máy chủ."
+                                        .to_owned(),
+                                ),
+                            }
+                        }
+                        ErrorCode::AuthRequired { .. } => ServerSearchState::Failed(
+                            "Phiên đăng nhập đã hết hạn — chưa tìm được trên máy chủ.".to_owned(),
+                        ),
+                        other => ServerSearchState::Failed(format!("Chưa tìm được trên máy chủ: {}", texts::error(other))),
+                    };
+                }
+            }
+            Tag::ServerOpened { account, .. } => {
+                if Some(account) == self.account {
+                    self.error_toast(format!("Không tải được thư từ máy chủ: {}", texts::error(e)), e);
+                }
             }
             _ => self.error_toast(texts::error(e), e),
         }
@@ -3405,15 +3628,23 @@ impl DesktopApp {
         let mut open = true;
         let mut submit = false;
         let title = if dialog.rename.is_some() { "Đổi tên thư mục" } else { "Thư mục mới" };
-        egui::Window::new(title).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
-            let edit =
-                ui.add(egui::TextEdit::singleline(&mut dialog.name).hint_text("Tên thư mục").desired_width(260.0));
-            submit = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            ui.add_space(4.0);
-            if widgets::button(ui, Kind::Primary, None, "Lưu", 32.0).clicked() {
-                submit = true;
-            }
-        });
+        let screen = ctx.content_rect();
+        let field_w = (screen.width() - 64.0).clamp(180.0, 260.0);
+        egui::Window::new(title)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .constrain_to(screen.shrink(8.0))
+            .show(ctx, |ui| {
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut dialog.name).hint_text("Tên thư mục").desired_width(field_w),
+                );
+                submit = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.add_space(4.0);
+                if widgets::button(ui, Kind::Primary, None, "Lưu", 32.0).clicked() {
+                    submit = true;
+                }
+            });
         if !open {
             self.folder_dialog = None;
             return;
@@ -3652,7 +3883,7 @@ impl DesktopApp {
 
     /// The shown name of what the list holds (for the header).
     fn place(&self) -> String {
-        if self.hits.is_some() {
+        if self.hits.is_some() || !self.submitted_search.is_empty() {
             return "Kết quả tìm".into();
         }
         if let Some((_, name)) = &self.label {
@@ -3665,32 +3896,144 @@ impl DesktopApp {
             .unwrap_or_default()
     }
 
-    /// The top bar (Artboard 7): logo, app and folder name; then sync, outbox, snoozed, display,
-    /// theme, settings, "+ Tài khoản" and the V-Eco user pill. Narrow windows keep the icons
-    /// and move the words into the tooltips.
+    /// The top bar (Artboard 7): menu button when the sidebar is collapsed, logo, app and folder
+    /// name; then sync, outbox, snoozed, display, theme, settings, "+ Tài khoản" and the V-Eco
+    /// user pill. Narrower windows drop button words into tooltips, and very narrow single-column
+    /// windows move secondary actions into a "…" menu so nothing clips.
+    #[allow(clippy::too_many_lines)] // full, compact and overflow header layouts
     fn header(&mut self, ui: &mut egui::Ui) {
         let p = Palette::get(ui);
         let ctx = ui.ctx().clone();
-        let compact = header_compact(ui.available_width(), self.veco.pill().is_some());
+        let avail = ui.available_width();
+        let has_veco = self.veco.pill().is_some();
+        let compact = header_compact(avail, has_veco);
+        let overflow = header_overflow(avail, has_veco);
+        let layout = compute_layout(ctx.content_rect().size(), self.pane);
         let word = |text: &'static str| (!compact).then_some(text);
+        let sync_display = self.account.and_then(|account| self.sync_display(account));
+        let refresh_tip = sync_display.as_ref().map_or("Làm mới (F5)", texts::sync::refresh_tooltip);
+        let (sync_pill, sync_icon_val) = match sync_display.as_ref() {
+            Some(display) => {
+                let now = self.clock.now_utc();
+                (Some(texts::sync::header_pill(display, now, compact)), Some(sync_icon(display)))
+            }
+            None => (None, None),
+        };
+        // Reserve room on the right so a long folder name truncates before colliding with buttons.
+        let right_reserve = if overflow {
+            230.0
+        } else if compact {
+            let base = 320.0;
+            let veco_extra = if has_veco { 96.0 } else { 0.0 };
+            let snooze_extra = if self.snoozed.is_empty() { 0.0 } else { 52.0 };
+            base + veco_extra + snooze_extra
+        } else {
+            let base = 660.0;
+            let veco_extra = if has_veco { 200.0 } else { 0.0 };
+            base + veco_extra
+        };
         ui.horizontal_centered(|ui| {
-            ui.add_space(14.0);
-            let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(20.0), egui::Sense::hover());
+            if !layout.sidebar_docked {
+                ui.add_space(8.0);
+                let tip = if self.sidebar_drawer { "Đóng danh sách thư mục" } else { "Thư mục và tài khoản" };
+                if widgets::icon_button(ui, Icon::Menu, tip, 32.0).clicked() {
+                    self.sidebar_drawer = !self.sidebar_drawer;
+                }
+                ui.add_space(4.0);
+            } else {
+                ui.add_space(14.0);
+            }
+            let (rect, logo_res) = ui.allocate_exact_size(egui::Vec2::splat(20.0), egui::Sense::hover());
             icons::logo(ui.painter(), rect);
-            ui.add_space(2.0);
-            ui.label(theme::bold("VietMail", 14.0).color(p.heading));
+            if avail < 600.0 {
+                logo_res.on_hover_text("VietMail");
+            } else {
+                ui.add_space(2.0);
+                ui.label(theme::bold("VietMail", 14.0).color(p.heading));
+            }
             let place = self.place();
-            if !place.is_empty() {
-                ui.add(egui::Label::new(RichText::new(format!("· {place}")).size(13.0).color(p.muted_fg)).truncate());
+            let place_budget = (ui.available_width() - right_reserve).max(0.0);
+            if !place.is_empty() && place_budget >= 48.0 {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(place_budget, 24.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(format!("· {place}")).size(13.0).color(p.muted_fg))
+                                .truncate(),
+                        );
+                    },
+                );
             }
             // Right to left: the last control added sits furthest left.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(10.0);
+                ui.add_space(8.0);
                 ui.spacing_mut().item_spacing.x = 2.0;
-                if veco::header_pill(ui, &self.veco, if compact { 96.0 } else { 160.0 }).is_some() {
-                    ui.add_space(6.0);
+                if overflow {
+                    let more = widgets::icon_button(ui, Icon::More, "Thêm tùy chọn", 30.0);
+                    egui::Popup::menu(&more).width(220.0).show(|ui| {
+                        if widgets::menu_item(ui, Icon::Outbox, &format!("Hộp thư đi ({})", self.outbox.len()))
+                            .clicked()
+                        {
+                            self.show_outbox = !self.show_outbox;
+                        }
+                        if !self.snoozed.is_empty()
+                            && widgets::menu_item(ui, Icon::Clock, &format!("Thư tạm ẩn ({})", self.snoozed.len()))
+                                .clicked()
+                        {
+                            self.show_snoozed = !self.show_snoozed;
+                        }
+                        ui.separator();
+                        let (theme_icon, theme_label) =
+                            if self.dark { (Icon::Sun, "Giao diện sáng") } else { (Icon::Moon, "Giao diện tối") };
+                        if widgets::menu_item(ui, theme_icon, theme_label).clicked() {
+                            self.dark = !self.dark;
+                            theme::set_dark(&ctx, self.dark);
+                        }
+                        if ui
+                            .add_enabled_ui(self.account.is_some(), |ui| {
+                                widgets::menu_item(ui, Icon::Settings, "Cài đặt")
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            self.open_settings();
+                        }
+                        if widgets::menu_item(ui, Icon::Plus, "Thêm tài khoản").clicked() {
+                            self.open_account_form();
+                        }
+                        if let Some((_, name, _)) = self.veco.pill() {
+                            ui.separator();
+                            ui.label(RichText::new(format!("V-Eco: {name}")).weak().small());
+                        }
+                    });
+                    let view = widgets::icon_button(ui, Icon::Sliders, "Hiển thị", 30.0);
+                    self.view_menu(&view);
+                    if widgets::icon_button(ui, Icon::Refresh, refresh_tip, 30.0).clicked() {
+                        self.trigger_refresh();
+                    }
+                    if let (Some((tone, label, tooltip)), Some(icon)) = (sync_pill, sync_icon_val) {
+                        ui.add_space(2.0);
+                        widgets::pill(ui, Some(icon), &label, tone).on_hover_text(tooltip);
+                    }
+                    return;
                 }
-                if widgets::header_button(ui, Icon::Plus, word("Tài khoản"), None, "Thêm tài khoản").clicked() {
+                let veco_max = if avail < 760.0 {
+                    48.0
+                } else if compact {
+                    96.0
+                } else {
+                    160.0
+                };
+                if veco::header_pill(ui, &self.veco, veco_max).is_some() {
+                    ui.add_space(4.0);
+                }
+                let add_clicked = if compact {
+                    widgets::icon_button(ui, Icon::Plus, "Thêm tài khoản", 30.0).clicked()
+                } else {
+                    widgets::header_button(ui, Icon::Plus, word("Tài khoản"), None, "Thêm tài khoản").clicked()
+                };
+                if add_clicked {
                     self.open_account_form();
                 }
                 let settings = ui
@@ -3707,8 +4050,11 @@ impl DesktopApp {
                     self.dark = !self.dark;
                     theme::set_dark(&ctx, self.dark);
                 }
-                let view =
-                    widgets::header_button(ui, Icon::Sliders, word("Hiển thị"), None, "Khung đọc, mật độ, sắp xếp");
+                let view = if compact {
+                    widgets::icon_button(ui, Icon::Sliders, "Hiển thị (Khung đọc, mật độ, sắp xếp)", 30.0)
+                } else {
+                    widgets::header_button(ui, Icon::Sliders, word("Hiển thị"), None, "Khung đọc, mật độ, sắp xếp")
+                };
                 self.view_menu(&view);
                 if !self.snoozed.is_empty()
                     && widgets::header_button(
@@ -3722,27 +4068,27 @@ impl DesktopApp {
                 {
                     self.show_snoozed = !self.show_snoozed;
                 }
-                if widgets::header_button(
-                    ui,
-                    Icon::Outbox,
-                    word("Hộp thư đi"),
-                    Some(self.outbox.len()),
-                    "Thư đang chờ gửi",
-                )
-                .clicked()
-                {
+                let outbox_clicked = if compact && self.outbox.is_empty() {
+                    widgets::icon_button(ui, Icon::Outbox, "Hộp thư đi — Thư đang chờ gửi", 30.0).clicked()
+                } else {
+                    widgets::header_button(
+                        ui,
+                        Icon::Outbox,
+                        word("Hộp thư đi"),
+                        Some(self.outbox.len()),
+                        "Thư đang chờ gửi",
+                    )
+                    .clicked()
+                };
+                if outbox_clicked {
                     self.show_outbox = !self.show_outbox;
                 }
-                let sync_display = self.account.and_then(|account| self.sync_display(account));
-                let refresh_tip = sync_display.as_ref().map_or("Làm mới (F5)", texts::sync::refresh_tooltip);
-                let (sync_pill, sync_icon_val) = match sync_display.as_ref() {
-                    Some(display) => {
-                        let now = self.clock.now_utc();
-                        (Some(texts::sync::header_pill(display, now, compact)), Some(sync_icon(display)))
-                    }
-                    None => (None, None),
+                let refresh_clicked = if compact {
+                    widgets::icon_button(ui, Icon::Refresh, refresh_tip, 30.0).clicked()
+                } else {
+                    widgets::header_button(ui, Icon::Refresh, word("Làm mới"), None, refresh_tip).clicked()
                 };
-                if widgets::header_button(ui, Icon::Refresh, word("Làm mới"), None, refresh_tip).clicked() {
+                if refresh_clicked {
                     self.trigger_refresh();
                 }
                 if let (Some((tone, label, tooltip)), Some(icon)) = (sync_pill, sync_icon_val) {
@@ -3789,31 +4135,330 @@ impl DesktopApp {
         }
     }
 
+    /// Clears active search results and bumps the revision so any in-flight local or server search
+    /// answer from before this point is dropped.
     fn clear_search_results(&mut self) {
         self.search_revision += 1;
+        self.search_shown = 0;
+        self.search_account = None;
         self.submitted_search.clear();
+        self.search_notices.clear();
+        self.search_pending_at = None;
         self.hits = None;
-        self.server_hits = None;
+        self.server_search = ServerSearchState::Idle;
         self.matched_files.clear();
         self.selected_rows.clear();
     }
 
+    /// Resets the search box, active chips and results (used when switching account, folder or label).
+    fn reset_search(&mut self) {
+        self.search.clear();
+        self.search_filters.clear_all();
+        self.from_filter_input.clear();
+        self.date_from_input.clear();
+        self.date_to_input.clear();
+        self.date_range_error = None;
+        self.clear_search_results();
+    }
+
     fn run_search(&mut self) {
         self.clear_search_results();
-        let query = self.search.trim().to_owned();
+        let composed = search::compose_query(&self.search, &self.search_filters, self.clock.now_utc());
+        self.search_notices = composed.notices;
+        let query = composed.query.trim().to_owned();
         if let Some(account) = self.account
             && !query.is_empty()
         {
             self.close_reader();
+            self.search_account = Some(account);
             self.submitted_search.clone_from(&query);
+            if self.is_account_offline(account) {
+                self.server_search = ServerSearchState::Offline { reason: None };
+            }
             self.ask_search(account, query);
         }
     }
 
+    fn run_server_search(&mut self) {
+        let Some(account) = self.account else { return };
+        if self.submitted_search.is_empty() {
+            return;
+        }
+        if self.is_account_offline(account) {
+            self.server_search = ServerSearchState::Offline { reason: None };
+            return;
+        }
+        let request = self.next_fetch();
+        self.server_search_request = request;
+        self.server_search = ServerSearchState::Loading;
+        let query = self.submitted_search.clone();
+        self.query(
+            Tag::ServerHits { account, revision: self.search_revision, request },
+            Query::SearchServer { account, query, mailbox: None, page: SERVER_SEARCH_PAGE },
+        );
+    }
+
+    /// Draws the quick filter chips (`Có tệp`, `Chưa đọc`, `Từ…`, `Khoảng thời gian`) under the
+    /// search box, plus individual clear `×` affordances, `"Xóa bộ lọc"` clear-all, and any
+    /// operator conflict notices. Returns `true` when any filter changed.
+    #[allow(clippy::too_many_lines)] // four filter chips with sender/date popovers and notices
+    fn search_filter_bar(&mut self, ui: &mut egui::Ui) -> bool {
+        let p = Palette::get(ui);
+        let mut changed = false;
+        let screen_w = ui.ctx().content_rect().width();
+        let popup_w = (screen_w - 24.0).clamp(220.0, 290.0);
+
+        let chip_button = |ui: &mut egui::Ui, icon: Icon, label: &str, active: bool, trailing: Option<Icon>| {
+            let (fill, stroke, fg) = if active {
+                (p.brand_tint_bg, egui::Stroke::new(1.0, p.brand), p.brand_tint_fg)
+            } else {
+                (p.bg, egui::Stroke::new(1.0, p.border), p.fg)
+            };
+            let text = RichText::new(label).size(12.5).color(fg);
+            let text = if active { text.strong() } else { text };
+            let btn = match trailing {
+                Some(end) => egui::Button::new((icons::atom(icon, 13.0), text, icons::atom(end, 12.0))),
+                None => egui::Button::new((icons::atom(icon, 13.0), text)),
+            };
+            ui.add(
+                btn.fill(fill)
+                    .stroke(stroke)
+                    .corner_radius(theme::radius(theme::R_PILL))
+                    .min_size(egui::vec2(0.0, 26.0)),
+            )
+        };
+
+        egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 8 }).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+
+                // 1. Có tệp
+                let att_on = self.search_filters.has_attachment;
+                let att_tip = if att_on { "Bấm để bỏ lọc có tệp đính kèm" } else { "Chỉ hiện thư có tệp đính kèm" };
+                if chip_button(ui, Icon::Paperclip, "Có tệp", att_on, att_on.then_some(Icon::Close))
+                    .on_hover_text(att_tip)
+                    .clicked()
+                {
+                    self.search_filters.has_attachment = !att_on;
+                    changed = true;
+                }
+
+                // 2. Chưa đọc
+                let unread_on = self.search_filters.unread;
+                let unread_tip = if unread_on { "Bấm để bỏ lọc thư chưa đọc" } else { "Chỉ hiện thư chưa đọc" };
+                if chip_button(ui, Icon::Mail, "Chưa đọc", unread_on, unread_on.then_some(Icon::Close))
+                    .on_hover_text(unread_tip)
+                    .clicked()
+                {
+                    self.search_filters.unread = !unread_on;
+                    changed = true;
+                }
+
+                // 3. Từ… (with correspondents suggestions + individual clear button when active)
+                let from_active = self.search_filters.from.as_ref().map(|f| format!("Từ: {}", f.label));
+                let from_label = from_active.as_deref().unwrap_or("Từ…");
+                let from_btn = chip_button(
+                    ui,
+                    Icon::User,
+                    from_label,
+                    from_active.is_some(),
+                    Some(Icon::ChevronDown),
+                )
+                .on_hover_text("Lọc theo người gửi");
+                if from_active.is_some()
+                    && widgets::icon_button(ui, Icon::Close, "Bỏ lọc người gửi", 24.0).clicked()
+                {
+                    self.search_filters.from = None;
+                    self.from_filter_input.clear();
+                    changed = true;
+                }
+                if from_btn.clicked()
+                    && let Some(account) = self.account
+                {
+                    self.ensure_correspondents(account);
+                }
+                let people: Vec<vietmail_core_types::EmailAddress> = self
+                    .account
+                    .and_then(|a| self.correspondents.get(&a))
+                    .cloned()
+                    .unwrap_or_default();
+                egui::Popup::menu(&from_btn)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .width(popup_w)
+                    .show(|ui| {
+                        ui.label(RichText::new("Lọc theo người gửi").strong().size(13.0));
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(&mut self.from_filter_input)
+                                .hint_text("Tên hoặc địa chỉ email")
+                                .desired_width(ui.available_width()),
+                        );
+                        let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let hits = search::suggest_senders(&people, &self.from_filter_input, 6);
+                        if enter {
+                            if let Some(first) = hits.first() {
+                                self.search_filters.from = Some(FromFilter::from_person(first));
+                                self.from_filter_input.clear();
+                                changed = true;
+                                ui.close();
+                            } else if let Some(custom) = FromFilter::from_text(&self.from_filter_input) {
+                                self.search_filters.from = Some(custom);
+                                self.from_filter_input.clear();
+                                changed = true;
+                                ui.close();
+                            }
+                        }
+                        if !hits.is_empty() {
+                            ui.add_space(4.0);
+                            for person in hits {
+                                let text = match person.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+                                    Some(name) => format!("{name} · {}", person.addr),
+                                    None => person.addr.clone(),
+                                };
+                                let selected = self
+                                    .search_filters
+                                    .from
+                                    .as_ref()
+                                    .is_some_and(|f| f.value.eq_ignore_ascii_case(&person.addr));
+                                if ui.selectable_label(selected, text).clicked() {
+                                    self.search_filters.from = Some(FromFilter::from_person(person));
+                                    self.from_filter_input.clear();
+                                    changed = true;
+                                    ui.close();
+                                }
+                            }
+                        }
+                        let typed = self.from_filter_input.trim().to_owned();
+                        if !typed.is_empty() {
+                            ui.separator();
+                            if ui.button(format!("Lọc theo \u{201c}{typed}\u{201d}")).clicked()
+                                && let Some(custom) = FromFilter::from_text(&typed)
+                            {
+                                self.search_filters.from = Some(custom);
+                                self.from_filter_input.clear();
+                                changed = true;
+                                ui.close();
+                            }
+                        }
+                        if self.search_filters.from.is_some() {
+                            ui.separator();
+                            if ui.button("Bỏ lọc người gửi").clicked() {
+                                self.search_filters.from = None;
+                                self.from_filter_input.clear();
+                                changed = true;
+                                ui.close();
+                            }
+                        }
+                    });
+
+                // 4. Khoảng thời gian (Vietnam time presets + custom range + individual clear)
+                let date_active = self.search_filters.date_range.map(DateRange::chip_label);
+                let date_label = date_active.as_deref().unwrap_or("Khoảng thời gian");
+                let date_btn = chip_button(
+                    ui,
+                    Icon::Calendar,
+                    date_label,
+                    date_active.is_some(),
+                    Some(Icon::ChevronDown),
+                )
+                .on_hover_text("Lọc theo ngày nhận (giờ Việt Nam)");
+                if date_active.is_some()
+                    && widgets::icon_button(ui, Icon::Close, "Bỏ lọc thời gian", 24.0).clicked()
+                {
+                    self.search_filters.date_range = None;
+                    self.date_range_error = None;
+                    changed = true;
+                }
+                egui::Popup::menu(&date_btn)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .width(popup_w)
+                    .show(|ui| {
+                        ui.label(RichText::new("Khoảng thời gian (giờ Việt Nam)").strong().size(13.0));
+                        for preset in DateRange::PRESETS {
+                            let selected = self.search_filters.date_range == Some(preset);
+                            if ui.selectable_label(selected, preset.chip_label()).clicked() {
+                                self.search_filters.date_range = Some(preset);
+                                self.date_range_error = None;
+                                changed = true;
+                                ui.close();
+                            }
+                        }
+                        ui.separator();
+                        ui.label(RichText::new("Tùy chọn (dd/mm/yyyy)").weak().small());
+                        egui::Grid::new("search-date-custom").num_columns(2).spacing([6.0, 4.0]).show(ui, |ui| {
+                            ui.label("Từ ngày");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.date_from_input)
+                                    .hint_text("vd: 01/12/2026")
+                                    .desired_width(130.0),
+                            );
+                            ui.end_row();
+                            ui.label("Đến ngày");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.date_to_input)
+                                    .hint_text("vd: 15/12/2026")
+                                    .desired_width(130.0),
+                            );
+                            ui.end_row();
+                        });
+                        if let Some(err) = &self.date_range_error {
+                            ui.label(RichText::new(err).color(p.danger).small());
+                        }
+                        ui.horizontal(|ui| {
+                            if widgets::button(ui, Kind::Primary, None, "Áp dụng", 28.0).clicked() {
+                                match search::parse_custom_range(&self.date_from_input, &self.date_to_input) {
+                                    Ok(range) => {
+                                        self.search_filters.date_range = Some(range);
+                                        self.date_range_error = None;
+                                        changed = true;
+                                        ui.close();
+                                    }
+                                    Err(err) => self.date_range_error = Some(err.to_owned()),
+                                }
+                            }
+                            if self.search_filters.date_range.is_some()
+                                && widgets::button(ui, Kind::Secondary, None, "Bỏ lọc", 28.0).clicked()
+                            {
+                                self.search_filters.date_range = None;
+                                self.date_range_error = None;
+                                changed = true;
+                                ui.close();
+                            }
+                        });
+                    });
+
+                // Clear all active chips at once.
+                if !self.search_filters.is_empty()
+                    && ui
+                        .add(
+                            egui::Button::new(RichText::new("Xóa bộ lọc").size(12.5).color(p.brand_tint_fg))
+                                .frame(false),
+                        )
+                        .on_hover_text("Bỏ tất cả bộ lọc tìm kiếm")
+                        .clicked()
+                {
+                    self.search_filters.clear_all();
+                    self.from_filter_input.clear();
+                    self.date_range_error = None;
+                    changed = true;
+                }
+            });
+            if !self.search_notices.is_empty() {
+                ui.add_space(6.0);
+                widgets::banner(ui, Tone::Wait, Some(Icon::Info), |ui| {
+                    for note in &self.search_notices {
+                        ui.add(egui::Label::new(RichText::new(note).small()).wrap());
+                    }
+                });
+            }
+        });
+        changed
+    }
+
     /// The left column: "Soạn thư" (with the template menu), the accounts, the folders of the
-    /// open account and its labels.
+    /// open account and its labels. Returns `true` when the user chose an action (used to close
+    /// the slide-over folder drawer automatically).
     #[allow(clippy::too_many_lines)] // compose button, accounts, folders and labels
-    fn sidebar(&mut self, ui: &mut egui::Ui) {
+    fn sidebar(&mut self, ui: &mut egui::Ui) -> bool {
         let mut kind = None;
         let width = ui.available_width();
         ui.add_enabled_ui(self.account.is_some(), |ui| {
@@ -3852,8 +4497,10 @@ impl DesktopApp {
                 });
             });
         });
+        let mut acted = false;
         if let Some(kind) = kind {
             self.new_draft(kind);
+            acted = true;
         }
         ui.add_space(12.0);
 
@@ -3936,17 +4583,26 @@ impl DesktopApp {
             }
         });
         match reconnect {
-            Some((account, ReconnectAction::Start)) => self.start_google(Purpose::Reconnect(account)),
-            Some((_, ReconnectAction::Cancel)) => self.cancel_sign_in(None),
+            Some((account, ReconnectAction::Start)) => {
+                self.start_google(Purpose::Reconnect(account));
+                acted = true;
+            }
+            Some((_, ReconnectAction::Cancel)) => {
+                self.cancel_sign_in(None);
+                acted = true;
+            }
             None => {}
         }
         if let Some(a) = pick_account {
             self.select_account(a);
+            acted = true;
         }
         if let Some(label) = pick_label {
             self.select_label(label);
+            acted = true;
         }
         if let (Some(action), Some(account)) = (folder_action, self.account) {
+            acted = true;
             match action {
                 FolderAction::New(parent) => {
                     self.folder_dialog = Some(FolderDialog { account, rename: None, parent, name: String::new() });
@@ -3964,7 +4620,9 @@ impl DesktopApp {
         }
         if let Some(m) = pick_mailbox {
             self.select_mailbox(m);
+            acted = true;
         }
+        acted
     }
 
     /// Bulk action bar shown above the list whenever at least one row is selected.
@@ -4018,7 +4676,13 @@ impl DesktopApp {
 
     /// The middle column: search, the Hộp thư đến tabs or the open label, bulk bar, then the rows.
     #[allow(clippy::too_many_lines)] // search, tabs, open label, bulk bar, hits, grouped/flat rows, paging
-    fn list(&mut self, ui: &mut egui::Ui) {
+    fn list_in(&mut self, ui: &mut egui::Ui, host: ListHost) {
+        if self.last_list_host != Some(host) {
+            if self.list_scroll_y > 0.0 {
+                self.restore_list_scroll = Some(self.list_scroll_y);
+            }
+            self.last_list_host = Some(host);
+        }
         let p = Palette::get(ui);
         let now = self.clock.now_utc();
         let compact = self.density == Density::Compact;
@@ -4034,25 +4698,36 @@ impl DesktopApp {
         let mut fetch_hit = None;
         let mut load_more_clicked = false;
         let mut submit = false;
+        let mut typed_changed = false;
         let mut cleared = false;
-        egui::Frame::new().inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+        egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: 12, bottom: 8 }).show(ui, |ui| {
             let (field, clear) = widgets::search_field(ui, &mut self.search, "Tìm thư, người gửi");
+            typed_changed = field.changed();
             submit = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            field.on_hover_text("Gõ không dấu cũng được; Enter để tìm");
+            field.on_hover_text("Gõ không dấu cũng được; kết quả tự cập nhật hoặc nhấn Enter");
             cleared = clear;
         });
-        if submit {
-            self.run_search();
-        }
+        let filter_changed = self.search_filter_bar(ui);
         if cleared {
-            self.clear_search_results();
             self.search.clear();
+            self.run_search();
+        } else if submit || filter_changed {
+            self.run_search();
+        } else if typed_changed {
+            if self.search.trim().is_empty() && self.search_filters.is_empty() {
+                self.clear_search_results();
+            } else {
+                let due = Instant::now() + SEARCH_DEBOUNCE;
+                self.search_pending_at = Some(due);
+                ui.ctx().request_repaint_after(SEARCH_DEBOUNCE);
+            }
         }
+        let searching = self.hits.is_some() || !self.submitted_search.is_empty();
         let inbox_open = self
             .mailboxes
             .iter()
             .any(|m| Some(m.record.id) == self.mailbox && m.record.role == Some(MailboxRole::Inbox));
-        if inbox_open && self.hits.is_none() && self.label.is_none() {
+        if inbox_open && !searching && self.label.is_none() {
             use vietmail_model::Focus;
             let mut changed = false;
             egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 10 }).show(ui, |ui| {
@@ -4080,7 +4755,7 @@ impl DesktopApp {
                 self.select_label(None);
             }
         }
-        let grouped = self.hits.is_none() && self.conversations;
+        let grouped = !searching && self.conversations;
         let selecting = !self.selected_rows.is_empty();
         let bulk_ids = if selecting { bulk_targets(&self.selected_rows, &self.threads, grouped) } else { Vec::new() };
         let bulk_unread: u64 = if !selecting {
@@ -4100,8 +4775,12 @@ impl DesktopApp {
             bulk_action = act;
             clear_selection = clear;
         }
-        let scroll_id = ("mail-list", self.account, self.mailbox, self.label.as_ref().map(|(k, _)| k.clone()), self.hits.is_some());
-        let scroll = egui::ScrollArea::vertical().id_salt(scroll_id).auto_shrink([false, false]).show(ui, |ui| {
+        let scroll_id = ("mail-list", self.account, self.mailbox, self.label.as_ref().map(|(k, _)| k.clone()), searching);
+        let mut area = egui::ScrollArea::vertical().id_salt(scroll_id).auto_shrink([false, false]);
+        if let Some(y) = self.restore_list_scroll.take() {
+            area = area.vertical_scroll_offset(y);
+        }
+        let scroll = area.show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             if let Some(hits) = &self.hits {
                 let visible_hits: Vec<&MessageRecord> =
@@ -4151,24 +4830,64 @@ impl DesktopApp {
                         open_hit = Some(m.id);
                     }
                 }
+                let account_offline = self.account.is_some_and(|a| self.is_account_offline(a));
+                let can_retry_server = self.account.is_some_and(|a| {
+                    self.accounts.iter().any(|v| v.record.id == a && v.status != AccountStatus::Offline)
+                });
                 egui::Frame::new().inner_margin(egui::Margin::same(12)).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 6.0;
-                    match &self.server_hits {
-                        None => {
+                    match &self.server_search {
+                        ServerSearchState::Offline { reason } => {
+                            let text = reason.as_deref().unwrap_or(
+                                "Đang ngoại tuyến — chỉ hiển thị kết quả trên máy, chưa tìm trên máy chủ.",
+                            );
+                            ui.add(egui::Label::new(RichText::new(text).color(p.muted_fg)).wrap());
+                            if can_retry_server
+                                && ui.small_button((icons::atom(Icon::Refresh, 14.0), "Thử tìm trên máy chủ")).clicked()
+                            {
+                                search_server = true;
+                            }
+                        }
+                        ServerSearchState::Idle if account_offline => {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "Đang ngoại tuyến — chỉ hiển thị kết quả trên máy, chưa tìm trên máy chủ.",
+                                    )
+                                    .color(p.muted_fg),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        ServerSearchState::Idle => {
                             let ask = ui.button((icons::atom(Icon::Globe, 16.0), "Tìm thêm trên máy chủ"));
                             if ask.on_hover_text("Thư cũ hơn khoảng đồng bộ trên máy này").clicked() {
                                 search_server = true;
                             }
                         }
-                        Some(server) if server.is_empty() => {
+                        ServerSearchState::Loading => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(RichText::new("Đang tìm thêm trên máy chủ…").color(p.muted_fg));
+                            });
+                        }
+                        ServerSearchState::Failed(msg) => {
+                            ui.add(egui::Label::new(RichText::new(msg).color(p.danger)).wrap());
+                            if can_retry_server
+                                && ui.small_button((icons::atom(Icon::Refresh, 14.0), "Thử lại")).clicked()
+                            {
+                                search_server = true;
+                            }
+                        }
+                        ServerSearchState::Loaded(server) if server.is_empty() => {
                             ui.label(RichText::new("Máy chủ không có thêm kết quả.").color(p.muted_fg));
                         }
-                        Some(server) => {
+                        ServerSearchState::Loaded(server) => {
                             ui.label(
                                 RichText::new(format!("Thêm {} thư trên máy chủ:", server.len())).color(p.muted_fg),
                             );
                             for hit in server {
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     icons::show(ui, Icon::Mail, 16.0, p.muted_fg);
                                     ui.label(format!(
                                         "{} · {} KB",
@@ -4183,6 +4902,15 @@ impl DesktopApp {
                             }
                         }
                     }
+                });
+                return;
+            }
+            if !self.submitted_search.is_empty() {
+                ui.add_space(32.0);
+                ui.vertical_centered(|ui| {
+                    ui.spinner();
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Đang tìm thư…").color(p.muted_fg));
                 });
                 return;
             }
@@ -4335,6 +5063,7 @@ impl DesktopApp {
             }
         });
 
+        self.list_scroll_y = scroll.state.clamped_offset().y;
         let at_bottom = scroll.state.clamped_offset().y + scroll.inner_rect.height()
             >= scroll.content_size.y - SCROLL_LOAD_THRESHOLD;
         if at_bottom && !self.paging.was_at_bottom {
@@ -4354,7 +5083,7 @@ impl DesktopApp {
                 }
             } else if self.paging.retry_after.is_none_or(|t| Instant::now() >= t) {
                 let ctx = PagingContext {
-                    searching: self.hits.is_some(),
+                    searching,
                     label_view: self.label.is_some(),
                     sort: self.sort,
                     has_server,
@@ -4403,21 +5132,31 @@ impl DesktopApp {
                 self.open_list_row(account, None, vec![id]);
             }
             if search_server {
-                let query = self.submitted_search.clone();
-                self.query(
-                    Tag::ServerHits(self.search_revision),
-                    Query::SearchServer { account, query, mailbox: None, page: SERVER_SEARCH_PAGE },
-                );
+                self.run_server_search();
             }
             if let Some(hit) = fetch_hit {
-                self.command(Tag::ServerOpened, Command::OpenServerHit { account, hit });
+                self.command(
+                    Tag::ServerOpened { account, revision: self.search_revision },
+                    Command::OpenServerHit { account, hit },
+                );
             }
         }
     }
 
     /// The right column: the action bar (on the newest message), the subject, each message of
     /// the conversation, and the quick reply box at the bottom.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn reading_pane(&mut self, ui: &mut egui::Ui) {
+        self.reading_pane_in(ui, ReadingHost::Central, self.pane == Pane::Off);
+    }
+
+    fn reading_pane_in(&mut self, ui: &mut egui::Ui, host: ReadingHost, show_back: bool) {
+        if self.last_reading_host != Some(host) {
+            if self.reading_scroll_y > 0.0 {
+                self.restore_reading_scroll = Some(self.reading_scroll_y);
+            }
+            self.last_reading_host = Some(host);
+        }
         let p = Palette::get(ui);
         let latest = self.open.iter().rev().find_map(|id| self.records.get(id)).cloned();
         let Some(latest) = latest else {
@@ -4432,8 +5171,12 @@ impl DesktopApp {
         let mut back = false;
         let folders = self.folder_list();
         let head = MessageSummary::of(&latest);
-        ui.horizontal(|ui| {
-            if self.pane == Pane::Off && widgets::icon_button(ui, Icon::ArrowLeft, "Quay lại danh sách", 36.0).clicked()
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if show_back
+                && widgets::button(ui, Kind::Secondary, Some(Icon::ArrowLeft), "Quay lại", 32.0)
+                    .on_hover_text("Quay lại danh sách")
+                    .clicked()
             {
                 back = true;
             }
@@ -4444,7 +5187,13 @@ impl DesktopApp {
             }
         });
         if back {
-            self.close_reader();
+            if self.pane == Pane::Off {
+                self.close_reader();
+            } else {
+                // Keep the open message, selection and any inline reply intact so widening the
+                // window immediately restores them.
+                self.single_column_reading = false;
+            }
             return;
         }
         // A saved draft (also one saved before a restart) opens again in the compose window.
@@ -4492,7 +5241,12 @@ impl DesktopApp {
         let now = self.clock.now_utc();
         let dragging_files = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
         let open_ids = self.open.clone();
-        egui::ScrollArea::vertical().max_height(room).auto_shrink([false, false]).show(ui, |ui| {
+        let mut read_scroll =
+            egui::ScrollArea::vertical().id_salt(("reading-pane", &open_ids)).max_height(room).auto_shrink([false, false]);
+        if let Some(y) = self.restore_reading_scroll.take() {
+            read_scroll = read_scroll.vertical_scroll_offset(y);
+        }
+        let read_out = read_scroll.show(ui, |ui| {
             // Long words (addresses, links) must wrap, never widen the pane past the window.
             ui.set_max_width(width);
             ui.add(egui::Label::new(theme::bold(&head.subject, theme::SIZE_SUBJECT).color(p.heading)).wrap());
@@ -4539,6 +5293,7 @@ impl DesktopApp {
                 ui.add_space(12.0);
             }
         });
+        self.reading_scroll_y = read_out.state.clamped_offset().y;
         if !inline_open {
             self.close_compose();
         } else if let Some(ci) = inline_intent {
@@ -4555,26 +5310,36 @@ impl DesktopApp {
     fn snoozed_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_snoozed;
         let mut wake = None;
-        egui::Window::new("Thư tạm ẩn").open(&mut open).default_size([480.0, 240.0]).show(ctx, |ui| {
-            if self.snoozed.is_empty() {
-                ui.label(RichText::new("Không có thư nào đang tạm ẩn.").weak());
-            }
-            for item in &self.snoozed {
-                ui.horizontal_wrapped(|ui| {
-                    let subject = if item.message.subject.is_empty() {
-                        "(không tiêu đề)"
-                    } else {
-                        item.message.subject.as_str()
-                    };
-                    ui.label(RichText::new(subject).strong());
-                    ui.label(RichText::new(format!("hiện lại {}", texts::date_time(item.wake_at))).weak());
-                    if ui.small_button("Hiện lại ngay").clicked() {
-                        wake = Some(item.message.id);
+        let screen = ctx.content_rect();
+        let max_w = (screen.width() - 24.0).clamp(280.0, 480.0);
+        let max_h = (screen.height() - 48.0).clamp(180.0, 360.0);
+        egui::Window::new("Thư tạm ẩn")
+            .open(&mut open)
+            .constrain_to(screen.shrink(8.0))
+            .default_size([max_w, max_h.min(240.0)])
+            .max_size([max_w, max_h])
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+                    if self.snoozed.is_empty() {
+                        ui.label(RichText::new("Không có thư nào đang tạm ẩn.").weak());
+                    }
+                    for item in &self.snoozed {
+                        ui.horizontal_wrapped(|ui| {
+                            let subject = if item.message.subject.is_empty() {
+                                "(không tiêu đề)"
+                            } else {
+                                item.message.subject.as_str()
+                            };
+                            ui.label(RichText::new(subject).strong());
+                            ui.label(RichText::new(format!("hiện lại {}", texts::date_time(item.wake_at))).weak());
+                            if ui.small_button("Hiện lại ngay").clicked() {
+                                wake = Some(item.message.id);
+                            }
+                        });
+                        ui.separator();
                     }
                 });
-                ui.separator();
-            }
-        });
+            });
         self.show_snoozed = open;
         if let (Some(message), Some(account)) = (wake, self.account) {
             self.changed("Thư đã trở lại Hộp thư đến.", None, Command::Unsnooze { account, message });
@@ -4766,21 +5531,31 @@ impl DesktopApp {
     fn purge_dialog(&mut self, ctx: &egui::Context) {
         let Some((account, ids)) = self.pending_purge.clone() else { return };
         let mut decision = None;
-        egui::Window::new("Xóa vĩnh viễn?").collapsible(false).resizable(false).show(ctx, |ui| {
-            ui.label(if ids.len() == 1 {
-                "Thư sẽ bị xóa vĩnh viễn và không thể khôi phục.".to_owned()
-            } else {
-                format!("{} thư sẽ bị xóa vĩnh viễn và không thể khôi phục.", ids.len())
+        let screen = ctx.content_rect();
+        let max_w = (screen.width() - 24.0).clamp(260.0, 420.0);
+        egui::Window::new("Xóa vĩnh viễn?")
+            .collapsible(false)
+            .resizable(false)
+            .constrain_to(screen.shrink(8.0))
+            .max_width(max_w)
+            .show(ctx, |ui| {
+                ui.add(
+                    egui::Label::new(if ids.len() == 1 {
+                        "Thư sẽ bị xóa vĩnh viễn và không thể khôi phục.".to_owned()
+                    } else {
+                        format!("{} thư sẽ bị xóa vĩnh viễn và không thể khôi phục.", ids.len())
+                    })
+                    .wrap(),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if widgets::button(ui, Kind::Danger, Some(Icon::Trash), "Xóa vĩnh viễn", 32.0).clicked() {
+                        decision = Some(true);
+                    }
+                    if widgets::button(ui, Kind::Secondary, None, "Hủy", 32.0).clicked() {
+                        decision = Some(false);
+                    }
+                });
             });
-            ui.horizontal(|ui| {
-                if widgets::button(ui, Kind::Danger, Some(Icon::Trash), "Xóa vĩnh viễn", 32.0).clicked() {
-                    decision = Some(true);
-                }
-                if widgets::button(ui, Kind::Secondary, None, "Hủy", 32.0).clicked() {
-                    decision = Some(false);
-                }
-            });
-        });
         match decision {
             Some(true) => {
                 self.pending_purge = None;
@@ -4856,58 +5631,68 @@ impl DesktopApp {
         let mut act = None;
         let mut uncertain_act = None;
         let now = self.clock.now_utc();
-        egui::Window::new("Hộp thư đi").open(&mut open).default_size([520.0, 260.0]).show(ctx, |ui| {
-            if self.outbox.is_empty() {
-                ui.label(RichText::new("Không có thư nào đang chờ gửi.").weak());
-            }
-            for item in &self.outbox {
-                ui.horizontal_wrapped(|ui| {
-                    let subject = self.draft_subjects.get(&item.draft).map_or("(không tiêu đề)", String::as_str);
-                    ui.label(RichText::new(subject).strong());
-                    let to = item.recipients.iter().map(|r| r.addr.as_str()).collect::<Vec<_>>().join(", ");
-                    ui.label(format!("→ {to}"));
-                    ui.label(RichText::new(outbox_state(&item.state)).weak());
-                    match &item.state {
-                        OutboxState::Pending { .. } if let Some(at) = scheduled_for(item, now) => {
-                            ui.label(format!("hẹn gửi {}", texts::date_time(at)));
-                            if ui.small_button("Hủy hẹn giờ").clicked() {
-                                act = Some((item.id, item.draft, 4));
-                            }
-                        }
-                        OutboxState::Pending { .. } => {
-                            if ui.small_button("Hoàn tác").clicked() {
-                                act = Some((item.id, item.draft, 0));
-                            }
-                        }
-                        OutboxState::FailedRetryable { .. } => {
-                            if ui.small_button("Gửi lại").clicked() {
-                                act = Some((item.id, item.draft, 1));
-                            }
-                            if ui.small_button("Về bản nháp").clicked() {
-                                act = Some((item.id, item.draft, 0));
-                            }
-                        }
-                        OutboxState::UncertainNeedsReview { .. } => {
-                            let Some(account) = self.account else { return };
-                            let resolving = self.uncertain_sends.is_resolving(account, item.id);
-                            ui.add_enabled_ui(!resolving, |ui| {
-                                if ui.small_button(outbox::BTN_RESEND).clicked() {
-                                    uncertain_act = Some(UncertainAction::Resend { account, item: item.id });
+        let screen = ctx.content_rect();
+        let max_w = (screen.width() - 24.0).clamp(280.0, 520.0);
+        let max_h = (screen.height() - 48.0).clamp(180.0, 380.0);
+        egui::Window::new("Hộp thư đi")
+            .open(&mut open)
+            .constrain_to(screen.shrink(8.0))
+            .default_size([max_w, max_h.min(260.0)])
+            .max_size([max_w, max_h])
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+                    if self.outbox.is_empty() {
+                        ui.label(RichText::new("Không có thư nào đang chờ gửi.").weak());
+                    }
+                    for item in &self.outbox {
+                        ui.horizontal_wrapped(|ui| {
+                            let subject = self.draft_subjects.get(&item.draft).map_or("(không tiêu đề)", String::as_str);
+                            ui.label(RichText::new(subject).strong());
+                            let to = item.recipients.iter().map(|r| r.addr.as_str()).collect::<Vec<_>>().join(", ");
+                            ui.label(format!("→ {to}"));
+                            ui.label(RichText::new(outbox_state(&item.state)).weak());
+                            match &item.state {
+                                OutboxState::Pending { .. } if let Some(at) = scheduled_for(item, now) => {
+                                    ui.label(format!("hẹn gửi {}", texts::date_time(at)));
+                                    if ui.small_button("Hủy hẹn giờ").clicked() {
+                                        act = Some((item.id, item.draft, 4));
+                                    }
                                 }
-                                if ui.small_button(outbox::BTN_DISCARD).clicked() {
-                                    uncertain_act = Some(UncertainAction::Discard { account, item: item.id });
+                                OutboxState::Pending { .. } => {
+                                    if ui.small_button("Hoàn tác").clicked() {
+                                        act = Some((item.id, item.draft, 0));
+                                    }
                                 }
-                            });
-                            if ui.small_button(outbox::BTN_OPEN_SENT).clicked() {
-                                uncertain_act = Some(UncertainAction::OpenSent { account, item: item.id });
+                                OutboxState::FailedRetryable { .. } => {
+                                    if ui.small_button("Gửi lại").clicked() {
+                                        act = Some((item.id, item.draft, 1));
+                                    }
+                                    if ui.small_button("Về bản nháp").clicked() {
+                                        act = Some((item.id, item.draft, 0));
+                                    }
+                                }
+                                OutboxState::UncertainNeedsReview { .. } => {
+                                    let Some(account) = self.account else { return };
+                                    let resolving = self.uncertain_sends.is_resolving(account, item.id);
+                                    ui.add_enabled_ui(!resolving, |ui| {
+                                        if ui.small_button(outbox::BTN_RESEND).clicked() {
+                                            uncertain_act = Some(UncertainAction::Resend { account, item: item.id });
+                                        }
+                                        if ui.small_button(outbox::BTN_DISCARD).clicked() {
+                                            uncertain_act = Some(UncertainAction::Discard { account, item: item.id });
+                                        }
+                                    });
+                                    if ui.small_button(outbox::BTN_OPEN_SENT).clicked() {
+                                        uncertain_act = Some(UncertainAction::OpenSent { account, item: item.id });
+                                    }
+                                }
+                                _ => {}
                             }
-                        }
-                        _ => {}
+                        });
+                        ui.separator();
                     }
                 });
-                ui.separator();
-            }
-        });
+            });
         self.show_outbox = open;
         if let Some(action) = uncertain_act {
             self.on_uncertain_action(action);
@@ -4936,27 +5721,34 @@ impl DesktopApp {
     fn link_dialog(&mut self, ctx: &egui::Context) {
         let Some((href, risk)) = self.pending_link.clone() else { return };
         let mut decision = None;
-        egui::Window::new("Liên kết đáng ngờ").collapsible(false).resizable(false).show(ctx, |ui| {
-            ui.set_max_width(420.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Liên kết này mở tới");
-                ui.label(RichText::new(&risk.actual).strong());
-                match &risk.shown {
-                    Some(shown) => ui.label(format!(", không phải {shown} như chữ hiển thị trong thư.")),
-                    None => ui.label("."),
-                };
+        let screen = ctx.content_rect();
+        let max_w = (screen.width() - 32.0).clamp(260.0, 420.0);
+        egui::Window::new("Liên kết đáng ngờ")
+            .collapsible(false)
+            .resizable(false)
+            .constrain_to(screen.shrink(8.0))
+            .max_width(max_w)
+            .show(ctx, |ui| {
+                ui.set_max_width(max_w - 16.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Liên kết này mở tới");
+                    ui.label(RichText::new(&risk.actual).strong());
+                    match &risk.shown {
+                        Some(shown) => ui.label(format!(", không phải {shown} như chữ hiển thị trong thư.")),
+                        None => ui.label("."),
+                    };
+                });
+                ui.add(egui::Label::new("Chỉ mở khi bạn tin tưởng người gửi và địa chỉ trên.").wrap());
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if widgets::button(ui, Kind::Primary, None, "Không mở", 32.0).clicked() {
+                        decision = Some(false);
+                    }
+                    if widgets::button(ui, Kind::Secondary, None, "Vẫn mở", 32.0).clicked() {
+                        decision = Some(true);
+                    }
+                });
             });
-            ui.label("Chỉ mở khi bạn tin tưởng người gửi và địa chỉ trên.");
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if widgets::button(ui, Kind::Primary, None, "Không mở", 32.0).clicked() {
-                    decision = Some(false);
-                }
-                if widgets::button(ui, Kind::Secondary, None, "Vẫn mở", 32.0).clicked() {
-                    decision = Some(true);
-                }
-            });
-        });
         match decision {
             Some(true) => {
                 self.pending_link = None;
@@ -5006,7 +5798,7 @@ impl DesktopApp {
                         .inner_margin(egui::Margin { left: 12, right: 12, top: 10, bottom: 10 });
                     frame.show(ui, |ui| {
                         ui.set_max_width(width - 24.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             icons::show(ui, icon, 16.0, line);
                             ui.add(egui::Label::new(RichText::new(&t.text).color(fg)).wrap());
                             if let Some(u) = &t.undo {
@@ -5092,11 +5884,17 @@ impl eframe::App for DesktopApp {
 }
 
 impl DesktopApp {
-    /// The header, the sidebar, the conversation list and the reading pane.
+    /// The header, the sidebar (docked or slide-over drawer), the conversation list and the
+    /// reading pane.
     fn mailbox_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let p = Palette::of(self.dark);
+        let screen = ctx.content_rect();
+        let layout = compute_layout(screen.size(), self.pane);
+        if layout.sidebar_docked {
+            self.sidebar_drawer = false;
+        }
         egui::Panel::top("header")
-            .exact_size(44.0)
+            .exact_size(HEADER_HEIGHT)
             .frame(egui::Frame::new().fill(p.card))
             .show(ui, |ui| self.header(ui));
         if !self.alerts.is_empty() {
@@ -5115,52 +5913,144 @@ impl DesktopApp {
                 self.on_uncertain_action(action);
             }
         }
-        let sidebar =
+        let sidebar_frame =
             egui::Frame::new().fill(p.card).inner_margin(egui::Margin { left: 12, right: 12, top: 16, bottom: 12 });
-        // At ~960 px the three columns start narrower, and neither side column may squeeze the
-        // reading pane below a third of the window.
-        let screen = ctx.content_rect().width();
-        let narrow = screen < 1100.0;
-        egui::Panel::left("folders")
-            .resizable(true)
-            .default_size(if narrow { SIDEBAR_MIN_WIDTH } else { 224.0 })
-            .min_size(SIDEBAR_MIN_WIDTH)
-            .max_size((screen * 0.26).max(SIDEBAR_MIN_WIDTH))
-            .frame(sidebar)
-            .show(ui, |ui| self.sidebar(ui));
-        let list = egui::Frame::new().fill(p.card);
+        let width = screen.width();
+        let narrow = width < 1100.0;
+        if layout.sidebar_docked {
+            egui::Panel::left("folders")
+                .resizable(true)
+                .default_size(if narrow { SIDEBAR_MIN_WIDTH } else { 224.0 })
+                .min_size(SIDEBAR_MIN_WIDTH)
+                .max_size((width * 0.26).max(SIDEBAR_MIN_WIDTH))
+                .frame(sidebar_frame)
+                .show(ui, |ui| {
+                    let _ = self.sidebar(ui);
+                });
+        }
+        let list_frame = egui::Frame::new().fill(p.card);
         let reading = |margin: egui::Margin| egui::Frame::new().fill(p.bg).inner_margin(margin);
-        let side_margin = if narrow { 20 } else { 32 };
-        match self.pane {
-            Pane::Right => {
+        let side_margin = if width < TWO_COL_MIN_WIDTH {
+            12
+        } else if narrow {
+            20
+        } else {
+            32
+        };
+        let remaining_width = if layout.sidebar_docked {
+            (width - SIDEBAR_MIN_WIDTH).max(LIST_MIN_WIDTH)
+        } else {
+            width
+        };
+        match layout.effective_pane {
+            EffectivePane::Right => {
+                let list_max = (remaining_width - READING_MIN_WIDTH).max(LIST_MIN_WIDTH).min(width * 0.44);
+                let list_default = (if narrow { 300.0_f32 } else { 360.0_f32 }).clamp(LIST_MIN_WIDTH, list_max);
                 egui::Panel::left("list")
                     .resizable(true)
-                    .default_size(if narrow { 300.0 } else { 360.0 })
+                    .default_size(list_default)
                     .min_size(LIST_MIN_WIDTH)
-                    .max_size((screen * 0.4).max(LIST_MIN_WIDTH))
-                    .frame(list)
-                    .show(ui, |ui| self.list(ui));
+                    .max_size(list_max)
+                    .frame(list_frame)
+                    .show(ui, |ui| self.list_in(ui, ListHost::LeftPanel));
                 egui::CentralPanel::default()
                     .frame(reading(egui::Margin::symmetric(side_margin, 20)))
-                    .show(ui, |ui| self.reading_pane(ui));
+                    .show(ui, |ui| self.reading_pane_in(ui, ReadingHost::Central, false));
             }
-            Pane::Bottom => {
+            EffectivePane::Bottom => {
+                let avail_h = ui.available_height().max(320.0);
+                let min_split = 140.0;
+                let max_reading = (avail_h - min_split).max(min_split);
+                let default_reading = (avail_h * 0.48).clamp(min_split, 380.0_f32.min(max_reading));
                 egui::Panel::bottom("reading")
                     .resizable(true)
-                    .default_size(380.0)
-                    .frame(reading(egui::Margin::symmetric(24, 14)))
-                    .show(ui, |ui| self.reading_pane(ui));
-                egui::CentralPanel::default().frame(list).show(ui, |ui| self.list(ui));
+                    .default_size(default_reading)
+                    .min_size(min_split)
+                    .max_size(max_reading)
+                    .frame(reading(egui::Margin::symmetric(side_margin.min(24), 14)))
+                    .show(ui, |ui| self.reading_pane_in(ui, ReadingHost::BottomPanel, false));
+                egui::CentralPanel::default()
+                    .frame(list_frame)
+                    .show(ui, |ui| self.list_in(ui, ListHost::Central));
             }
-            Pane::Off => {
-                if self.open.is_empty() {
-                    egui::CentralPanel::default().frame(list).show(ui, |ui| self.list(ui));
-                } else {
+            EffectivePane::Single => {
+                let show_reader = !self.open.is_empty() && (self.pane == Pane::Off || self.single_column_reading);
+                if show_reader {
+                    // List is hidden in single-column reading view; clear its host so returning
+                    // restores the saved scroll offset.
+                    self.last_list_host = None;
                     egui::CentralPanel::default()
-                        .frame(reading(egui::Margin::symmetric(side_margin, 20)))
-                        .show(ui, |ui| self.reading_pane(ui));
+                        .frame(reading(egui::Margin::symmetric(side_margin, 16)))
+                        .show(ui, |ui| self.reading_pane_in(ui, ReadingHost::Central, true));
+                } else {
+                    self.last_reading_host = None;
+                    egui::CentralPanel::default()
+                        .frame(list_frame)
+                        .show(ui, |ui| self.list_in(ui, ListHost::Central));
                 }
             }
+        }
+        if !layout.sidebar_docked && self.sidebar_drawer {
+            self.sidebar_drawer_overlay(ctx);
+        }
+    }
+
+    /// Slide-over folder drawer shown when the sidebar is collapsed behind the header menu button.
+    fn sidebar_drawer_overlay(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.sidebar_drawer = false;
+            return;
+        }
+        let p = Palette::of(self.dark);
+        let screen = ctx.content_rect();
+        let top = screen.top() + HEADER_HEIGHT;
+        let drawer_w = (screen.width() - 48.0).clamp(SIDEBAR_MIN_WIDTH, 280.0).min(screen.width());
+        let drawer_rect =
+            egui::Rect::from_min_max(egui::pos2(screen.left(), top), egui::pos2(screen.left() + drawer_w, screen.bottom()));
+        let scrim_rect =
+            egui::Rect::from_min_max(egui::pos2(drawer_rect.right(), top), egui::pos2(screen.right(), screen.bottom()));
+        if scrim_rect.width() > 0.0 && scrim_rect.height() > 0.0 {
+            egui::Area::new(egui::Id::unique("sidebar-drawer-scrim"))
+                .fixed_pos(scrim_rect.min)
+                .order(egui::Order::Foreground)
+                .constrain(false)
+                .show(ctx, |ui| {
+                    let (rect, res) = ui.allocate_exact_size(scrim_rect.size(), egui::Sense::click());
+                    ui.painter().rect_filled(rect, 0.0, egui::Color32::from_black_alpha(96));
+                    if res.clicked() {
+                        self.sidebar_drawer = false;
+                    }
+                });
+        }
+        let mut close = false;
+        let mut acted = false;
+        let frame = egui::Frame::new()
+            .fill(p.card)
+            .stroke(egui::Stroke::new(1.0, p.border))
+            .inner_margin(egui::Margin { left: 12, right: 12, top: 10, bottom: 12 });
+        egui::Area::new(egui::Id::unique("sidebar-drawer"))
+            .fixed_pos(drawer_rect.min)
+            .order(egui::Order::Foreground)
+            .constrain(false)
+            .show(ctx, |ui| {
+                frame.show(ui, |ui| {
+                    let inner = egui::vec2((drawer_rect.width() - 24.0).max(160.0), (drawer_rect.height() - 22.0).max(120.0));
+                    ui.set_min_size(inner);
+                    ui.set_max_size(inner);
+                    ui.horizontal(|ui| {
+                        ui.label(theme::bold("Thư mục", 14.0).color(p.heading));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if widgets::icon_button(ui, Icon::Close, "Đóng danh sách thư mục", 28.0).clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    acted = self.sidebar(ui);
+                });
+            });
+        if close || acted {
+            self.sidebar_drawer = false;
         }
     }
 
@@ -7346,6 +8236,539 @@ mod tests {
             expanded.iter().filter(|t| t.as_str() == texts::compose::SEND).count(),
             1,
             "floating compose renders exactly one Send button after expand: {expanded:?}"
+        );
+    }
+
+    fn render_full_frame(rig: &mut Rig, width: f32, height: f32, ppp: f32) -> Vec<(String, egui::Rect)> {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(width, height))),
+            ..Default::default()
+        };
+        if let Some(vp) = input.viewports.get_mut(&egui::ViewportId::ROOT) {
+            vp.native_pixels_per_point = Some(ppp);
+        }
+        let mut out = rig.ctx.run_ui(input, |ui| {
+            let ctx = ui.ctx().clone();
+            rig.app.mailbox_ui(ui, &ctx);
+            rig.app.windows(&ctx);
+        });
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            if let egui::Shape::Text(t) = &clipped.shape {
+                let vis = t.visual_bounding_rect().intersect(clipped.clip_rect);
+                if vis.width() > 0.0 && vis.height() > 0.0 {
+                    texts.push((t.galley.text().to_owned(), vis));
+                }
+            }
+        }
+        out.textures_delta.clear();
+        texts
+    }
+
+    #[test]
+    fn adaptive_layout_breakpoints_respect_pane_choice_and_viewport_sizes() {
+        // Wide viewports: 1366x768 @ 100% and 125% (1092.8x614.4) keep three columns for Pane::Right.
+        assert_eq!(
+            compute_layout(egui::vec2(1366.0, 768.0), Pane::Right),
+            AdaptiveLayout { sidebar_docked: true, effective_pane: EffectivePane::Right }
+        );
+        assert_eq!(
+            compute_layout(egui::vec2(1366.0 / 1.25, 768.0 / 1.25), Pane::Right),
+            AdaptiveLayout { sidebar_docked: true, effective_pane: EffectivePane::Right }
+        );
+        // Medium viewports: 960x640 @ 100%, 1366x768 @ 150% (910.7x512), 960x640 @ 125% (768x512)
+        // collapse the folder sidebar into a drawer while keeping list + reading pane side by side.
+        for size in [egui::vec2(960.0, 640.0), egui::vec2(1366.0 / 1.5, 768.0 / 1.5), egui::vec2(960.0 / 1.25, 640.0 / 1.25)] {
+            assert_eq!(
+                compute_layout(size, Pane::Right),
+                AdaptiveLayout { sidebar_docked: false, effective_pane: EffectivePane::Right },
+                "two columns at {size:?}"
+            );
+        }
+        // Very narrow viewports: 960x640 @ 150% (640x426.7) and 420x480 switch to single column.
+        for size in [egui::vec2(960.0 / 1.5, 640.0 / 1.5), egui::vec2(420.0, 480.0)] {
+            assert_eq!(
+                compute_layout(size, Pane::Right),
+                AdaptiveLayout { sidebar_docked: false, effective_pane: EffectivePane::Single },
+                "single column at {size:?}"
+            );
+        }
+        // Pane::Bottom stays in force whenever both width and height have room, and collapses cleanly otherwise.
+        assert_eq!(
+            compute_layout(egui::vec2(960.0, 640.0), Pane::Bottom),
+            AdaptiveLayout { sidebar_docked: true, effective_pane: EffectivePane::Bottom }
+        );
+        assert_eq!(
+            compute_layout(egui::vec2(1366.0 / 1.5, 768.0 / 1.5), Pane::Bottom),
+            AdaptiveLayout { sidebar_docked: true, effective_pane: EffectivePane::Bottom }
+        );
+        assert_eq!(
+            compute_layout(egui::vec2(960.0 / 1.5, 640.0 / 1.5), Pane::Bottom),
+            AdaptiveLayout { sidebar_docked: false, effective_pane: EffectivePane::Single }
+        );
+        // Pane::Off keeps single-pane reading/list, docking folders when wide enough.
+        assert_eq!(
+            compute_layout(egui::vec2(960.0, 640.0), Pane::Off),
+            AdaptiveLayout { sidebar_docked: true, effective_pane: EffectivePane::Single }
+        );
+        assert_eq!(
+            compute_layout(egui::vec2(640.0, 480.0), Pane::Off),
+            AdaptiveLayout { sidebar_docked: false, effective_pane: EffectivePane::Single }
+        );
+    }
+
+    #[test]
+    fn adaptive_layout_renders_within_bounds_across_sizes_and_windows_scaling() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let account = rig.account;
+        let msg = seed_reply_to_message(&rig, account);
+        theme::install(&rig.ctx, false);
+        rig.until(|app| app.mailbox.is_some() && !app.threads.is_empty());
+        rig.app.read(account, vec![msg]);
+        rig.until(|app| app.records.contains_key(&msg) && app.views.contains_key(&msg));
+
+        // Wide (1366x768 @ 100% and @ 125%): three columns (folders + list + reading pane).
+        for (w, h, ppp) in [(1366.0, 768.0, 1.0), (1366.0 / 1.25, 768.0 / 1.25, 1.25)] {
+            let _ = render_full_frame(&mut rig, w, h, ppp);
+            let texts = render_full_frame(&mut rig, w, h, ppp);
+            assert!(
+                texts.iter().any(|(t, r)| t == "Soạn thư" && r.left() >= 0.0 && r.right() <= w),
+                "docked sidebar visible at {w}x{h} ({ppp}x)"
+            );
+            assert!(
+                texts.iter().any(|(t, r)| t == "Kế hoạch tuần" && r.right() <= w && r.bottom() <= h),
+                "reading pane visible at {w}x{h} ({ppp}x)"
+            );
+            assert!(
+                !texts.iter().any(|(t, _)| t == "Quay lại"),
+                "no Back button in multi-column right pane at {w}x{h}"
+            );
+        }
+
+        // Two columns (960x640 @ 100%, 1366x768 @ 150%, 960x640 @ 125%): sidebar collapsed,
+        // reachable via drawer, reading pane still visible beside list.
+        for (w, h, ppp) in [(960.0, 640.0, 1.0), (1366.0 / 1.5, 768.0 / 1.5, 1.5), (960.0 / 1.25, 640.0 / 1.25, 1.25)] {
+            rig.app.sidebar_drawer = false;
+            let _ = render_full_frame(&mut rig, w, h, ppp);
+            let closed = render_full_frame(&mut rig, w, h, ppp);
+            assert!(
+                !closed.iter().any(|(t, _)| t == "Soạn thư"),
+                "sidebar collapsed at {w}x{h} ({ppp}x)"
+            );
+            assert!(
+                closed.iter().any(|(t, r)| t == "Kế hoạch tuần" && r.left() >= 0.0 && r.right() <= w),
+                "reading pane visible at {w}x{h} ({ppp}x)"
+            );
+
+            // Opening the folder drawer reveals "Soạn thư" and folders cleanly inside viewport bounds.
+            rig.app.sidebar_drawer = true;
+            let _ = render_full_frame(&mut rig, w, h, ppp);
+            let open = render_full_frame(&mut rig, w, h, ppp);
+            let compose_btn = open.iter().find(|(t, _)| t == "Soạn thư").expect("drawer shows Soạn thư");
+            assert!(
+                compose_btn.1.left() >= 0.0 && compose_btn.1.right() <= w && compose_btn.1.bottom() <= h,
+                "drawer compose button inside viewport at {w}x{h}: {:?}",
+                compose_btn.1
+            );
+        }
+
+        // Single column (960x640 @ 150% = 640x426.7, and 420x480 minimum): open message shows clear
+        // Back button; returning to list shows list rows within bounds.
+        rig.app.sidebar_drawer = false;
+        for (w, h, ppp) in [(960.0 / 1.5, 640.0 / 1.5, 1.5), (420.0, 480.0, 1.0)] {
+            rig.app.single_column_reading = true;
+            let _ = render_full_frame(&mut rig, w, h, ppp);
+            let reader = render_full_frame(&mut rig, w, h, ppp);
+            let back = reader.iter().find(|(t, _)| t == "Quay lại").expect("single-column Back button");
+            assert!(
+                back.1.left() >= 0.0 && back.1.right() <= w && back.1.top() >= 0.0 && back.1.bottom() <= h,
+                "Back button inside viewport at {w}x{h}: {:?}",
+                back.1
+            );
+            assert!(
+                reader.iter().any(|(t, r)| t == "Kế hoạch tuần" && r.right() <= w && r.bottom() <= h),
+                "message subject visible at {w}x{h}"
+            );
+
+            // Returning to list shows list view without Back button.
+            rig.app.single_column_reading = false;
+            let _ = render_full_frame(&mut rig, w, h, ppp);
+            let list = render_full_frame(&mut rig, w, h, ppp);
+            assert!(!list.iter().any(|(t, _)| t == "Quay lại"), "list view has no Back button at {w}x{h}");
+        }
+    }
+
+    #[test]
+    fn floating_compose_dialogs_and_toasts_stay_usable_at_narrow_and_scaled_sizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        theme::install(&rig.ctx, false);
+        rig.until(|app| app.mailbox.is_some());
+
+        // Open a floating compose window and verify Gửi button is completely inside the viewport
+        // across wide, medium, scaled and narrow single-column viewports.
+        rig.new_draft();
+        rig.app.toasts.push(Toast {
+            text: "Đã chuyển thư vào Thùng rác.".to_owned(),
+            error: false,
+            until: Instant::now() + Duration::from_secs(5),
+            undo: Some(UndoAction::Archive { account: rig.account, messages: vec![MessageId::new()] }),
+            sending: None,
+            detail: None,
+            show_detail: false,
+        });
+
+        for (w, h, ppp) in [
+            (1366.0, 768.0, 1.0),
+            (960.0, 640.0, 1.0),
+            (1366.0 / 1.5, 768.0 / 1.5, 1.5),
+            (960.0 / 1.5, 640.0 / 1.5, 1.5),
+            (420.0, 480.0, 1.0),
+        ] {
+            let _ = render_full_frame(&mut rig, w, h, ppp);
+            let texts = render_full_frame(&mut rig, w, h, ppp);
+            let send = texts.iter().find(|(t, _)| t == texts::compose::SEND).expect("Gửi button visible");
+            assert!(
+                send.1.left() >= 0.0 && send.1.right() <= w && send.1.top() >= 0.0 && send.1.bottom() <= h,
+                "Gửi button inside {w}x{h} ({ppp}x): {:?}",
+                send.1
+            );
+            let undo = texts.iter().find(|(t, _)| t.starts_with("Hoàn tác")).expect("Hoàn tác toast visible");
+            assert!(
+                undo.1.left() >= 0.0 && undo.1.right() <= w && undo.1.top() >= 0.0 && undo.1.bottom() <= h,
+                "Hoàn tác button inside {w}x{h} ({ppp}x): {:?}",
+                undo.1
+            );
+        }
+
+        // Dialogs (Outbox, Settings, Purge confirmation) stay inside narrow viewport bounds.
+        rig.app.compose = None;
+        rig.app.show_outbox = true;
+        rig.app.pending_purge = Some((rig.account, vec![MessageId::new()]));
+        let _ = render_full_frame(&mut rig, 420.0, 480.0, 1.0);
+        let dialog_texts = render_full_frame(&mut rig, 420.0, 480.0, 1.0);
+        let purge = dialog_texts.iter().find(|(t, _)| t == "Xóa vĩnh viễn").expect("purge button visible");
+        assert!(
+            purge.1.left() >= 0.0 && purge.1.right() <= 420.0 && purge.1.bottom() <= 480.0,
+            "purge confirm button inside 420x480: {:?}",
+            purge.1
+        );
+    }
+
+    #[test]
+    fn resizing_across_all_breakpoints_preserves_open_message_selection_scroll_inline_reply_and_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let account = rig.account;
+        let msg = seed_reply_to_message(&rig, account);
+        theme::install(&rig.ctx, false);
+        rig.until(|app| app.mailbox.is_some() && !app.threads.is_empty());
+
+        let first_thread = rig.app.threads.first().unwrap().id;
+        rig.app.pane = Pane::Right;
+        rig.app.open_list_row(account, Some(first_thread), vec![msg]);
+        rig.until(|app| app.records.contains_key(&msg) && app.views.contains_key(&msg));
+        rig.app.selected_rows.insert(RowKey::Thread(first_thread));
+
+        // Open an inline reply with unsaved typed text.
+        rig.app.on_read_intent(msg, ReadIntent::Reply { all: false });
+        rig.until(|app| app.compose.is_some());
+        let reply_draft = rig.compose().draft;
+        rig.compose().text = "Nội dung trả lời đang gõ dở".into();
+        rig.compose().touch(Instant::now());
+
+        // Simulate a non-zero scroll position in the list and reading pane.
+        let _ = render_full_frame(&mut rig, 1366.0, 768.0, 1.0);
+        rig.app.list_scroll_y = 140.0;
+        rig.app.reading_scroll_y = 85.0;
+
+        // Resize: Wide -> TwoColumn -> OneColumn -> Minimum -> Back to Wide.
+        for (w, h) in [(960.0, 640.0), (640.0, 426.0), (420.0, 480.0), (960.0, 640.0), (1366.0, 768.0)] {
+            let _ = render_full_frame(&mut rig, w, h, 1.0);
+            assert_eq!(rig.app.pane, Pane::Right, "user Pane choice never mutated at {w}x{h}");
+            assert_eq!(rig.app.open, vec![msg], "open message preserved at {w}x{h}");
+            assert_eq!(rig.app.selected_thread, Some(first_thread), "selected thread preserved at {w}x{h}");
+            assert!(rig.app.selected_rows.contains(&RowKey::Thread(first_thread)), "multi-select preserved at {w}x{h}");
+            let c = rig.app.compose.as_ref().expect("inline reply preserved");
+            assert_eq!(c.draft, reply_draft);
+            assert_eq!(c.text, "Nội dung trả lời đang gõ dở");
+            assert_eq!(c.inline, Some(InlineTarget { account, message: msg, all: false }));
+        }
+        // Returning to wide restores the docked sidebar and closes any open drawer.
+        assert!(!rig.app.sidebar_drawer);
+
+        // Expand into floating compose draft and resize across breakpoints: draft text and ID survive.
+        rig.app.on_compose_intent(ComposeIntent::Expand);
+        for (w, h) in [(640.0, 426.0), (420.0, 480.0), (1366.0, 768.0)] {
+            let _ = render_full_frame(&mut rig, w, h, 1.0);
+            let c = rig.app.compose.as_ref().expect("floating draft preserved");
+            assert_eq!(c.draft, reply_draft);
+            assert_eq!(c.inline, None);
+            assert_eq!(c.text, "Nội dung trả lời đang gõ dở");
+        }
+
+        // Scroll offset restoration triggers when transitioning list between LeftPanel and Central.
+        rig.app.list_scroll_y = 120.0;
+        rig.app.last_list_host = Some(ListHost::LeftPanel);
+        rig.app.single_column_reading = false;
+        let _ = render_full_frame(&mut rig, 640.0, 426.0, 1.0);
+        assert_eq!(rig.app.last_list_host, Some(ListHost::Central));
+        assert!(rig.app.restore_list_scroll.is_none(), "saved list scroll offset was consumed by CentralPanel");
+    }
+
+    #[test]
+    fn quick_filter_chips_search_real_engine_with_vietnam_day_boundaries_and_no_typed_text() {
+        use vietmail_host::seed::SeedMessage;
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let account = rig.account;
+        let seed = rig.host.seed();
+        let inbox = seed.mailbox(account, MailboxRole::Inbox).unwrap();
+
+        let vn = |s: &str| texts::parse_local_time(s).unwrap();
+        let raw_with_file = concat!(
+            "From: Ke Toan <ketoan.filter@vietsoft.vn>\r\n",
+            "To: An Nguyen <an.nguyen@vietsoft.vn>\r\n",
+            "Subject: =?UTF-8?B?QsOhbyBjYW8gdGjDoW5nIDEy?=\r\n",
+            "Message-ID: <filter-att-1@vietsoft.vn>\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"b1\"\r\n\r\n",
+            "--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nNoi dung kem tep.\r\n",
+            "--b1\r\nContent-Type: text/plain; name=\"bangke.txt\"\r\nContent-Disposition: attachment; filename=\"bangke.txt\"\r\n\r\nSo lieu.\r\n",
+            "--b1--\r\n"
+        );
+        let raw_plain = concat!(
+            "From: Ke Toan <ketoan.filter@vietsoft.vn>\r\n",
+            "To: An Nguyen <an.nguyen@vietsoft.vn>\r\n",
+            "Subject: Thong bao noi bo\r\n",
+            "Message-ID: <filter-plain-2@vietsoft.vn>\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n\r\nKhong co tep.\r\n"
+        );
+        // Message A: 15/12/2026 00:30 ICT (= 14/12 17:30 UTC), unread, with attachment.
+        let msg_today_att = seed
+            .message(
+                account,
+                inbox,
+                &SeedMessage {
+                    from: "ketoan.filter@vietsoft.vn",
+                    subject: "Báo cáo tháng 12",
+                    received_at: vn("15/12/2026 00:30"),
+                    raw: raw_with_file.as_bytes(),
+                    keywords: &[],
+                },
+            )
+            .unwrap();
+        // Message B: 14/12/2026 23:30 ICT (yesterday in Vietnam), seen, no attachment.
+        let msg_yesterday_plain = seed
+            .message(
+                account,
+                inbox,
+                &SeedMessage {
+                    from: "ketoan.filter@vietsoft.vn",
+                    subject: "Thông báo nội bộ",
+                    received_at: vn("14/12/2026 23:30"),
+                    raw: raw_plain.as_bytes(),
+                    keywords: &[Keyword::SEEN],
+                },
+            )
+            .unwrap();
+
+        rig.until(|app| app.mailbox.is_some());
+
+        // 1. Chip-only search (no typed text): Từ + Có tệp + Chưa đọc + custom VN date 15/12/2026.
+        rig.app.search.clear();
+        rig.app.search_filters = SearchFilters {
+            has_attachment: true,
+            unread: true,
+            from: FromFilter::from_text("ketoan.filter@vietsoft.vn"),
+            date_range: Some(search::parse_custom_range("15/12/2026", "15/12/2026").unwrap()),
+        };
+        rig.app.run_search();
+        assert_eq!(
+            rig.app.submitted_search,
+            "has:attachment is:unread from:ketoan.filter@vietsoft.vn after:2026-12-15 before:2026-12-16"
+        );
+        rig.until(|app| app.hits.is_some());
+        let ids: Vec<MessageId> = rig.app.hits.as_ref().unwrap().iter().map(|m| m.id).collect();
+        assert_eq!(ids, vec![msg_today_att], "matches 00:30 ICT today and excludes 23:30 ICT yesterday");
+
+        // 2. Typed is:read contradicting active Chưa đọc chip never returns silent 0: chip wins with notice.
+        rig.app.search = "is:read".into();
+        rig.app.run_search();
+        assert!(!rig.app.search_notices.is_empty(), "conflict notice surfaced");
+        assert!(!rig.app.submitted_search.contains("is:read"), "contradicting operator stripped");
+        rig.until(|app| app.hits.is_some());
+        assert!(rig.app.hits.as_ref().unwrap().iter().any(|m| m.id == msg_today_att));
+
+        // 3. Clearing chips one by one restores broader results; clearing all with empty text exits search.
+        rig.app.search.clear();
+        rig.app.search_filters.has_attachment = false;
+        rig.app.search_filters.unread = false;
+        rig.app.search_filters.date_range = None;
+        rig.app.run_search();
+        rig.until(|app| app.hits.is_some());
+        let both: Vec<MessageId> = rig.app.hits.as_ref().unwrap().iter().map(|m| m.id).collect();
+        assert!(both.contains(&msg_today_att) && both.contains(&msg_yesterday_plain));
+
+        rig.app.search_filters.clear_all();
+        rig.app.run_search();
+        assert!(rig.app.hits.is_none());
+        assert!(rig.app.submitted_search.is_empty());
+    }
+
+    #[test]
+    fn stale_search_and_server_answers_are_dropped_and_duplicates_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let account = rig.account;
+        let first_hit = rig.search_a_message();
+        let old_rev = rig.app.search_revision;
+        let old_req = rig.app.search_request;
+
+        // Change chips (fast user edit) -> bumps revision; old local and server answers must be dropped.
+        rig.app.search_filters.unread = true;
+        rig.app.run_search();
+        let new_rev = rig.app.search_revision;
+        assert!(new_rev > old_rev);
+        rig.until(|app| app.hits.is_some());
+        let current_hits = rig.app.hits.clone().unwrap();
+
+        // Deliver stale local answer from old_rev with a fake extra message: must be ignored.
+        let mut fake = first_hit.clone();
+        fake.id = MessageId::new();
+        rig.app.on_done(
+            Tag::Search { revision: old_rev, request: old_req + 999 },
+            Done::Query(QueryResult::Messages { messages: vec![fake.clone()] }),
+        );
+        assert_eq!(rig.app.hits.as_ref().unwrap().len(), current_hits.len(), "stale revision dropped");
+
+        // Switch account: clears search & chips, and late answers for previous account are dropped.
+        let other_acc = AccountId::new();
+        rig.app.accounts.push(stub_account_view(
+            other_acc,
+            "other@vietsoft.vn",
+            vietmail_core_types::ProviderKind::GenericImap,
+            AccountStatus::Active,
+        ));
+        rig.app.select_account(other_acc);
+        assert!(rig.app.search.is_empty() && rig.app.search_filters.is_empty() && rig.app.hits.is_none());
+        let stale_req = rig.app.next_fetch();
+        rig.app.on_done(
+            Tag::Search { revision: new_rev, request: stale_req },
+            Done::Query(QueryResult::Messages { messages: vec![first_hit.clone()] }),
+        );
+        assert!(rig.app.hits.is_none(), "old account search answer never leaks into new account");
+
+        // Switch back and test server search deduplication & staleness on an Active account.
+        rig.app.account = Some(other_acc);
+        rig.app.search = "test".into();
+        rig.app.run_search();
+        let active_rev = rig.app.search_revision;
+        let mut local_rec = first_hit.clone();
+        local_rec.rfc_message_id = Some("dup-123@vietsoft.vn".into());
+        let req = rig.app.next_fetch();
+        rig.app.on_done(
+            Tag::Search { revision: active_rev, request: req },
+            Done::Query(QueryResult::Messages { messages: vec![local_rec] }),
+        );
+        rig.app.run_server_search();
+        let srv_req = rig.app.server_search_request;
+        assert!(matches!(rig.app.server_search, ServerSearchState::Loading));
+
+        let dup_remote = RemoteMessage {
+            server: vietmail_core_types::ServerMessageRef::Jmap { id: vietmail_core_types::JmapEmailId("s1".into()) },
+            mailboxes: vec![],
+            keywords: vec![],
+            server_thread_id: None,
+            received_at: first_hit.received_at,
+            size: first_hit.size,
+            headers: Some(b"Message-ID: <DUP-123@vietsoft.vn>\r\n".to_vec()),
+        };
+        let unique_remote = RemoteMessage {
+            server: vietmail_core_types::ServerMessageRef::Jmap { id: vietmail_core_types::JmapEmailId("s2".into()) },
+            mailboxes: vec![],
+            keywords: vec![],
+            server_thread_id: None,
+            received_at: first_hit.received_at,
+            size: 1024,
+            headers: Some(b"Message-ID: <unique-456@vietsoft.vn>\r\n".to_vec()),
+        };
+        // Stale server reply (wrong request) is ignored.
+        rig.app.on_done(
+            Tag::ServerHits { account: other_acc, revision: active_rev, request: srv_req - 1 },
+            Done::Query(QueryResult::ServerHits { hits: vec![unique_remote.clone()], total: Some(1) }),
+        );
+        assert!(matches!(rig.app.server_search, ServerSearchState::Loading));
+
+        // Matching server reply deduplicates against local hits and keeps only unique_remote.
+        rig.app.on_done(
+            Tag::ServerHits { account: other_acc, revision: active_rev, request: srv_req },
+            Done::Query(QueryResult::ServerHits { hits: vec![dup_remote, unique_remote.clone()], total: Some(2) }),
+        );
+        let ServerSearchState::Loaded(shown) = &rig.app.server_search else {
+            panic!("expected Loaded server hits")
+        };
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown.first().unwrap().server, unique_remote.server);
+
+        // Switching folder clears search and ignores any late server response from before the switch.
+        let some_mailbox = MailboxId::new();
+        rig.app.select_mailbox(some_mailbox);
+        assert!(rig.app.hits.is_none() && matches!(rig.app.server_search, ServerSearchState::Idle));
+        rig.app.on_done(
+            Tag::ServerHits { account, revision: active_rev, request: srv_req },
+            Done::Query(QueryResult::ServerHits { hits: vec![unique_remote], total: Some(1) }),
+        );
+        assert!(matches!(rig.app.server_search, ServerSearchState::Idle));
+    }
+
+    #[test]
+    fn offline_search_shows_local_results_and_explains_server_was_not_searched() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        theme::install(&rig.ctx, false);
+        let _target = rig.search_a_message();
+
+        // Sample mailbox is Offline: local results show, and UI explicitly states server was not searched.
+        assert!(matches!(rig.app.server_search, ServerSearchState::Offline { .. }));
+        for (w, h) in [(1366.0, 768.0), (960.0, 640.0), (420.0, 480.0)] {
+            let _ = render_full_frame(&mut rig, w, h, 1.0);
+            let texts = render_full_frame(&mut rig, w, h, 1.0);
+            for chip in ["Có tệp", "Chưa đọc", "Từ…", "Khoảng thời gian"] {
+                let item = texts.iter().find(|(t, _)| t == chip).unwrap_or_else(|| panic!("{chip} missing at {w}x{h}"));
+                assert!(
+                    item.1.left() >= 0.0 && item.1.right() <= w && item.1.bottom() <= h,
+                    "chip {chip} inside {w}x{h}: {:?}",
+                    item.1
+                );
+            }
+            assert!(
+                texts.iter().any(|(t, _)| t.contains("chưa tìm trên máy chủ")),
+                "offline search notice visible at {w}x{h}"
+            );
+        }
+
+        // Network failure during server search on an Active account keeps local hits and switches to Offline notice.
+        let online = AccountId::new();
+        rig.app.accounts.push(stub_account_view(
+            online,
+            "online@gmail.com",
+            vietmail_core_types::ProviderKind::Gmail,
+            AccountStatus::Active,
+        ));
+        rig.app.account = Some(online);
+        rig.app.search = "hop".into();
+        rig.app.run_search();
+        let rev = rig.app.search_revision;
+        rig.app.hits = Some(Vec::new());
+        rig.app.run_server_search();
+        let req = rig.app.server_search_request;
+        rig.app.on_error(Tag::ServerHits { account: online, revision: rev, request: req }, &ErrorCode::NetworkUnavailable);
+        assert!(rig.app.hits.is_some(), "local results stay visible after network error");
+        assert!(
+            matches!(&rig.app.server_search, ServerSearchState::Offline { reason: Some(r) } if r.contains("chưa tìm trên máy chủ"))
         );
     }
 }

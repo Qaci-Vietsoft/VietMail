@@ -262,7 +262,7 @@ pub fn action_bar(
     let mut intent = None;
     let mut ask = |i: ReadIntent| intent = Some((summary.id, i));
     let labels = bar_labels(ui.available_width());
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         for (icon, tip, i) in [
             (Icon::Reply, "Trả lời", ReadIntent::Reply { all: false }),
@@ -462,12 +462,23 @@ pub fn message(
     let mut intent = None;
     let mut ask = |i: ReadIntent| intent = Some((summary.id, i));
     let p = Palette::get(ui);
+    let pill = view.and_then(|v| v.as_ref().ok()).and_then(verification);
+    let inline_controls = ui.available_width() >= if with_menu { 540.0 } else { 380.0 };
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 12.0;
         widgets::avatar(ui, &summary.from, 40.0, 12.0);
-        // Room on the right for the pill (and the message's own buttons).
-        let reserve = if with_menu { 365.0 } else { 220.0 };
-        let text_width = (ui.available_width() - reserve).max(140.0);
+        let text_width = if inline_controls {
+            let reserve = if with_menu {
+                if pill.is_some() { 365.0 } else { 170.0 }
+            } else if pill.is_some() {
+                220.0
+            } else {
+                0.0
+            };
+            (ui.available_width() - reserve).max(140.0)
+        } else {
+            ui.available_width().max(120.0)
+        };
         ui.allocate_ui_with_layout(egui::vec2(text_width, 40.0), egui::Layout::top_down(egui::Align::Min), |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
             ui.add(
@@ -482,25 +493,49 @@ pub fn message(
                 .truncate(),
             );
         });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if inline_controls {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if with_menu {
+                    let more = widgets::icon_button(ui, Icon::More, "Thao tác với thư này", 32.0);
+                    more_menu(&more, summary, view.is_some_and(Result::is_ok), context, &mut ask);
+                    for (icon, tip, i) in [
+                        (Icon::Forward, "Chuyển tiếp", ReadIntent::Forward),
+                        (Icon::ReplyAll, "Trả lời tất cả", ReadIntent::Reply { all: true }),
+                        (Icon::Reply, "Trả lời", ReadIntent::Reply { all: false }),
+                    ] {
+                        if widgets::icon_button(ui, icon, tip, 32.0).clicked() {
+                            ask(i);
+                        }
+                    }
+                }
+                if let Some((tone, icon, text)) = pill {
+                    widgets::pill(ui, Some(icon), text, tone);
+                }
+            });
+        }
+    });
+    if !inline_controls && (with_menu || pill.is_some()) {
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if let Some((tone, icon, text)) = pill {
+                widgets::pill(ui, Some(icon), text, tone);
+            }
             if with_menu {
-                let more = widgets::icon_button(ui, Icon::More, "Thao tác với thư này", 32.0);
-                more_menu(&more, summary, view.is_some_and(Result::is_ok), context, &mut ask);
                 for (icon, tip, i) in [
-                    (Icon::Forward, "Chuyển tiếp", ReadIntent::Forward),
-                    (Icon::ReplyAll, "Trả lời tất cả", ReadIntent::Reply { all: true }),
                     (Icon::Reply, "Trả lời", ReadIntent::Reply { all: false }),
+                    (Icon::ReplyAll, "Trả lời tất cả", ReadIntent::Reply { all: true }),
+                    (Icon::Forward, "Chuyển tiếp", ReadIntent::Forward),
                 ] {
                     if widgets::icon_button(ui, icon, tip, 32.0).clicked() {
                         ask(i);
                     }
                 }
-            }
-            if let Some((tone, icon, text)) = view.and_then(|v| v.as_ref().ok()).and_then(verification) {
-                widgets::pill(ui, Some(icon), text, tone);
+                let more = widgets::icon_button(ui, Icon::More, "Thao tác với thư này", 32.0);
+                more_menu(&more, summary, view.is_some_and(Result::is_ok), context, &mut ask);
             }
         });
-    });
+    }
     if summary.important || !context.labels.is_empty() {
         ui.horizontal_wrapped(|ui| {
             if summary.important {

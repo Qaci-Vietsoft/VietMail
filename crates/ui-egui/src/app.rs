@@ -3673,6 +3673,7 @@ impl DesktopApp {
         let address = self.my_address().unwrap_or_default();
         let mut settings = Settings::new(account, address);
         settings.trust = Some(crate::settings::TrustSetup::detect(&self.data_dir));
+        settings.own_keys.connect(account, self.bridge.link());
         settings.veco = Some(self.veco.status());
         settings.integrations = Some(crate::integrations::detect(&self.data_dir));
         if let Some((_, status)) = self.ai.get(&account) {
@@ -7824,6 +7825,14 @@ mod tests {
         let toast = rig.app.toasts.iter().find(|t| t.text.starts_with("Đã hẹn gửi")).expect("a toast");
         assert!(toast.text.contains("02/01/2031 08:00"), "{}", toast.text);
         assert!(toast.text.contains(crate::send_later::ONLY_WHILE_OPEN), "{}", toast.text);
+    }
+
+    #[test]
+    fn opening_settings_connects_the_own_keys_panel() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        rig.app.open_settings();
+        assert!(rig.app.settings.as_ref().is_some_and(|s| s.own_keys.available()));
     }
 
     #[test]

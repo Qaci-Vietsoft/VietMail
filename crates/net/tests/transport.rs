@@ -429,6 +429,97 @@ async fn new_messages_of_a_batch_download_in_one_request() {
     assert_eq!(raws, vec![m1.into_bytes(), m2.into_bytes()]);
 }
 
+/// Tìm kiếm › server search for mail outside the sync window (what Gmail answers over IMAP):
+/// Vietnamese terms go as a UTF-8 literal after `CHARSET UTF-8` in `INBOX`, hits come back
+/// newest first with the server's total, and a page skips the newer ones.
+#[tokio::test]
+async fn server_search_sends_vietnamese_terms_as_a_utf8_literal_and_pages_newest_first() {
+    let pki = Pki::new();
+    let acceptor = pki.acceptor(&[]);
+    let (listener, port) = listen().await;
+    let commands = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log = commands.clone();
+    let meta = |uid: u32, day: u32, subject: &str| {
+        let h = format!("Subject: {subject}\r\nFrom: a@b.example\r\n\r\n");
+        format!(
+            "* {uid} FETCH (UID {uid} FLAGS (\\Seen) RFC822.SIZE 100 INTERNALDATE \"{day:02}-Mar-2025 09:00:00 +0700\" BODY[HEADER] {{{}}}\r\n{h})\r\n",
+            h.len()
+        )
+    };
+    let fetches = [(3_u32, meta(3, 1, "Hop dong 2025 ban dau")), (5, meta(5, 10, "Hop dong 2025 sua")), (9, meta(9, 20, "Hop dong 2025 ky"))];
+    tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        let t = Transcript::default();
+        write(&mut tls, "* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN] ready\r\n").await;
+        while let Some(line) = read_line(&mut tls, &t).await {
+            let Some((tag, cmd)) = line.split_once(' ') else { continue };
+            let mut cmd = cmd.to_owned();
+            // A synchronising literal: say go on, then take its bytes and the rest of the line.
+            if cmd.ends_with('}') {
+                write(&mut tls, "+ go on\r\n").await;
+                let rest = read_line(&mut tls, &t).await.unwrap();
+                cmd = format!("{cmd}\r\n{rest}");
+            }
+            log.lock().unwrap().push(cmd.clone());
+            let upper = cmd.to_ascii_uppercase();
+            let (untagged, tagged) = if upper.starts_with("CAPABILITY") {
+                ("* CAPABILITY IMAP4rev1 AUTH=PLAIN UIDPLUS\r\n".to_owned(), "OK done")
+            } else if upper.starts_with("AUTHENTICATE") {
+                (String::new(), "OK signed in")
+            } else if upper.starts_with("LIST") {
+                ("* LIST (\\HasNoChildren) \"/\" INBOX\r\n".to_owned(), "OK listed")
+            } else if upper.starts_with("SELECT") {
+                ("* 9 EXISTS\r\n* OK [UIDVALIDITY 7] v\r\n* OK [UIDNEXT 10] n\r\n".to_owned(), "OK [READ-WRITE] selected")
+            } else if upper.starts_with("UID SEARCH") {
+                ("* SEARCH 3 5 9\r\n".to_owned(), "OK searched")
+            } else if upper.starts_with("UID FETCH") {
+                let set = cmd.split(' ').nth(2).unwrap_or_default().to_owned();
+                let wanted = |uid: u32| {
+                    set.split(',').any(|part| match part.split_once(':') {
+                        Some((a, b)) => (a.parse().unwrap_or(0)..=b.parse().unwrap_or(0)).contains(&uid),
+                        None => part.parse() == Ok(uid),
+                    })
+                };
+                (fetches.iter().filter(|(uid, _)| wanted(*uid)).map(|(_, f)| f.as_str()).collect(), "OK fetched")
+            } else if upper.starts_with("LOGOUT") {
+                ("* BYE\r\n".to_owned(), "OK bye")
+            } else {
+                (String::new(), "BAD unexpected")
+            };
+            write(&mut tls, &format!("{untagged}{tag} {tagged}\r\n")).await;
+            if upper.starts_with("LOGOUT") {
+                return;
+            }
+        }
+    });
+    let inbox = MailboxId::new();
+    let b = backend(&pki, port, inbox);
+    let search = vietmail_ports::ServerSearch {
+        criteria: vec![vietmail_ports::SearchCriterion::Text("hợp đồng 2025".into())],
+        mailbox: None,
+    };
+
+    let first = b.search(&search, vietmail_ports::Page { offset: 0, limit: 2 }).await.unwrap();
+    assert_eq!(first.total, Some(3));
+    let subjects = |page: &vietmail_ports::SearchPage| -> Vec<String> {
+        page.hits.iter().map(|h| String::from_utf8_lossy(h.headers.as_deref().unwrap_or_default()).lines().next().unwrap_or_default().to_owned()).collect()
+    };
+    assert_eq!(subjects(&first), ["Subject: Hop dong 2025 ky", "Subject: Hop dong 2025 sua"], "newest first");
+    let second = b.search(&search, vietmail_ports::Page { offset: 2, limit: 2 }).await.unwrap();
+    assert_eq!(subjects(&second), ["Subject: Hop dong 2025 ban dau"]);
+
+    let sent = commands.lock().unwrap().clone();
+    let term = "hợp đồng 2025";
+    let searches: Vec<&String> = sent.iter().filter(|c| c.to_ascii_uppercase().starts_with("UID SEARCH")).collect();
+    assert_eq!(searches.len(), 2, "{sent:?}");
+    assert!(
+        searches.iter().all(|c| c.as_str() == format!("UID SEARCH CHARSET UTF-8 TEXT {{{}}}\r\n{term}", term.len())),
+        "{searches:?}"
+    );
+    assert!(sent.iter().any(|c| c.starts_with("SELECT INBOX")), "searched in INBOX: {sent:?}");
+}
+
 /// Owned-string variant of [`rule`] for generated responses.
 struct ImapRuleOwned;
 

@@ -413,6 +413,8 @@ pub struct Compose {
     pub(crate) uploads: usize,
     /// Forwarded original message attached on send (`draft.forwarded_message.is_some()`).
     pub(crate) forwarded: bool,
+    /// "Viết lại bằng AI" (offered once the app gives the account's provider).
+    pub rewrite: crate::ai::DraftRewrite,
 }
 
 impl Compose {
@@ -481,6 +483,7 @@ impl Compose {
             closing: false,
             uploads: 0,
             forwarded: draft.forwarded_message.is_some(),
+            rewrite: crate::ai::DraftRewrite::default(),
         };
         // As shown: the fields round-trip the stored content, so an untouched window is clean.
         let initial = compose.content();
@@ -592,6 +595,39 @@ impl Compose {
         self.busy = false;
         self.closing = false;
         self.queued_intent = None;
+    }
+
+    /// "Viết lại": the confirmation and the banner. `true` when the text changed (undone).
+    fn rewrite_tools(&mut self, ui: &mut egui::Ui) -> bool {
+        let ctx = ui.ctx().clone();
+        if let Some(send) = self.rewrite.confirm_window(&ctx, &self.from) {
+            self.rewrite.answer(send, self.account, self.draft, &self.text);
+        }
+        self.rewrite.banner(ui, &mut self.text)
+    }
+
+    /// The engine answered the rewrite `request` ([`crate::ai::RewriteJob`]) with the draft it
+    /// stored, or failed with `error`. The engine stored the rewritten text: whatever this
+    /// window keeps (the rewrite, or the user's own text) is saved again by autosave.
+    pub fn rewrite_done(&mut self, request: u64, outcome: Result<&Draft, String>) {
+        let draft = match outcome {
+            Ok(draft) => draft,
+            Err(error) => {
+                self.rewrite.fail(request, error);
+                return;
+            }
+        };
+        if draft.id != self.draft {
+            return;
+        }
+        // What the engine stored now: anything else shown here is unsaved.
+        self.saved = draft.content.clone();
+        let rewritten = crate::ai::rewritten_part(&draft.content.text, &self.history);
+        if let crate::ai::RewriteSettle::Apply(text) = self.rewrite.settle(request, &self.text, &rewritten) {
+            self.text = text;
+            self.selection = None;
+        }
+        self.touch(Instant::now());
     }
 
     /// The whole body text: what was written, then the quoted history.
@@ -1276,6 +1312,9 @@ impl Compose {
                 });
             });
         }
+        if self.rewrite_tools(ui) {
+            *edited = true;
+        }
         if let Some(hint) = self.hint.clone() {
             widgets::banner(ui, Tone::Info, Some(Icon::Info), |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -1534,6 +1573,10 @@ impl Compose {
             }
             if widgets::menu_item(ui, Icon::Pen, texts::compose::SALUTATION).clicked() {
                 *intent = Some(ComposeIntent::CheckSalutation);
+                ui.close();
+            }
+            if self.rewrite.offered() && widgets::menu_item(ui, Icon::Sparkles, crate::ai::REWRITE_MENU).clicked() {
+                self.rewrite.choose(&self.text, self.security.encrypt);
                 ui.close();
             }
             if env.dictation.is_none() && widgets::menu_item(ui, Icon::Mic, texts::compose::DICTATE).clicked() {
@@ -2163,5 +2206,55 @@ mod tests {
         assert_eq!(c.content().reply_to, vec![EmailAddress::new("an.reply@vietsoft.vn")]);
         assert_eq!(c.uploads, 1, "in-flight attachment upload stays attached to the same draft");
         assert!(c.has_unsaved_changes());
+    }
+
+    #[test]
+    fn a_rewrite_replaces_the_text_keeps_the_history_and_undo_is_saved_again() {
+        let mut draft = draft_with(None);
+        draft.content.text = "chao anh\n\n> Hẹn mai".into();
+        let mut c = Compose::from_draft(&draft);
+        assert_eq!((c.text.as_str(), c.history.as_str()), ("chao anh", "\n\n> Hẹn mai"));
+        let provider =
+            crate::ai::ActiveProvider { kind: vietmail_core_types::AiProviderKind::Claude, model: "m".into() };
+        c.rewrite.offer(Some(&provider));
+        c.rewrite.choose(&c.text, false);
+        c.rewrite.answer(true, c.account, c.draft, &c.text.clone());
+        let job = c.rewrite.take_job().unwrap();
+
+        // The engine stored the rewritten text (history kept, CRLF).
+        let mut stored = draft.clone();
+        stored.content.text = "Kính chào anh,\r\n\r\n> Hẹn mai".into();
+        c.rewrite_done(job.request, Ok(&stored));
+        assert_eq!(c.text, "Kính chào anh,");
+        assert_eq!(c.history, "\n\n> Hẹn mai", "the quoted history is untouched");
+
+        // "Hoàn tác": the old text is back, and differs from what the engine stored.
+        let mut text = c.text.clone();
+        assert_eq!(c.rewrite.undo(&text), Some("chao anh".into()));
+        text = "chao anh".into();
+        c.text = text;
+        assert!(c.has_unsaved_changes(), "the engine holds the rewrite: the old text is saved again");
+    }
+
+    #[test]
+    fn a_dropped_rewrite_keeps_the_users_text_and_saves_it_again() {
+        let mut draft = draft_with(None);
+        draft.content.text = "chao anh".into();
+        let mut c = Compose::from_draft(&draft);
+        let provider =
+            crate::ai::ActiveProvider { kind: vietmail_core_types::AiProviderKind::Claude, model: "m".into() };
+        c.rewrite.offer(Some(&provider));
+        c.rewrite.choose(&c.text, false);
+        c.rewrite.answer(true, c.account, c.draft, &c.text.clone());
+        let job = c.rewrite.take_job().unwrap();
+        c.rewrite.cancel();
+        let mut stored = draft.clone();
+        stored.content.text = "Kính chào anh,".into();
+        c.rewrite_done(job.request, Ok(&stored));
+        assert_eq!(c.text, "chao anh", "cancelled: never applied");
+        assert!(c.has_unsaved_changes(), "the engine stored the rewrite: the user's text is saved again");
+
+        c.rewrite_done(job.request + 1, Err("lỗi".into()));
+        assert_eq!(c.text, "chao anh");
     }
 }

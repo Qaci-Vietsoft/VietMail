@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, RichText};
 use tokio::task::AbortHandle;
 use vietmail_core_types::{
-    AccountId, AiLanguage, AiProviderConfig, AiProviderKind, AiSummary, ErrorCode, InputField, MessageId,
+    AccountId, AiAudience, AiLanguage, AiProviderConfig, AiProviderKind, AiSummary, AiTone, DraftId, ErrorCode,
+    InputField, MessageId,
 };
 use vietmail_engine::{AiApiKey, Command};
 
@@ -759,6 +760,327 @@ impl AiPanel {
     }
 }
 
+/// "…" › "Viết lại bằng AI" in the compose window.
+pub const REWRITE_MENU: &str = "Viết lại bằng AI";
+const REWRITE_TITLE: &str = "Viết lại thư bằng AI";
+const REWRITE_SCOPE: &str =
+    "Phần bạn đang viết trong thư này (không gồm chữ ký, thư được trích dẫn và tệp đính kèm).";
+const REWRITE_NOTE: &str = "Bản viết lại sẽ thay nội dung bạn đang viết; bấm \"Hoàn tác\" để lấy lại bản cũ. \
+     VietMail không tự gửi thư.";
+const REWRITE_EMPTY: &str = "Chưa có nội dung để viết lại.";
+const REWRITE_ENCRYPTED: &str = "Thư sẽ được mã hóa nên không gửi nội dung tới AI.";
+const REWRITE_DONE: &str = "Đã viết lại nội dung thư. Hãy đọc lại trước khi gửi.";
+const REWRITE_EDITED: &str =
+    "Bạn đã sửa thư trong lúc chờ nên bản viết lại không được dùng: nội dung của bạn được giữ nguyên.";
+
+/// The voices offered for "Viết lại".
+pub const REWRITE_TONES: [(AiTone, &str); 4] = [
+    (AiTone::Formal, "Trang trọng"),
+    (AiTone::Polite, "Lịch sự, nhã nhặn"),
+    (AiTone::Friendly, "Thân thiện"),
+    (AiTone::Concise, "Ngắn gọn"),
+];
+
+/// Who the rewritten mail is for (sets the forms of address).
+pub const REWRITE_AUDIENCES: [(AiAudience, &str); 5] = [
+    (AiAudience::Customer, "Khách hàng, đối tác"),
+    (AiAudience::Manager, "Cấp trên"),
+    (AiAudience::Colleague, "Đồng nghiệp"),
+    (AiAudience::Internal, "Nội bộ, nhóm"),
+    (AiAudience::Lecturer, "Giảng viên, thầy cô"),
+];
+
+fn label_of<T: PartialEq + Copy>(choices: &[(T, &'static str)], value: T) -> &'static str {
+    choices.iter().find(|(v, _)| *v == value).map_or("", |(_, l)| *l)
+}
+
+/// A rewrite the user confirmed: the app saves the draft's latest content, then runs
+/// [`RewriteJob::command`] and hands the reply to `Compose::rewrite_done` with `request`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewriteJob {
+    pub request: u64,
+    pub account: AccountId,
+    pub draft: DraftId,
+    pub tone: AiTone,
+    pub audience: AiAudience,
+    pub provider: ActiveProvider,
+}
+
+impl RewriteJob {
+    #[must_use]
+    pub fn command(&self) -> Command {
+        Command::RewriteDraft {
+            account: self.account,
+            draft: self.draft,
+            tone: self.tone,
+            audience: self.audience,
+            language: AiLanguage::Vietnamese,
+        }
+    }
+}
+
+/// "Viết lại" of one open draft: offered only while the account has a provider ready, asked
+/// before anything is sent, applied only to the text it was asked for, and undoable.
+#[derive(Debug, Default)]
+pub struct DraftRewrite {
+    /// The account's provider (`None`: no AI set up, nothing is offered).
+    provider: Option<ActiveProvider>,
+    /// The confirmation is open.
+    choosing: bool,
+    tone: AiTone,
+    audience: AiAudience,
+    last: u64,
+    /// Confirmed, waiting for the app to run it.
+    queued: Option<RewriteJob>,
+    /// The request running, its provider and the text it was asked for.
+    running: Option<(u64, ActiveProvider, String)>,
+    /// The text before and after the last rewrite ("Hoàn tác" while the text is still `after`).
+    undo: Option<(String, String)>,
+    /// What to tell the user (`true`: an error).
+    note: Option<(String, bool)>,
+}
+
+/// What [`DraftRewrite::settle`] decided for a reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RewriteSettle {
+    /// Not the request running (cancelled, replaced, provider changed): nothing is shown.
+    Dropped,
+    /// Put this text in place of the text written (it is still what was asked for).
+    Apply(String),
+    /// The user edited meanwhile: their text stays.
+    Kept,
+}
+
+impl DraftRewrite {
+    /// The account's provider now (`AiStatus::ready`). A confirmation or a request made for
+    /// another provider is dropped.
+    pub fn offer(&mut self, provider: Option<&ActiveProvider>) {
+        if self.provider.as_ref() == provider {
+            return;
+        }
+        self.provider = provider.cloned();
+        self.queued = None;
+        if self.choosing || self.running.is_some() {
+            self.choosing = false;
+            self.running = None;
+            self.note = Some((ai::STALE.to_owned(), true));
+        }
+    }
+
+    /// "Viết lại" is offered.
+    #[must_use]
+    pub fn offered(&self) -> bool {
+        self.provider.is_some()
+    }
+
+    /// A rewrite is being asked or waited for.
+    #[must_use]
+    pub fn busy(&self) -> bool {
+        self.queued.is_some() || self.running.is_some()
+    }
+
+    /// The user picked "Viết lại bằng AI": ask first. `encrypted`: the draft will be encrypted,
+    /// so nothing is sent to a cloud provider.
+    pub fn choose(&mut self, text: &str, encrypted: bool) {
+        if self.busy() {
+            return;
+        }
+        if encrypted {
+            self.note = Some((REWRITE_ENCRYPTED.to_owned(), true));
+        } else if text.trim().is_empty() {
+            self.note = Some((REWRITE_EMPTY.to_owned(), true));
+        } else {
+            self.note = None;
+            self.choosing = true;
+        }
+    }
+
+    /// The user answered the confirmation for the text `text` of `draft`.
+    pub fn answer(&mut self, send: bool, account: AccountId, draft: DraftId, text: &str) {
+        if !std::mem::take(&mut self.choosing) || !send {
+            return;
+        }
+        let Some(provider) = self.provider.clone() else { return };
+        if text.trim().is_empty() {
+            self.note = Some((REWRITE_EMPTY.to_owned(), true));
+            return;
+        }
+        self.last = self.last.wrapping_add(1);
+        self.note = None;
+        self.running = Some((self.last, provider.clone(), text.to_owned()));
+        self.queued =
+            Some(RewriteJob { request: self.last, account, draft, tone: self.tone, audience: self.audience, provider });
+    }
+
+    /// The confirmed rewrite for the app to run (once).
+    pub fn take_job(&mut self) -> Option<RewriteJob> {
+        self.queued.take()
+    }
+
+    /// Stops waiting: a late reply is ignored.
+    pub fn cancel(&mut self) {
+        self.queued = None;
+        self.running = None;
+    }
+
+    /// The reply of `request` arrived with `rewritten` (the new text only) and the text written
+    /// now being `current`.
+    pub fn settle(&mut self, request: u64, current: &str, rewritten: &str) -> RewriteSettle {
+        let Some((_, _, asked)) = self.running.take_if(|(n, ..)| *n == request) else {
+            return RewriteSettle::Dropped;
+        };
+        if current != asked {
+            self.note = Some((REWRITE_EDITED.to_owned(), false));
+            return RewriteSettle::Kept;
+        }
+        self.undo = Some((asked, rewritten.to_owned()));
+        self.note = Some((REWRITE_DONE.to_owned(), false));
+        RewriteSettle::Apply(rewritten.to_owned())
+    }
+
+    /// The request `request` failed with `error`.
+    pub fn fail(&mut self, request: u64, error: String) {
+        if self.running.take_if(|(n, ..)| *n == request).is_some() {
+            self.note = Some((error, true));
+        }
+    }
+
+    /// "Hoàn tác": the text before the rewrite, while the text is still the rewritten one.
+    pub fn undo(&mut self, current: &str) -> Option<String> {
+        let (before, after) = self.undo.take()?;
+        if current != after {
+            return None;
+        }
+        self.note = None;
+        Some(before)
+    }
+
+    /// The confirmation window (`address`: the account, for what is sent).
+    pub fn confirm_window(&mut self, ctx: &egui::Context, address: &str) -> Option<bool> {
+        if !self.choosing {
+            return None;
+        }
+        let provider = self.provider.clone()?;
+        let mut answer = None;
+        let mut open = true;
+        let screen = ctx.content_rect();
+        let width = (screen.width() - 24.0).clamp(280.0, 420.0);
+        egui::Window::new(REWRITE_TITLE)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .constrain_to(screen.shrink(8.0))
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(width)
+            .max_width(width)
+            .show(ctx, |ui| {
+                egui::Grid::new("ai-rewrite").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+                    ui.label("Giọng văn");
+                    egui::ComboBox::from_id_salt("ai-rewrite-tone")
+                        .selected_text(label_of(&REWRITE_TONES, self.tone))
+                        .show_ui(ui, |ui| {
+                            for (tone, label) in REWRITE_TONES {
+                                ui.selectable_value(&mut self.tone, tone, label);
+                            }
+                        });
+                    ui.end_row();
+                    ui.label("Gửi cho");
+                    egui::ComboBox::from_id_salt("ai-rewrite-audience")
+                        .selected_text(label_of(&REWRITE_AUDIENCES, self.audience))
+                        .show_ui(ui, |ui| {
+                            for (audience, label) in REWRITE_AUDIENCES {
+                                ui.selectable_value(&mut self.audience, audience, label);
+                            }
+                        });
+                    ui.end_row();
+                    ui.label("Gửi tới");
+                    ui.label(format!("{} · mô hình {}", provider_name(provider.kind), provider.model));
+                    ui.end_row();
+                    ui.label("Tài khoản");
+                    ui.label(address);
+                    ui.end_row();
+                    ui.label("Phạm vi");
+                    ui.label(REWRITE_SCOPE);
+                    ui.end_row();
+                });
+                ui.add_space(4.0);
+                ui.label(RichText::new(REWRITE_NOTE).small());
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if widgets::button(ui, Kind::Primary, Some(Icon::Sparkles), "Viết lại", 32.0).clicked() {
+                        answer = Some(true);
+                    }
+                    if widgets::button(ui, Kind::Secondary, None, "Hủy", 32.0).clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+        if open { answer } else { Some(false) }
+    }
+
+    /// The banner over the compose toolbar: waiting, the outcome with "Hoàn tác", or the error.
+    /// Returns `true` when `text` was changed (undone).
+    pub fn banner(&mut self, ui: &mut egui::Ui, text: &mut String) -> bool {
+        let mut changed = false;
+        if let Some((_, provider, _)) = &self.running {
+            let name = provider_name(provider.kind);
+            let mut cancel = false;
+            widgets::banner(ui, Tone::Info, Some(Icon::Sparkles), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spinner();
+                    ui.label(format!("Đang viết lại bằng {name}…"));
+                    cancel = ui.small_button("Hủy").clicked();
+                });
+            });
+            if cancel {
+                self.cancel();
+            }
+            return false;
+        }
+        let Some((note, error)) = self.note.clone() else { return false };
+        let can_undo = self.undo.as_ref().is_some_and(|(_, after)| after == text);
+        let (tone, icon) = if error { (Tone::Bad, Icon::Alert) } else { (Tone::Info, Icon::Sparkles) };
+        let (mut undo, mut close) = (false, false);
+        widgets::banner(ui, tone, Some(icon), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(note);
+                if can_undo {
+                    undo = ui.small_button("Hoàn tác").clicked();
+                }
+                close = ui.small_button("Đóng").clicked();
+            });
+        });
+        if undo && let Some(before) = self.undo(text) {
+            *text = before;
+            changed = true;
+        }
+        if close {
+            self.note = None;
+            self.undo = None;
+        }
+        changed
+    }
+}
+
+/// The text written in `engine_text` (a draft the engine rewrote: new text, then `history`).
+#[must_use]
+pub fn rewritten_part(engine_text: &str, history: &str) -> String {
+    let text = engine_text.replace("\r\n", "\n");
+    let history = history.replace("\r\n", "\n");
+    let history = history.trim();
+    let front = if !history.is_empty() && text.trim_end().ends_with(history) {
+        let end = text.trim_end().len() - history.len();
+        text.get(..end).unwrap_or_default()
+    } else if !history.is_empty()
+        && let Some(at) = vietmail_model::compose::history_start(&text)
+    {
+        text.get(..at).unwrap_or_default()
+    } else {
+        text.as_str()
+    };
+    front.trim_end().to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1010,5 +1332,109 @@ mod tests {
                 "an action only reads: a draft needs the user's own click"
             );
         }
+    }
+
+    #[test]
+    fn a_rewrite_is_offered_only_with_a_provider_and_asked_before_anything_runs() {
+        let (account, draft) = (AccountId::new(), DraftId::new());
+        let mut rw = DraftRewrite::default();
+        assert!(!rw.offered(), "no AI set up: nothing is offered");
+        rw.choose("Chào anh", false);
+        rw.answer(true, account, draft, "Chào anh");
+        assert!(rw.take_job().is_none(), "without a provider nothing runs");
+
+        rw.offer(Some(&active(AiProviderKind::Claude)));
+        assert!(rw.offered());
+        rw.answer(true, account, draft, "Chào anh");
+        assert!(rw.take_job().is_none(), "nothing was confirmed");
+        rw.choose("   ", false);
+        assert!(!rw.choosing, "an empty text is not sent");
+        rw.choose("Chào anh", true);
+        assert!(!rw.choosing, "a draft to be encrypted is not sent");
+        rw.choose("Chào anh", false);
+        rw.answer(false, account, draft, "Chào anh");
+        assert!(rw.take_job().is_none(), "declined");
+
+        rw.tone = AiTone::Friendly;
+        rw.audience = AiAudience::Colleague;
+        rw.choose("Chào anh", false);
+        rw.answer(true, account, draft, "Chào anh");
+        let job = rw.take_job().unwrap();
+        assert_eq!(
+            job.command(),
+            Command::RewriteDraft {
+                account,
+                draft,
+                tone: AiTone::Friendly,
+                audience: AiAudience::Colleague,
+                language: AiLanguage::Vietnamese
+            }
+        );
+        assert!(rw.take_job().is_none(), "taken once");
+        assert!(rw.busy());
+    }
+
+    #[test]
+    fn a_rewrite_replaces_only_the_text_it_was_asked_for_and_can_be_undone() {
+        let (account, draft) = (AccountId::new(), DraftId::new());
+        let mut rw = DraftRewrite::default();
+        rw.offer(Some(&active(AiProviderKind::Gemini)));
+        rw.choose("chao a", false);
+        rw.answer(true, account, draft, "chao a");
+        let job = rw.take_job().unwrap();
+        assert_eq!(rw.settle(job.request + 1, "chao a", "Kính chào anh,"), RewriteSettle::Dropped, "another request");
+        assert_eq!(rw.settle(job.request, "chao a", "Kính chào anh,"), RewriteSettle::Apply("Kính chào anh,".into()));
+        assert_eq!(rw.settle(job.request, "chao a", "x"), RewriteSettle::Dropped, "a reply counts once");
+        assert_eq!(rw.undo("Kính chào anh, sửa thêm"), None, "edited after the rewrite: no undo");
+
+        rw.choose("chao a", false);
+        rw.answer(true, account, draft, "chao a");
+        let job = rw.take_job().unwrap();
+        assert_eq!(rw.settle(job.request, "chao a", "Kính chào anh,"), RewriteSettle::Apply("Kính chào anh,".into()));
+        assert_eq!(rw.undo("Kính chào anh,"), Some("chao a".into()));
+        assert_eq!(rw.undo("chao a"), None, "undone once");
+
+        rw.choose("chao a", false);
+        rw.answer(true, account, draft, "chao a");
+        let job = rw.take_job().unwrap();
+        assert_eq!(rw.settle(job.request, "chao anh", "Kính chào anh,"), RewriteSettle::Kept, "typed meanwhile");
+        assert_eq!(rw.note.as_ref().map(|(n, _)| n.as_str()), Some(REWRITE_EDITED));
+    }
+
+    #[test]
+    fn a_cancelled_failed_or_stale_rewrite_never_applies() {
+        let (account, draft) = (AccountId::new(), DraftId::new());
+        let claude = active(AiProviderKind::Claude);
+        let mut rw = DraftRewrite::default();
+        rw.offer(Some(&claude));
+        rw.choose("a", false);
+        rw.answer(true, account, draft, "a");
+        let job = rw.take_job().unwrap();
+        rw.cancel();
+        assert_eq!(rw.settle(job.request, "a", "b"), RewriteSettle::Dropped);
+
+        rw.choose("a", false);
+        rw.answer(true, account, draft, "a");
+        let job = rw.take_job().unwrap();
+        rw.fail(job.request, "lỗi mạng".into());
+        assert_eq!(rw.note, Some(("lỗi mạng".into(), true)));
+        assert!(!rw.busy());
+
+        rw.choose("a", false);
+        rw.answer(true, account, draft, "a");
+        let job = rw.take_job().unwrap();
+        rw.offer(Some(&active(AiProviderKind::OpenAi)));
+        assert_eq!(rw.settle(job.request, "a", "b"), RewriteSettle::Dropped, "the provider changed");
+        assert_eq!(rw.note.as_ref().map(|(n, _)| n.as_str()), Some(ai::STALE));
+        rw.offer(None);
+        assert!(!rw.offered(), "AI removed: no longer offered");
+    }
+
+    #[test]
+    fn the_rewritten_text_is_split_from_the_quoted_history() {
+        assert_eq!(rewritten_part("Kính gửi anh,\r\nCảm ơn.", ""), "Kính gửi anh,\nCảm ơn.");
+        let history = "> Chào em\n> Hẹn mai";
+        assert_eq!(rewritten_part("Dạ vâng.\r\n\r\n> Chào em\r\n> Hẹn mai", history), "Dạ vâng.");
+        assert_eq!(rewritten_part("Dạ vâng.\r\n\r\n> Chào em\r\n> Hẹn mai sau", history), "Dạ vâng.", "by the quote");
     }
 }

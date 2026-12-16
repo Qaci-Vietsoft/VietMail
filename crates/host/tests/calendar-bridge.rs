@@ -26,6 +26,7 @@ async fn host(dir: &Path) -> Host {
         crypto: None,
         trust: TrustAnchors::Platform,
         background: false,
+        spell_checker: None,
     })
     .await
     .unwrap()

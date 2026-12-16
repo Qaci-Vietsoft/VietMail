@@ -36,6 +36,7 @@ async fn a_label_lists_its_conversations_from_every_folder_but_junk() {
         crypto: None,
         trust: TrustAnchors::Platform,
         background: false,
+        spell_checker: None,
     })
     .await
     .unwrap();

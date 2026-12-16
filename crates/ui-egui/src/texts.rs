@@ -28,6 +28,10 @@ pub fn rsvp_queued(calendar: &CalendarSync) -> (String, bool) {
     }
 }
 
+/// Spell checking refused: Windows has no Vietnamese dictionary yet (and no `vs-proof-vi`).
+pub const SPELL_NO_DICTIONARY: &str = "Máy chưa có từ điển tiếng Việt để soát chính tả. Vào Cài đặt Windows › Thời gian \
+     và ngôn ngữ › Ngôn ngữ và vùng › Thêm ngôn ngữ › Tiếng Việt, rồi thử lại.";
+
 /// A service or server feature by the name users know it by.
 #[must_use]
 pub fn capability(c: &RequiredCapability) -> String {
@@ -217,6 +221,9 @@ pub fn error(e: &ErrorCode) -> String {
         ErrorCode::TlsHandshakeFailed { .. } => "Kết nối bảo mật TLS thất bại.".into(),
         ErrorCode::StarttlsRefused => "Máy chủ không hỗ trợ STARTTLS: VietMail không gửi mật khẩu qua kết nối thường.".into(),
         ErrorCode::SmtpAuthDisabledByTenant => "Tổ chức đã tắt đăng nhập SMTP cho tài khoản này.".into(),
+        ErrorCode::CapabilityMissing { capability: vietmail_core_types::RequiredCapability::SpellChecker } => {
+            SPELL_NO_DICTIONARY.into()
+        }
         ErrorCode::CapabilityMissing { capability: vietmail_core_types::RequiredCapability::SuiteApp { app } } => {
             format!("Máy chưa cài {}: VietMail không mở tệp bằng ứng dụng khác.", app.name())
         }
@@ -390,7 +397,7 @@ pub fn platform_failure(service: PlatformService) -> String {
         PlatformService::SpeechRecognition => "Nhận dạng giọng nói của Windows gặp lỗi: thử lại sau.",
         PlatformService::TextToSpeech => "Giọng đọc của Windows gặp lỗi: thử lại sau.",
         PlatformService::SpellChecker => {
-            "Không chạy được bộ kiểm tra chính tả vs-proof-vi: kiểm tra spell-checker.json (xem Cài đặt › Tích hợp) rồi thử lại."
+            "Bộ kiểm tra chính tả gặp lỗi. Nếu dùng vs-proof-vi, kiểm tra spell-checker.json (xem Cài đặt › Tích hợp) rồi thử lại."
         }
     }
     .into()
@@ -1006,7 +1013,7 @@ mod tests {
     #[test]
     fn missing_services_are_named_in_plain_vietnamese() {
         for (capability, name) in [
-            (RequiredCapability::SpellChecker, "dịch vụ kiểm tra chính tả"),
+            (RequiredCapability::SpellChecker, "Thêm ngôn ngữ › Tiếng Việt"),
             (RequiredCapability::PrintService, "dịch vụ in hệ thống"),
             (RequiredCapability::CloudUpload, "lưu trữ đám mây"),
         ] {

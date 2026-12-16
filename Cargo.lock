@@ -5998,6 +5998,7 @@ dependencies = [
  "pgp",
  "rcgen",
  "tempfile",
+ "unicode-normalization",
  "url",
  "vietmail-core-types",
  "vietmail-html-blocks",

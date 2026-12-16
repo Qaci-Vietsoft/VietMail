@@ -21,6 +21,7 @@ fn options(dir: &std::path::Path, secrets: &Arc<MemorySecrets>) -> HostOptions {
         crypto: None,
         trust: TrustAnchors::Platform,
         background: false,
+        spell_checker: None,
     }
 }
 

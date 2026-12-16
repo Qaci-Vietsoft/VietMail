@@ -70,6 +70,9 @@ pub struct HostOptions {
     /// Run sync, push and the outbox in the background (a long-lived process); off for one-shot
     /// commands, which act only when told.
     pub background: bool,
+    /// The spell checker used when no `vs-proof-vi` is configured ([`SPELL_CHECKER_FILE`]);
+    /// `None`: spell checking needs `vs-proof-vi`.
+    pub spell_checker: Option<Arc<dyn vietmail_ports::SpellChecker>>,
 }
 
 impl HostOptions {
@@ -94,6 +97,7 @@ impl HostOptions {
             crypto,
             trust: TrustAnchors::Platform,
             background,
+            spell_checker: Some(Arc::new(vietmail_platform_win::spell::WindowsSpellChecker)),
         }
     }
 }
@@ -169,7 +173,7 @@ impl Host {
         options: HostOptions,
         ai: Arc<HttpAiProvider>,
     ) -> Result<Self, ErrorCode> {
-        let HostOptions { data_dir, secrets, crypto, trust, background } = options;
+        let HostOptions { data_dir, secrets, crypto, trust, background, spell_checker: fallback_spell } = options;
         let store = Arc::new(FileMailStore::open(&data_dir)?);
         let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
         // One-click unsubscribe (RFC 8058) is an HTTPS POST through the same TLS trust.
@@ -177,8 +181,10 @@ impl Host {
         let suite_launcher = Arc::new(ProcessSuiteLauncher::load(&data_dir.join(SUITE_APPS_FILE))?);
         let calendar = calendar_bridge::CalendarIntegration::load(&data_dir, &trust)?;
         let calendar_bridge = calendar.clone().map(|bridge| bridge as Arc<dyn vietmail_ports::CalendarBridge>);
+        // `vs-proof-vi` when configured, else the platform's checker (Windows: vi-VN dictionary).
         let spell_checker = ProcessSpellChecker::load(&data_dir.join(SPELL_CHECKER_FILE))?
-            .map(|checker| Arc::new(checker) as Arc<dyn vietmail_ports::SpellChecker>);
+            .map(|checker| Arc::new(checker) as Arc<dyn vietmail_ports::SpellChecker>)
+            .or(fallback_spell);
         let open_dir = data_dir.join(OPEN_ATTACHMENTS_DIR);
         std::fs::create_dir_all(&open_dir)?;
         #[cfg(windows)]

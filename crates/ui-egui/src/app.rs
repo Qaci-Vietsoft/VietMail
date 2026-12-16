@@ -6680,6 +6680,7 @@ mod tests {
                 crypto: None,
                 trust: vietmail_net::tls::TrustAnchors::Platform,
                 background: false,
+                spell_checker: None,
             };
             let host = Arc::new(runtime.block_on(Host::open(options)).unwrap());
             let ctx = egui::Context::default();

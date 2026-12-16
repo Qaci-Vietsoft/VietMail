@@ -38,6 +38,7 @@ async fn the_sample_mailbox_exercises_conversations_search_and_every_warning() {
         crypto: None,
         trust: TrustAnchors::Platform,
         background: false,
+        spell_checker: None,
     };
     let host = Host::open(options).await.unwrap();
     let engine = host.engine();
@@ -193,6 +194,7 @@ async fn the_demo_settings_labels_and_compose_actions_work_offline() {
         crypto: None,
         trust: TrustAnchors::Platform,
         background: false,
+        spell_checker: None,
     };
     let host = Host::open(options).await.unwrap();
     let engine = host.engine();

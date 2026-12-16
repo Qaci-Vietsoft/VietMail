@@ -9,6 +9,7 @@
 //! - [`browser::SystemBrowser`]: `BrowserLauncher` (http/https only).
 //! - [`notifier::ToastNotifier`]: `Notifier` as toasts.
 //! - [`print::WindowsPrintService`]: safe HTML preview for printing.
+//! - [`spell::WindowsSpellChecker`]: `SpellChecker` on the Windows spell checker (vi-VN).
 //!
 //! `unsafe` is denied crate-wide; only the FFI modules opt in with `#[allow(unsafe_code)]`, each
 //! block justified by a `// SAFETY:` comment.
@@ -33,3 +34,5 @@ pub mod notifier;
 pub mod print;
 #[cfg(windows)]
 pub mod speech;
+#[cfg(windows)]
+pub mod spell;

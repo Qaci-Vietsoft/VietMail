@@ -44,6 +44,7 @@ async fn configured_proofing_checks_drafts_and_bounds_process_failures() {
         crypto: None,
         trust: TrustAnchors::Platform,
         background: false,
+        spell_checker: None,
     };
     let host = Host::open(options()).await.unwrap();
     let CommandResult::Draft { draft } =

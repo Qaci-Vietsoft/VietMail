@@ -124,6 +124,7 @@ async fn local_host(dir: &std::path::Path) -> Host {
         crypto: None,
         trust: TrustAnchors::Platform,
         background: false,
+        spell_checker: None,
     })
     .await
     .unwrap()

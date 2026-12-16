@@ -66,7 +66,7 @@ async fn cli_with_trust(
     let mut argv = vec!["--data-dir".to_owned(), dir.display().to_string()];
     argv.extend(args.iter().map(|a| (*a).to_owned()));
     let secrets = Arc::clone(secrets) as Arc<dyn SecretStore>;
-    let options = move |data_dir, background| HostOptions { data_dir, secrets, crypto: None, trust, background };
+    let options = move |data_dir, background| HostOptions { data_dir, secrets, crypto: None, trust, background, spell_checker: None };
     let mut out = Vec::new();
     let code = cli::run(&argv, options, &mut stdin.as_bytes(), &mut out).await;
     let lines = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();

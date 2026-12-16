@@ -83,6 +83,7 @@ fn options(dir: &Path, secrets: &Arc<MemorySecrets>, pki: &Pki) -> HostOptions {
         crypto: None,
         trust: pki.trust(),
         background: false,
+        spell_checker: None,
     }
 }
 

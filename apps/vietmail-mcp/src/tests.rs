@@ -50,7 +50,7 @@ async fn world() -> World {
     let secret = seed.message(account, inbox, &SeedMessage { from: "sep@company.edu.vn", subject: "Luong thang 12", received_at: at, raw: secret_raw, keywords: &["vm-label-lich-hop", "vm-pinned"] }).unwrap();
     drop(seed);
     let secrets = Arc::new(MemorySecrets::default());
-    let host = Host::open(HostOptions { data_dir: dir.path().to_owned(), secrets, crypto: None, trust: TrustAnchors::Platform, background: false })
+    let host = Host::open(HostOptions { data_dir: dir.path().to_owned(), secrets, crypto: None, trust: TrustAnchors::Platform, background: false, spell_checker: None })
         .await
         .unwrap();
     World { _dir: dir, host, account, meeting, secret }

@@ -186,6 +186,11 @@ pub enum Tag {
         revision: u64,
         request: u64,
     },
+    /// "Viết lại" of a draft answered: the engine's rewritten draft for request `request`.
+    Rewritten {
+        draft: DraftId,
+        request: u64,
+    },
     /// A server hit downloaded: open it.
     ServerOpened {
         account: AccountId,
@@ -1854,6 +1859,7 @@ impl DesktopApp {
         }
         let now = Instant::now();
         self.tick_autosave(ctx, now);
+        self.tick_compose();
         self.expire_toasts(now);
         if let Some(due) = self.search_pending_at {
             if now >= due {
@@ -2369,6 +2375,11 @@ impl DesktopApp {
                 }
                 self.read(account, vec![message]);
             }
+            (Tag::Rewritten { draft, request }, Done::Command(CommandResult::Draft { draft: stored })) => {
+                if let Some(c) = self.compose.as_mut().filter(|c| c.draft == draft) {
+                    c.rewrite_done(request, Ok(&stored));
+                }
+            }
             (Tag::FolderMade, _) => {
                 self.folder_dialog = None;
                 self.toast("Đã cập nhật thư mục.", false);
@@ -2747,6 +2758,11 @@ impl DesktopApp {
                         ),
                         other => ServerSearchState::Failed(format!("Chưa tìm được trên máy chủ: {}", texts::error(other))),
                     };
+                }
+            }
+            Tag::Rewritten { draft, request } => {
+                if let Some(c) = self.compose.as_mut().filter(|c| c.draft == draft) {
+                    c.rewrite_done(request, Err(texts::error(e)));
                 }
             }
             Tag::ServerOpened { account, .. } => {
@@ -3492,6 +3508,27 @@ impl DesktopApp {
     }
 
     /// Stores a picked file for `draft`; it joins the draft's attachments when stored.
+    /// Per-frame upkeep of the open compose window: whether "Viết lại" is offered (an AI
+    /// provider ready, not being set up), and the confirmed rewrite to run once the window has
+    /// nothing else in flight: the latest content is saved first, then rewritten.
+    fn tick_compose(&mut self) {
+        let ai_busy = self.ai_saving.is_some() || self.ai_link.is_some();
+        let Some(c) = self.compose.as_mut() else { return };
+        if !ai_busy {
+            c.rewrite.offer(self.ai.get(&c.account).and_then(|(_, s)| s.ready()));
+        }
+        if c.pending() || c.queued_intent.is_some() {
+            return;
+        }
+        let Some(job) = c.rewrite.take_job() else { return };
+        let (account, draft, content, command) = (c.account, job.draft, c.content(), job.command());
+        self.bridge.run(Tag::Rewritten { draft, request: job.request }, move |host| async move {
+            let engine = host.engine();
+            engine.execute(Command::UpdateDraft { account, draft, content }).await?;
+            engine.execute(command).await.map(Done::Command)
+        });
+    }
+
     fn attach(&mut self, account: AccountId, draft: DraftId, filename: String, data: Vec<u8>) {
         if let Some(c) = self.compose.as_mut().filter(|c| c.draft == draft) {
             c.uploads += 1;
@@ -7738,6 +7775,31 @@ mod tests {
         rig.app.label_messages(account, vec![a], label.to_owned());
         assert!(rig.app.toasts.iter().all(|t| t.undo.is_none()));
         assert!(rig.app.toasts.iter().any(|t| t.text.contains("đã có nhãn")));
+    }
+
+    #[test]
+    fn a_confirmed_rewrite_saves_the_draft_then_asks_the_engine_and_reports_its_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let account = rig.account;
+        let draft = rig.new_draft();
+        rig.compose().text = "Em chao co, em xin nop bai muon.".into();
+        // No AI set up: nothing is offered.
+        rig.app.tick_compose();
+        assert!(!rig.compose().rewrite.offered());
+        let provider = ActiveProvider { kind: vietmail_core_types::AiProviderKind::OpenAi, model: "gpt".into() };
+        rig.app.ai.insert(account, (0, AiStatus::Ready(provider)));
+        rig.app.tick_compose();
+        assert!(rig.compose().rewrite.offered());
+        let text = rig.compose().text.clone();
+        rig.compose().rewrite.choose(&text, false);
+        rig.compose().rewrite.answer(true, account, draft, &text);
+        assert!(rig.compose().rewrite.busy());
+        rig.app.tick_compose();
+        // The engine has no key for this account: the rewrite fails, the text stays.
+        rig.until(|app| app.compose.as_ref().is_some_and(|c| !c.rewrite.busy()));
+        assert_eq!(rig.compose().text, text);
+        assert_eq!(rig.stored(draft).content.text, text, "the latest text was saved before asking");
     }
 
     #[test]

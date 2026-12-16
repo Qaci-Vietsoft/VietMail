@@ -354,6 +354,9 @@ async fn cloud_links_need_storage_an_https_link_and_a_file_within_the_limit() {
     assert_eq!(h.try_exec(Command::ConvertAttachmentsToLinks { account: gmail, draft: id }).await.unwrap_err(), missing);
     let bare = Harness::new();
     let (_s, vs) = setup(&bare, Flavor::Jmap, "an@vietsoft.example", Some(500 * MIB as u64)).await;
+    // Storage on the server but no uploader here: the account does not offer links at all.
+    let QueryResult::Accounts { accounts } = bare.query(Query::Accounts).await else { panic!() };
+    assert_eq!(accounts.iter().find(|v| v.record.id == vs).unwrap().record.capabilities.cloud_upload_limit, None);
     let id = draft_with(&bare, vs, DraftContent::default()).await;
     assert_eq!(bare.try_exec(Command::ConvertAttachmentsToLinks { account: vs, draft: id }).await.unwrap_err(), missing);
 
@@ -361,6 +364,8 @@ async fn cloud_links_need_storage_an_https_link_and_a_file_within_the_limit() {
     let cloud = RecordingCloud::new("http");
     let h = Harness::with_adapters(Adapters { cloud_uploader: Some(cloud.clone()), ..Adapters::default() });
     let (_server, a) = setup(&h, Flavor::Jmap, "an@vietsoft.example", Some(30 * MIB as u64)).await;
+    let QueryResult::Accounts { accounts } = h.query(Query::Accounts).await else { panic!() };
+    assert_eq!(accounts.iter().find(|v| v.record.id == a).unwrap().record.capabilities.cloud_upload_limit, Some(30 * MIB as u64));
     let mut content = to_teacher("Tài liệu", "Tài liệu");
     content.attachments.push(attachment(&h, a, "tai_lieu.pdf", 25 * MIB).await);
     let id = draft_with(&h, a, content).await;

@@ -273,7 +273,12 @@ impl Core {
         match query {
             Query::Accounts => {
                 let mut accounts = Vec::new();
-                for record in self.blocking(|| self.store.accounts())? {
+                for mut record in self.blocking(|| self.store.accounts())? {
+                    // Large files as links need storage on the account and an uploader here:
+                    // without one, frontends must not offer it (it could only fail).
+                    if self.cloud_uploader.is_none() {
+                        record.capabilities.cloud_upload_limit = None;
+                    }
                     let status = match lock(&self.accounts)?.get(&record.id) {
                         None => AccountStatus::Offline,
                         Some(rt) if rt.auth_required => AccountStatus::AuthRequired,

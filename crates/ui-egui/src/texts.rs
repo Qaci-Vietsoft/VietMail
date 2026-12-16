@@ -617,10 +617,34 @@ pub mod compose {
         format!("Địa chỉ \"{addr}\" chưa đúng: sửa hoặc xóa thẻ màu đỏ.")
     }
 
-    /// Gửi refused: the files are over 25 MB; `files` are the ones to leave out.
+    /// Gửi refused: the message is over 25 MB once encoded. Says how large, what to leave out
+    /// and, when the account can upload (`links`), that large files may go as links.
     #[must_use]
-    pub fn too_large(files: &[String]) -> String {
-        format!("Tệp quá lớn để gửi (tối đa 25 MB cho cả thư): bỏ bớt {} rồi gửi lại.", files.join(", "))
+    pub fn too_large(over: &crate::compose::Oversize, links: bool) -> String {
+        use crate::compose::{ATTACHMENT_LIMIT, size_label};
+        let mut text = format!(
+            "{TOO_LARGE} khoảng {} khi gửi, tối đa {} MB (tệp đính kèm nặng thêm khoảng 1/3 khi mã hóa).",
+            size_label(over.encoded),
+            ATTACHMENT_LIMIT / (1024 * 1024)
+        );
+        if over.leave_out.is_empty() {
+            text.push_str(" Rút ngắn nội dung thư rồi gửi lại.");
+        } else {
+            let files: Vec<String> =
+                over.leave_out.iter().map(|(name, size)| format!("{name} ({})", size_label(*size))).collect();
+            text.push_str(&format!(" Bỏ bớt {} rồi gửi lại", files.join(", ")));
+            text.push_str(if links { ", hoặc gửi tệp lớn dạng liên kết." } else { "." });
+        }
+        text
+    }
+
+    /// The start of every [`too_large`] text.
+    const TOO_LARGE: &str = "Thư quá lớn để gửi:";
+
+    /// Whether `text` is a [`too_large`] refusal.
+    #[must_use]
+    pub fn is_too_large(text: &str) -> bool {
+        text.starts_with(TOO_LARGE)
     }
 
     /// A file whose upload finished after its draft was closed or replaced.

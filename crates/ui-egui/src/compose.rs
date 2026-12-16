@@ -235,8 +235,25 @@ pub fn frame_rect(mode: WindowMode, screen: Rect) -> Rect {
     }
 }
 
-/// Largest total of files one message may carry (Gmail's limit).
+/// Largest message, as sent (files base64-encoded), that one message may be (Gmail's limit).
 pub const ATTACHMENT_LIMIT: u64 = 25 * 1024 * 1024;
+
+/// Bytes `raw` bytes take inside the sent message: base64 in 76-character lines ending CRLF (as
+/// the MIME builder writes them, about +37 %) plus the part's own headers.
+#[must_use]
+pub fn encoded_size(raw: u64) -> u64 {
+    const PART_HEADERS: u64 = 300;
+    let chars = raw.div_ceil(3).saturating_mul(4);
+    chars.saturating_add(chars.div_ceil(76).saturating_mul(2)).saturating_add(PART_HEADERS)
+}
+
+/// A message too large to send: its size once encoded, and the files to leave out (name, size
+/// on disk), largest first, until the rest fits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Oversize {
+    pub encoded: u64,
+    pub leave_out: Vec<(String, u64)>,
+}
 
 /// Bytes of a stored file.
 #[must_use]
@@ -247,25 +264,26 @@ pub fn blob_size(blob: &BlobRef) -> u64 {
     }
 }
 
-/// When the files (name, bytes) add up to more than `limit`: the ones to leave out, largest
-/// first, until the rest fits.
+/// When the text (`text_bytes`) and files (name, bytes on disk) come to more than `limit` once
+/// encoded for sending: the size and the files to leave out, largest first, until the rest fits.
 #[must_use]
-pub fn oversize(files: &[(&str, u64)], limit: u64) -> Option<Vec<String>> {
-    let mut total: u64 = files.iter().map(|(_, size)| *size).sum();
-    if total <= limit {
+pub fn oversize(text_bytes: u64, files: &[(&str, u64)], limit: u64) -> Option<Oversize> {
+    let encoded = files.iter().map(|(_, size)| encoded_size(*size)).fold(encoded_size(text_bytes), u64::saturating_add);
+    if encoded <= limit {
         return None;
     }
     let mut by_size: Vec<&(&str, u64)> = files.iter().collect();
     by_size.sort_by_key(|f| std::cmp::Reverse(f.1));
-    let mut out = Vec::new();
+    let mut total = encoded;
+    let mut leave_out = Vec::new();
     for (name, size) in by_size {
         if total <= limit {
             break;
         }
-        total -= size;
-        out.push((*name).to_owned());
+        total = total.saturating_sub(encoded_size(*size));
+        leave_out.push(((*name).to_owned(), *size));
     }
-    Some(out)
+    Some(Oversize { encoded, leave_out })
 }
 
 /// `1,5 MB`, `320 KB`.
@@ -709,11 +727,13 @@ impl Compose {
         to || cc || bcc
     }
 
-    /// Files over [`ATTACHMENT_LIMIT`] (the ones to leave out), if any.
+    /// The message is over [`ATTACHMENT_LIMIT`] once encoded: by how much, and which files to
+    /// leave out.
     #[must_use]
-    pub fn oversize(&self) -> Option<Vec<String>> {
+    pub fn oversize(&self) -> Option<Oversize> {
         let files: Vec<(&str, u64)> = self.attachments.iter().map(|a| (a.filename.as_str(), blob_size(&a.blob))).collect();
-        oversize(&files, ATTACHMENT_LIMIT)
+        let text = u64::try_from(self.text.len().saturating_add(self.subject.len())).unwrap_or(u64::MAX);
+        oversize(text, &files, ATTACHMENT_LIMIT)
     }
 
     /// Why the message cannot be sent as it is: no recipient, an address that cannot be right
@@ -727,7 +747,7 @@ impl Compose {
         if let Some(addr) = fields.iter().find_map(|f| f.first_invalid()) {
             return Some(texts::compose::bad_address(&addr));
         }
-        self.oversize().map(|files| texts::compose::too_large(&files))
+        self.oversize().map(|over| texts::compose::too_large(&over, false))
     }
 
     /// Whether anything goes with the message as a file.
@@ -1284,18 +1304,12 @@ impl Compose {
         if frozen {
             ui.disable();
         }
-        if let Some(why) = self.blocked.clone() {
+        // A size refusal is drawn from the files as they are now (below), never from a stale text.
+        if let Some(why) = self.blocked.clone().filter(|why| !texts::compose::is_too_large(why)) {
             widgets::banner(ui, Tone::Bad, Some(Icon::Alert), |ui| ui.label(why));
         }
-        if let Some(files) = self.oversize()
-            && self.blocked.is_none()
-        {
-            widgets::banner(ui, Tone::Wait, Some(Icon::Paperclip), |ui| {
-                ui.label(texts::compose::too_large(&files));
-                if env.cloud_upload && ui.button(texts::compose::AS_LINKS).clicked() {
-                    *intent = Some(ComposeIntent::ConvertToLinks);
-                }
-            });
+        if let Some(over) = self.oversize() {
+            oversize_banner(ui, &over, self.blocked.is_some(), env.cloud_upload, intent);
         }
         if let Some(reminder) = self.reminder.clone() {
             widgets::banner(ui, Tone::Wait, Some(Icon::Paperclip), |ui| {
@@ -1729,6 +1743,18 @@ pub(crate) fn calendar(ui: &mut egui::Ui, picker: &mut Picker, now: UtcTimestamp
     (schedule || changed).then_some(schedule)
 }
 
+/// The message is too large: its size once encoded, what to leave out, and "Gửi tệp lớn dạng
+/// liên kết" only when the account can upload. Red once Gửi was refused.
+fn oversize_banner(ui: &mut egui::Ui, over: &Oversize, refused: bool, links: bool, intent: &mut Option<ComposeIntent>) {
+    let tone = if refused { Tone::Bad } else { Tone::Wait };
+    widgets::banner(ui, tone, Some(Icon::Paperclip), |ui| {
+        ui.label(texts::compose::too_large(over, links));
+        if links && ui.button(texts::compose::AS_LINKS).clicked() {
+            *intent = Some(ComposeIntent::ConvertToLinks);
+        }
+    });
+}
+
 /// A label in front of a field row, the same width for all.
 fn field_label(ui: &mut egui::Ui, text: &str) {
     let muted = Palette::get(ui).muted_fg;
@@ -2022,22 +2048,44 @@ mod tests {
             blob: BlobRef::Sha256 { hash: vietmail_ports::BlobHash([0; 32]), size: mb * 1024 * 1024 },
         };
         c.attachments = vec![big("a.pdf", 10), big("b.pdf", 20)];
-        assert_eq!(c.send_blocker(), Some(texts::compose::too_large(&["b.pdf".into()])));
+        let over = c.oversize().expect("30 MB of files");
+        assert_eq!(over.leave_out, [("b.pdf".to_owned(), 20 * 1024 * 1024)]);
+        assert_eq!(c.send_blocker(), Some(texts::compose::too_large(&over, false)));
         // try_send shows why and sends nothing.
         assert_eq!(c.try_send(ComposeIntent::Send { acknowledge: false }), None);
         assert!(c.blocked.is_some());
+        // 10 MB on disk is about 13,7 MB once encoded: it goes.
         c.attachments.pop();
         assert_eq!(c.try_send(ComposeIntent::Send { acknowledge: false }), Some(ComposeIntent::Send { acknowledge: false }));
         assert!(c.blocked.is_none());
     }
 
     #[test]
+    fn twenty_four_mb_on_disk_is_over_twenty_five_mb_once_encoded() {
+        const MB: u64 = 1024 * 1024;
+        // The old check (bytes on disk) let this through; base64 makes it about 32,8 MB.
+        let over = oversize(0, &[("bai_giang.mp4", 24 * MB)], ATTACHMENT_LIMIT).expect("over the limit once encoded");
+        assert!(over.encoded > 32 * MB && over.encoded < 34 * MB, "{}", over.encoded);
+        assert_eq!(over.leave_out, [("bai_giang.mp4".to_owned(), 24 * MB)]);
+        let text = texts::compose::too_large(&over, false);
+        assert!(text.contains("32,8 MB") && text.contains("25 MB") && text.contains("bai_giang.mp4 (24,0 MB)"), "{text}");
+        assert!(!text.contains("liên kết"), "no link remedy without storage: {text}");
+        assert!(texts::compose::too_large(&over, true).contains("liên kết"));
+        assert!(texts::compose::is_too_large(&text));
+        // Base64 in 76-character lines: 57 bytes make one 78-byte line.
+        assert_eq!(encoded_size(57) - encoded_size(0), 78);
+        // Long text counts too.
+        assert!(oversize(20 * MB, &[], ATTACHMENT_LIMIT).is_some_and(|o| o.leave_out.is_empty()));
+    }
+
+    #[test]
     fn oversize_names_the_largest_files_until_the_rest_fits() {
         const MB: u64 = 1024 * 1024;
-        assert_eq!(oversize(&[("a", 10 * MB), ("b", 15 * MB)], ATTACHMENT_LIMIT), None, "25 MB exactly fits");
-        assert_eq!(oversize(&[("a", 30 * MB)], ATTACHMENT_LIMIT), Some(vec!["a".to_owned()]));
+        let names = |o: Option<Oversize>| o.map(|o| o.leave_out.into_iter().map(|(n, _)| n).collect::<Vec<_>>());
+        assert_eq!(oversize(0, &[("a", 8 * MB), ("b", 10 * MB)], ATTACHMENT_LIMIT), None, "18 MB still fits");
+        assert_eq!(names(oversize(0, &[("a", 30 * MB)], ATTACHMENT_LIMIT)), Some(vec!["a".to_owned()]));
         assert_eq!(
-            oversize(&[("a", 9 * MB), ("b", 12 * MB), ("c", 11 * MB)], ATTACHMENT_LIMIT),
+            names(oversize(0, &[("a", 6 * MB), ("b", 8 * MB), ("c", 7 * MB)], ATTACHMENT_LIMIT)),
             Some(vec!["b".to_owned()])
         );
         assert_eq!(size_label(1_572_864), "1,5 MB");

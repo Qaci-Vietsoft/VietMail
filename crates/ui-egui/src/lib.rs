@@ -9,6 +9,7 @@
 pub mod account_form;
 pub mod ai;
 pub mod app;
+pub mod app_password;
 pub mod bridge;
 pub mod compose;
 pub mod icons;

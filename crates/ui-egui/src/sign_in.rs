@@ -247,6 +247,8 @@ fn google_button(ui: &mut egui::Ui, state: &SignInState, now: Instant) -> Option
 pub enum ReconnectAction {
     Start,
     Cancel,
+    /// Google sign-in is not packaged: open Cài đặt › Tài khoản to enter a new app password.
+    EnterPassword,
 }
 
 /// "Đăng nhập lại với Google" under a Gmail account that is not connected ([`can_reconnect`]).
@@ -261,7 +263,10 @@ pub fn reconnect_block(
     let mine = state.waiting() == Some(Purpose::Reconnect(view.record.id));
     widgets::banner(ui, Tone::Wait, Some(Icon::Info), |ui| {
         if !google_ready {
-            ui.label(RichText::new(google::NOT_PACKAGED).small());
+            ui.label(RichText::new(google::NEW_APP_PASSWORD_HINT).small());
+            if widgets::button(ui, Kind::Primary, Some(Icon::Settings), google::NEW_APP_PASSWORD, 28.0).clicked() {
+                action = Some(ReconnectAction::EnterPassword);
+            }
             return;
         }
         if mine {

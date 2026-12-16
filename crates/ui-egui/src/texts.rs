@@ -677,6 +677,10 @@ pub mod google {
     pub const RECONNECT_HINT: &str = "Google cần bạn đăng nhập lại để tiếp tục đồng bộ. Thư và thư nháp vẫn giữ \
          nguyên.";
     pub const NOT_PACKAGED: &str = "Đăng nhập qua Google chưa khả dụng trên máy này. Khi thêm Gmail, hãy chọn mật khẩu ứng dụng.";
+    /// A Gmail account on an app password that Google no longer accepts.
+    pub const NEW_APP_PASSWORD_HINT: &str =
+        "Google không còn nhận mật khẩu ứng dụng cũ. Tạo mật khẩu ứng dụng mới rồi nhập vào VietMail để đồng bộ tiếp.";
+    pub const NEW_APP_PASSWORD: &str = "Nhập mật khẩu ứng dụng mới";
 
     /// "Hết hạn sau m:ss" for the browser wait.
     #[must_use]
@@ -793,7 +797,7 @@ pub mod sync {
                 let action = if *can_reconnect_google {
                     "Chọn Đăng nhập lại với Google ở thanh bên để tiếp tục đồng bộ."
                 } else {
-                    "Mở Cài đặt › Tài khoản để tiếp tục đồng bộ sau khi đăng nhập lại."
+                    "Mở Cài đặt › Tài khoản để nhập mật khẩu mới và đồng bộ tiếp."
                 };
                 (
                     Tone::Bad,

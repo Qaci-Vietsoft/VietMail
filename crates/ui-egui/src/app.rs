@@ -3674,6 +3674,7 @@ impl DesktopApp {
         let mut settings = Settings::new(account, address);
         settings.trust = Some(crate::settings::TrustSetup::detect(&self.data_dir));
         settings.own_keys.connect(account, self.bridge.link());
+        settings.app_password.connect(account, &settings.address, self.bridge.link());
         settings.veco = Some(self.veco.status());
         settings.integrations = Some(crate::integrations::detect(&self.data_dir));
         if let Some((_, status)) = self.ai.get(&account) {
@@ -3689,6 +3690,17 @@ impl DesktopApp {
         self.query(Tag::Settings, Query::SecurityPolicy { account });
         self.query(Tag::Settings, Query::AutoReply { account });
         self.query(Tag::QuickSteps(account), Query::QuickSteps { account });
+    }
+
+    /// A new app password was accepted and the account reconnected (Cài đặt › Tài khoản).
+    fn password_updated(&mut self, account: AccountId) {
+        if let Some(state) = self.sync_states.get_mut(&account) {
+            state.on_resumed();
+        }
+        if let Some(view) = self.accounts.iter_mut().find(|a| a.record.id == account && a.status == AccountStatus::AuthRequired) {
+            view.status = AccountStatus::Active;
+        }
+        self.dirty = true;
     }
 
     fn on_settings_intent(&mut self, intent: SettingsIntent) {
@@ -4737,6 +4749,16 @@ impl DesktopApp {
             }
             Some((_, ReconnectAction::Cancel)) => {
                 self.cancel_sign_in(None);
+                acted = true;
+            }
+            Some((account, ReconnectAction::EnterPassword)) => {
+                if self.account != Some(account) {
+                    self.select_account(account);
+                }
+                self.open_settings();
+                if let Some(st) = &mut self.settings {
+                    st.tab = crate::settings::Tab::Account;
+                }
                 acted = true;
             }
             None => {}
@@ -6451,6 +6473,10 @@ impl DesktopApp {
             st.shared_mailboxes = shared;
             let mut open = true;
             let intent = st.show(&ctx, &mut open, &folders, now);
+            let new_password = st.app_password.take_saved();
+            if let Some(account) = new_password {
+                self.password_updated(account);
+            }
             if !open {
                 self.settings = None;
             } else if let Some(intent) = intent {
@@ -7833,6 +7859,23 @@ mod tests {
         let mut rig = Rig::open(dir.path());
         rig.app.open_settings();
         assert!(rig.app.settings.as_ref().is_some_and(|s| s.own_keys.available()));
+    }
+
+    #[test]
+    fn a_saved_app_password_clears_the_sign_in_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let active = AccountId::new();
+        rig.app.accounts.push(stub_account_view(
+            active,
+            "an@gmail.com",
+            vietmail_core_types::ProviderKind::Gmail,
+            AccountStatus::AuthRequired,
+        ));
+        rig.app.on_event(&DomainEvent::AuthRequired { account: active });
+        assert!(!rig.app.can_sync_now(active));
+        rig.app.password_updated(active);
+        assert!(rig.app.can_sync_now(active), "the account syncs again with the new password");
     }
 
     #[test]

@@ -96,6 +96,8 @@ pub struct Settings {
     /// Cài đặt › Bảo mật: your own S/MIME certificate and OpenPGP key (offered once the app
     /// connects it: `own_keys.connect(account, bridge.link())`).
     pub own_keys: crate::own_keys::OwnKeys,
+    /// Cài đặt › Tài khoản: a new app password (offered once the app connects it).
+    pub app_password: crate::app_password::AppPassword,
 }
 
 /// The local side of secure mail: where domestic root certificates go, how many are there, and
@@ -170,6 +172,7 @@ impl Settings {
             integrations: None,
             ai: AiSetup::default(),
             own_keys: crate::own_keys::OwnKeys::default(),
+            app_password: crate::app_password::AppPassword::default(),
         }
     }
 
@@ -686,6 +689,10 @@ impl Settings {
 
     fn account_tab(&mut self, ui: &mut eframe::egui::Ui) -> Option<SettingsIntent> {
         let mut intent = None;
+        self.app_password.ui(ui);
+        if self.app_password.available() {
+            ui.separator();
+        }
         if ui
             .button("Tải lại hộp thư dùng chung")
             .on_hover_text("Gắn các hộp thư được chia sẻ cho tài khoản này")

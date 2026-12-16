@@ -29,7 +29,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use vietmail_core_types::{AccountId, AccountRecord, EmailAddress, ErrorCode, MailboxId, ProviderKind};
+use vietmail_core_types::{AccountId, AccountRecord, EmailAddress, ErrorCode, InputField, MailboxId, ProviderKind};
 use vietmail_engine::{Command, CryptoDeps, EngineConfig, EngineDeps, EngineFacade};
 use vietmail_net::ai::{AI_TIMEOUT, HttpAiProvider};
 use vietmail_net::auth::Credentials;
@@ -333,6 +333,30 @@ impl Host {
         added
     }
 
+    /// Replaces the app password of a password account once the server has accepted it, then
+    /// reconnects with it. The account keeps its id, mail, drafts and outbox; when the server
+    /// refuses the new password or cannot be reached, the stored password stays as it was.
+    ///
+    /// # Errors
+    /// `invalid_input { account }` for an unknown or OAuth account, the server's refusal
+    /// (`auth_required`, network errors) or storage errors.
+    pub async fn update_password(&self, account: AccountId, password: SecretString) -> Result<(), ErrorCode> {
+        let unknown = || ErrorCode::InvalidInput { field: InputField::Account };
+        let _changes = self.account_changes.lock().await;
+        let record = self.store.accounts()?.into_iter().find(|a| a.id == account).ok_or_else(unknown)?;
+        let server = servers::load(&self.servers_path())?.remove(&account).ok_or_else(unknown)?;
+        if server.oauth.is_some() {
+            return Err(unknown());
+        }
+        let user = server.server.user().to_owned();
+        let credentials = Credentials::Password { user, password: password.clone() };
+        let backend = self.backend_with(&record, &server, credentials)?;
+        backend.capabilities().await?;
+        let key = SecretKey { account, kind: SecretKind::Password };
+        self.secrets.put(&key, password.as_bytes())?;
+        self.engine.attach_account(record, backend).await.map(|_| ())
+    }
+
     /// Forgets an account: its secrets and server entry always, its mail when `purge_local_data`.
     ///
     /// # Errors
@@ -377,6 +401,15 @@ impl Host {
             let password = Zeroizing::new(std::str::from_utf8(&stored).map_err(|_| missing())?.to_owned());
             Credentials::Password { user, password }
         };
+        self.backend_with(record, server, credentials)
+    }
+
+    fn backend_with(
+        &self,
+        record: &AccountRecord,
+        server: &StoredServer,
+        credentials: Credentials,
+    ) -> Result<Arc<dyn MailBackend>, ErrorCode> {
         Ok(match &server.server {
             ServerConfig::Jmap { session_url, .. } => Arc::new(JmapBackend::new(JmapConfig {
                 account: record.id,

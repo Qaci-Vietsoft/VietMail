@@ -169,6 +169,56 @@ impl Prefs {
     }
 }
 
+/// The sending preferences, kept in `<data_dir>/send-prefs.json` beside [`Prefs`] (same rules:
+/// a missing or corrupt file gives the defaults, writes are atomic).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SendPrefs {
+    /// How long "Hoàn tác" holds a sent message, in seconds (5–30). Not the former
+    /// `undo_send_seconds` of `ui-prefs.json`, which stays ignored.
+    pub undo_send_delay: u32,
+}
+
+impl Default for SendPrefs {
+    fn default() -> Self {
+        Self { undo_send_delay: SendPrefs::UNDO_MIN }
+    }
+}
+
+impl SendPrefs {
+    /// The file name inside the data directory.
+    pub const FILE_NAME: &'static str = "send-prefs.json";
+    /// The shortest and longest undo-send delay (the engine's own bounds).
+    pub const UNDO_MIN: u32 = 5;
+    pub const UNDO_MAX: u32 = 30;
+
+    #[must_use]
+    pub fn path(data_dir: &Path) -> PathBuf {
+        data_dir.join(Self::FILE_NAME)
+    }
+
+    /// The saved sending preferences; a value out of range gives the default.
+    #[must_use]
+    pub fn load(data_dir: &Path) -> Self {
+        let prefs: Self =
+            std::fs::read(Self::path(data_dir)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        if (Self::UNDO_MIN..=Self::UNDO_MAX).contains(&prefs.undo_send_delay) { prefs } else { Self::default() }
+    }
+
+    /// Writes the file atomically (temporary file, then rename over the old one).
+    ///
+    /// # Errors
+    /// The file-system error when the data directory cannot be written.
+    pub fn save(&self, data_dir: &Path) -> std::io::Result<()> {
+        let json = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
+        let temp = data_dir.join(format!("{}.tmp", Self::FILE_NAME));
+        std::fs::write(&temp, json)?;
+        std::fs::rename(&temp, Self::path(data_dir)).inspect_err(|_| {
+            let _ = std::fs::remove_file(&temp);
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -277,5 +327,24 @@ mod tests {
             assert_eq!(Prefs::load(dir.path()).inbox_tab, tab);
             assert_eq!(InboxTab::from_focus(tab.focus()), tab);
         }
+    }
+
+    #[test]
+    fn the_undo_send_delay_survives_a_restart_and_bad_values_give_five_seconds() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(SendPrefs::load(dir.path()).undo_send_delay, 5, "a new profile: 5 s");
+        for secs in [5, 30] {
+            SendPrefs { undo_send_delay: secs }.save(dir.path()).unwrap();
+            assert_eq!(SendPrefs::load(dir.path()).undo_send_delay, secs);
+        }
+        assert!(!dir.path().join("send-prefs.json.tmp").exists());
+        for raw in [&br#"{"undo_send_delay":600}"#[..], br#"{"undo_send_delay":0}"#, b"{ broken"] {
+            std::fs::write(SendPrefs::path(dir.path()), raw).unwrap();
+            assert_eq!(SendPrefs::load(dir.path()), SendPrefs::default());
+        }
+        // The window preferences are a separate file: saving them keeps the delay.
+        SendPrefs { undo_send_delay: 20 }.save(dir.path()).unwrap();
+        Prefs::default().save(dir.path()).unwrap();
+        assert_eq!(SendPrefs::load(dir.path()).undo_send_delay, 20);
     }
 }

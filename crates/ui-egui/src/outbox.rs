@@ -1,12 +1,14 @@
 //! Outbox state tracking and uncertain-send prompts for the desktop UI.
 //!
-//! - Fixed 5-second Gmail-style undo window (`UNDO_SEND_SECONDS`).
+//! - Gmail-style undo window, 5 s by default and 5–30 s in Cài đặt › Chung ([`undo_send_seconds`]).
 //! - Offline / transient failures stay quiet and toast once delivered when the network returns;
 //!   actionable failures (rejected address, expired sign-in) surface a plain Vietnamese error.
 //! - Uncertain sends (`OutboxState::UncertainNeedsReview`, e.g. connection lost mid-send or
 //!   crash during `Dispatching`) prompt the user explicitly and never auto-resend.
 
 use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use eframe::egui;
 use vietmail_core_types::{AccountId, DraftId, ErrorCode, OutboxItemId, OutboxState, UtcTimestamp};
@@ -14,12 +16,52 @@ use vietmail_engine::ReviewResolution;
 use vietmail_ports::OutboxItem;
 
 use crate::icons::Icon;
+use crate::prefs::SendPrefs;
 use crate::texts;
 use crate::theme::{self, Tone};
 use crate::widgets::{self, Kind};
 
-/// Fixed undo-send delay in seconds (Gmail-style, not user-configurable).
-pub const UNDO_SEND_SECONDS: u32 = 5;
+/// The default undo-send delay in seconds (Gmail-style); Cài đặt › Chung chooses 5–30 s
+/// ([`undo_send_seconds`]).
+pub const UNDO_SEND_SECONDS: u32 = SendPrefs::UNDO_MIN;
+
+/// The delays offered in Cài đặt › Chung.
+pub const UNDO_SEND_CHOICES: [u32; 5] = [5, 10, 15, 20, 30];
+
+/// The delay in force: read from `send-prefs.json` at start-up, changed by Cài đặt › Chung.
+static UNDO_SEND_DELAY: AtomicU32 = AtomicU32::new(UNDO_SEND_SECONDS);
+
+/// The undo-send delay chosen, in seconds: the window the engine holds a sent message and the
+/// "Hoàn tác" toast's countdown.
+#[must_use]
+pub fn undo_send_seconds() -> u32 {
+    UNDO_SEND_DELAY.load(Ordering::Relaxed)
+}
+
+/// Reads the saved delay of `data_dir` (start-up).
+pub fn load_undo_send_delay(data_dir: &Path) -> u32 {
+    let secs = SendPrefs::load(data_dir).undo_send_delay;
+    UNDO_SEND_DELAY.store(secs, Ordering::Relaxed);
+    secs
+}
+
+/// Saves `secs` as the delay of `data_dir` and puts it in force for the next send. A value out of
+/// 5–30 s is refused.
+///
+/// # Errors
+/// `InvalidInput` for a value out of range; the file-system error when it cannot be written.
+pub fn set_undo_send_delay(data_dir: &Path, secs: u32) -> std::io::Result<()> {
+    store_undo_delay(&UNDO_SEND_DELAY, data_dir, secs)
+}
+
+fn store_undo_delay(cell: &AtomicU32, data_dir: &Path, secs: u32) -> std::io::Result<()> {
+    if !(SendPrefs::UNDO_MIN..=SendPrefs::UNDO_MAX).contains(&secs) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "undo delay out of 5–30 s"));
+    }
+    SendPrefs { undo_send_delay: secs }.save(data_dir)?;
+    cell.store(secs, Ordering::Relaxed);
+    Ok(())
+}
 
 /// Toast shown immediately when the user clicks Gửi while the engine queues the message.
 pub const TOAST_SENDING: &str = "Đang gửi…";
@@ -624,5 +666,24 @@ mod tests {
         tracker.note_user_removed(item);
         let removed = tracker.on_state_changed(account, item, None);
         assert_eq!(removed, vec![OutboxNotice::ClearUndo { account, item }]);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn an_undo_delay_of_5_or_30_seconds_is_kept_and_read_back_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let cell = AtomicU32::new(UNDO_SEND_SECONDS);
+        for secs in [5, 30] {
+            store_undo_delay(&cell, dir.path(), secs).unwrap();
+            assert_eq!(cell.load(Ordering::Relaxed), secs, "in force for the next send");
+            assert_eq!(SendPrefs::load(dir.path()).undo_send_delay, secs, "read back at the next start");
+        }
+        for bad in [0, 4, 31, 600] {
+            assert!(store_undo_delay(&cell, dir.path(), bad).is_err(), "{bad}");
+            assert_eq!(cell.load(Ordering::Relaxed), 30, "a refused value changes nothing");
+        }
+        assert_eq!(SendPrefs::load(dir.path()).undo_send_delay, 30);
+        assert!(UNDO_SEND_CHOICES.iter().all(|s| (SendPrefs::UNDO_MIN..=SendPrefs::UNDO_MAX).contains(s)));
+        assert_eq!((UNDO_SEND_CHOICES[0], UNDO_SEND_CHOICES[4]), (5, 30));
     }
 }

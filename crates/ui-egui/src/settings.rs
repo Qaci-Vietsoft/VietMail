@@ -99,6 +99,8 @@ pub struct Settings {
 /// whether Gpg4win's agent was found. S/MIME needs none of the Gpg4win part.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustSetup {
+    /// The data directory (`send-prefs.json` is written there from Cài đặt › Chung).
+    pub data_dir: PathBuf,
     /// `<data_dir>/trust-anchors`: `.pem` / `.cer` / `.crt` / `.der` root certificates there are
     /// trusted for S/MIME next to the Windows store (NEAC, VNPT-CA, Viettel-CA, BKAV-CA, FPT-CA).
     pub anchors_dir: PathBuf,
@@ -120,7 +122,7 @@ impl TrustSetup {
         let _ = std::fs::create_dir_all(&anchors_dir);
         let anchors = count_anchors(&anchors_dir);
         let gpg_agent = vietmail_platform_win::gpg_agent::GpgAgent::discover().is_some();
-        Self { anchors_dir, anchors, gpg_agent }
+        Self { data_dir: data_dir.to_path_buf(), anchors_dir, anchors, gpg_agent }
     }
 }
 
@@ -348,8 +350,9 @@ impl Settings {
 
     /// "Chung": the theme, reading pane and density chosen in the header are remembered on
     /// their own, plus V-Launcher status when present.
-    fn general_tab(&self, ui: &mut eframe::egui::Ui) {
+    fn general_tab(&mut self, ui: &mut eframe::egui::Ui) {
         use eframe::egui::RichText;
+        self.undo_send_section(ui);
         section(ui, Icon::Sliders, "Giao diện", None, |ui| {
             ui.label(
                 RichText::new(
@@ -365,6 +368,44 @@ impl Settings {
                     "Khi mở từ V-Launcher, VietMail dùng phiên V-Eco của bạn; khi mở trực tiếp, VietMail chạy độc lập.",
                 );
             });
+        }
+    }
+
+    /// Cài đặt › Chung › Gửi thư: how long "Hoàn tác" holds a sent message (5–30 s), saved on
+    /// this machine at once.
+    fn undo_send_section(&mut self, ui: &mut eframe::egui::Ui) {
+        use eframe::egui::{self, RichText};
+        let Some(data_dir) = self.trust.as_ref().map(|t| t.data_dir.clone()) else { return };
+        let current = crate::outbox::undo_send_seconds();
+        let mut chosen = current;
+        let mut failed = None;
+        section(ui, Icon::Send, "Gửi thư", None, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Thời gian Hoàn tác gửi");
+                egui::ComboBox::from_id_salt("undo-send-delay").selected_text(format!("{current} giây")).show_ui(
+                    ui,
+                    |ui| {
+                        for secs in crate::outbox::UNDO_SEND_CHOICES {
+                            ui.selectable_value(&mut chosen, secs, format!("{secs} giây"));
+                        }
+                    },
+                );
+            });
+            ui.label(
+                RichText::new(
+                    "Sau khi bấm Gửi, thư chờ chừng ấy giây để bạn bấm \"Hoàn tác\" rồi mới đi. \
+                     Áp dụng cho mọi tài khoản trên máy này.",
+                )
+                .weak(),
+            );
+        });
+        if chosen != current
+            && let Err(e) = crate::outbox::set_undo_send_delay(&data_dir, chosen)
+        {
+            failed = Some(format!("Không lưu được thời gian Hoàn tác vào {}: {e}", data_dir.display()));
+        }
+        if let Some(note) = failed {
+            self.note = Some((note, true));
         }
     }
 

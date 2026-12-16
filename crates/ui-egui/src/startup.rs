@@ -48,6 +48,7 @@ impl Startup {
         open: impl FnOnce() -> Result<Host, ErrorCode> + Send + 'static,
     ) -> Self {
         theme::install(&cc.egui_ctx, Prefs::load(&data_dir).dark());
+        crate::outbox::load_undo_send_delay(&data_dir);
         let (tx, rx) = mpsc::channel();
         let ctx = cc.egui_ctx.clone();
         let spawned = std::thread::Builder::new().name("vietmail-open".into()).spawn(move || {

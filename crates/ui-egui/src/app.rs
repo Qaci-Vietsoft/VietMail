@@ -250,12 +250,62 @@ struct UndoTarget {
     draft: DraftId,
 }
 
-/// One message "Xóa" moved into Thùng rác, and the folder it left.
+/// What the multi-select bar asks for: a row action, "Di chuyển" or "Gắn nhãn".
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BulkChoice {
+    Row(widgets::RowAction),
+    MoveTo(MailboxId),
+    Label(String),
+}
+
+/// The "Di chuyển" and "Gắn nhãn" buttons of the multi-select bar (drawn right to left, so
+/// "Gắn nhãn" first). Kept apart from the bar so the redesign can move them.
+fn bulk_move_and_label(ui: &mut egui::Ui, folders: &[(MailboxId, String)], labels: &[String]) -> Option<BulkChoice> {
+    let mut choice = None;
+    let label = widgets::icon_button(ui, Icon::Tag, "Gắn nhãn", 28.0);
+    egui::Popup::menu(&label).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).width(220.0).show(|ui| {
+        for name in labels {
+            if ui.button(name).clicked() {
+                choice = Some(BulkChoice::Label(name.clone()));
+                ui.close();
+            }
+        }
+        if !labels.is_empty() {
+            ui.separator();
+        }
+        let id = ui.make_persistent_id("bulk-new-label");
+        let mut text = ui.data_mut(|d| d.get_temp::<String>(id).unwrap_or_default());
+        ui.horizontal(|ui| {
+            let edit = ui.add(egui::TextEdit::singleline(&mut text).hint_text("Nhãn mới").desired_width(130.0));
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if (ui.button("Gắn").clicked() || enter) && !text.trim().is_empty() {
+                choice = Some(BulkChoice::Label(text.trim().to_owned()));
+                text.clear();
+                ui.close();
+            }
+        });
+        ui.data_mut(|d| d.insert_temp(id, text));
+    });
+    let mv = widgets::icon_button(ui, Icon::Folder, "Di chuyển", 28.0);
+    egui::Popup::menu(&mv).width(200.0).show(|ui| {
+        if folders.is_empty() {
+            ui.label(RichText::new("Không có thư mục khác.").weak());
+        }
+        for (id, name) in folders {
+            if ui.button(name).clicked() {
+                choice = Some(BulkChoice::MoveTo(*id));
+            }
+        }
+    });
+    choice
+}
+
+/// One message moved ("Xóa" into Thùng rác, or "Di chuyển"), and the folder it left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TrashMove {
+struct FolderMove {
     message: MessageId,
     from: MailboxId,
-    trash: MailboxId,
+    to: MailboxId,
 }
 
 /// What a toast's "Hoàn tác" takes back.
@@ -264,7 +314,11 @@ enum UndoAction {
     /// A message still in its undo-send window.
     Send(UndoTarget),
     /// Messages moved into Thùng rác: each goes back to the folder it left.
-    Trash { account: AccountId, moves: Vec<TrashMove> },
+    Trash { account: AccountId, moves: Vec<FolderMove> },
+    /// Messages moved with "Di chuyển": each goes back to the folder it left.
+    Move { account: AccountId, moves: Vec<FolderMove> },
+    /// A label put on messages that did not have it: "Hoàn tác" takes it off them again.
+    Label { account: AccountId, label: String, messages: Vec<MessageId> },
     /// Messages archived: each returns to Hộp thư đến (`Command::UnarchiveMessage`).
     Archive { account: AccountId, messages: Vec<MessageId> },
     /// A discarded draft kept in the engine during the 5-second undo window; `DiscardDraft` is
@@ -282,7 +336,7 @@ impl UndoAction {
     fn expire(self) -> Option<Command> {
         match self {
             Self::DiscardDraft { account, draft, .. } => Some(Command::DiscardDraft { account, draft }),
-            Self::Send(_) | Self::Trash { .. } | Self::Archive { .. } => None,
+            Self::Send(_) | Self::Trash { .. } | Self::Move { .. } | Self::Label { .. } | Self::Archive { .. } => None,
         }
     }
 }
@@ -4640,12 +4694,10 @@ impl DesktopApp {
     }
 
     /// Bulk action bar shown above the list whenever at least one row is selected.
-    fn bulk_action_bar(
-        &self,
-        ui: &mut egui::Ui,
-        count: usize,
-        mark_read: bool,
-    ) -> (Option<widgets::RowAction>, bool) {
+    fn bulk_action_bar(&self, ui: &mut egui::Ui, count: usize, mark_read: bool) -> (Option<BulkChoice>, bool) {
+        let folders: Vec<(MailboxId, String)> =
+            self.folder_list().into_iter().filter(|(id, _)| Some(*id) != self.mailbox).collect();
+        let labels = self.label_choices();
         let p = Palette::get(ui);
         let mut action = None;
         let mut clear = false;
@@ -4664,7 +4716,7 @@ impl DesktopApp {
                         egui::Popup::menu(&snooze).width(190.0).show(|ui| {
                             for choice in reading::SnoozeChoice::ALL {
                                 if ui.button(choice.label()).clicked() {
-                                    action = Some(widgets::RowAction::Snooze(choice));
+                                    action = Some(BulkChoice::Row(widgets::RowAction::Snooze(choice)));
                                 }
                             }
                         });
@@ -4674,13 +4726,16 @@ impl DesktopApp {
                             (Icon::Mail, "Đánh dấu chưa đọc")
                         };
                         if widgets::icon_button(ui, read_icon, read_tip, 28.0).clicked() {
-                            action = Some(widgets::RowAction::ToggleRead);
+                            action = Some(BulkChoice::Row(widgets::RowAction::ToggleRead));
                         }
                         if widgets::icon_button(ui, Icon::Trash, "Xóa", 28.0).clicked() {
-                            action = Some(widgets::RowAction::Delete);
+                            action = Some(BulkChoice::Row(widgets::RowAction::Delete));
                         }
                         if widgets::icon_button(ui, Icon::Archive, "Lưu trữ", 28.0).clicked() {
-                            action = Some(widgets::RowAction::Archive);
+                            action = Some(BulkChoice::Row(widgets::RowAction::Archive));
+                        }
+                        if let Some(choice) = bulk_move_and_label(ui, &folders, &labels) {
+                            action = Some(choice);
                         }
                     });
                 });
@@ -5128,12 +5183,16 @@ impl DesktopApp {
             if let Some(act) = bulk_action {
                 self.selected_rows.clear();
                 match act {
-                    widgets::RowAction::Archive => self.archive_messages(account, bulk_ids),
-                    widgets::RowAction::Delete => self.delete_messages(account, bulk_ids),
-                    widgets::RowAction::ToggleRead => {
+                    BulkChoice::Row(widgets::RowAction::Archive) => self.archive_messages(account, bulk_ids),
+                    BulkChoice::Row(widgets::RowAction::Delete) => self.delete_messages(account, bulk_ids),
+                    BulkChoice::Row(widgets::RowAction::ToggleRead) => {
                         self.set_messages_read(account, bulk_ids, toggle_read_target(bulk_unread));
                     }
-                    widgets::RowAction::Snooze(choice) => self.snooze_messages(account, bulk_ids, choice),
+                    BulkChoice::Row(widgets::RowAction::Snooze(choice)) => {
+                        self.snooze_messages(account, bulk_ids, choice);
+                    }
+                    BulkChoice::MoveTo(mailbox) => self.move_messages(account, bulk_ids, mailbox),
+                    BulkChoice::Label(label) => self.label_messages(account, bulk_ids, label),
                 }
             }
             if let Some((key, ids, unread, act)) = row_action {
@@ -5407,42 +5466,121 @@ impl DesktopApp {
     }
 
     /// Moves each message from the folder it is seen in (the open one, else its first) into
-    /// `trash`, then offers "Hoàn tác" for a few seconds.
-    fn trash_messages(&mut self, account: AccountId, ids: Vec<MessageId>, trash: MailboxId) {
+    /// `to`, skipping those already there. Returns what moved, for "Hoàn tác".
+    fn move_out(&mut self, account: AccountId, ids: Vec<MessageId>, to: MailboxId) -> Vec<FolderMove> {
         let mut moves = Vec::new();
         for message in ids {
             let from = self.records.get(&message).and_then(|r| {
                 self.mailbox.filter(|m| r.mailboxes.contains(m)).or_else(|| r.mailboxes.first().copied())
             });
             self.remove_from_reader(message);
-            let Some(from) = from.or(self.mailbox).filter(|from| *from != trash) else { continue };
-            self.changed("", None, Command::MoveMessage { account, message, from, to: trash });
-            moves.push(TrashMove { message, from, trash });
+            let Some(from) = from.or(self.mailbox).filter(|from| *from != to) else { continue };
+            self.changed("", None, Command::MoveMessage { account, message, from, to });
+            moves.push(FolderMove { message, from, to });
         }
-        if moves.is_empty() {
-            return;
-        }
-        let text = match moves.len() {
-            1 => "Đã chuyển thư vào Thùng rác.".to_owned(),
-            n => format!("Đã chuyển {n} thư vào Thùng rác."),
-        };
+        moves
+    }
+
+    /// A toast offering "Hoàn tác" for the usual few seconds.
+    fn undo_toast(&mut self, text: String, undo: UndoAction) {
         self.toasts.push(Toast {
             text,
             error: false,
             until: Instant::now() + Duration::from_secs(u64::from(UNDO_SEND_SECONDS)),
-            undo: Some(UndoAction::Trash { account, moves }),
+            undo: Some(undo),
             sending: None,
             detail: None,
             show_detail: false,
         });
     }
 
-    /// Puts trashed messages back where they were.
+    /// Moves `ids` into `trash`, then offers "Hoàn tác" for a few seconds.
+    fn trash_messages(&mut self, account: AccountId, ids: Vec<MessageId>, trash: MailboxId) {
+        let moves = self.move_out(account, ids, trash);
+        let text = match moves.len() {
+            0 => return,
+            1 => "Đã chuyển thư vào Thùng rác.".to_owned(),
+            n => format!("Đã chuyển {n} thư vào Thùng rác."),
+        };
+        self.undo_toast(text, UndoAction::Trash { account, moves });
+    }
+
+    /// "Di chuyển" on selected messages: into `to`, with "Hoàn tác".
+    fn move_messages(&mut self, account: AccountId, ids: Vec<MessageId>, to: MailboxId) {
+        let name = self.mailboxes.iter().find(|m| m.record.id == to).map(|m| folder_name(&m.record)).unwrap_or_default();
+        let moves = self.move_out(account, ids, to);
+        let text = match moves.len() {
+            0 => return,
+            1 => format!("Đã chuyển thư tới {name}."),
+            n => format!("Đã chuyển {n} thư tới {name}."),
+        };
+        self.undo_toast(text, UndoAction::Move { account, moves });
+    }
+
+    /// Puts trashed or moved messages back where they were.
     fn undo_trash(&mut self, action: &UndoAction) {
-        let UndoAction::Trash { account, moves } = action else { return };
+        let (UndoAction::Trash { account, moves } | UndoAction::Move { account, moves }) = action else { return };
         self.toasts.retain(|t| t.undo.as_ref() != Some(action));
         for m in moves {
-            self.changed("", None, Command::MoveMessage { account: *account, message: m.message, from: m.trash, to: m.from });
+            self.changed("", None, Command::MoveMessage { account: *account, message: m.message, from: m.to, to: m.from });
+        }
+        self.toast("Đã hoàn tác.", false);
+    }
+
+    /// Whether the message already carries the label `name` (an IMAP keyword or, on Gmail and
+    /// JMAP, a plain folder of that name).
+    fn has_label(&self, message: MessageId, name: &str) -> bool {
+        let Some(record) = self.records.get(&message) else { return false };
+        let keyword = self.label_names.iter().any(|(kw, n)| n == name && record.keywords.iter().any(|k| k.as_str() == kw));
+        keyword
+            || self
+                .mailboxes
+                .iter()
+                .any(|m| m.record.role.is_none() && m.record.name == name && record.mailboxes.contains(&m.record.id))
+    }
+
+    /// The labels the bulk "Gắn nhãn" menu offers: the account's named labels and, where labels
+    /// are folders (Gmail, JMAP), its plain folders.
+    fn label_choices(&self) -> Vec<String> {
+        let folder_labels = self.account.and_then(|a| self.accounts.iter().find(|v| v.record.id == a)).is_some_and(|v| {
+            v.record.capabilities.label_model != vietmail_core_types::LabelModel::ImapKeywords
+        });
+        let mut names: Vec<String> = self.label_names.iter().map(|(_, n)| n.clone()).collect();
+        if folder_labels {
+            names.extend(self.mailboxes.iter().filter(|m| m.record.role.is_none()).map(|m| m.record.name.clone()));
+        }
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// "Gắn nhãn" on selected messages; "Hoàn tác" takes the label off those that lacked it.
+    fn label_messages(&mut self, account: AccountId, ids: Vec<MessageId>, label: String) {
+        let label = label.trim().to_owned();
+        if label.is_empty() || ids.is_empty() {
+            return;
+        }
+        let messages: Vec<MessageId> = ids.into_iter().filter(|m| !self.has_label(*m, &label)).collect();
+        if messages.is_empty() {
+            self.toast(format!("Các thư đã chọn đều đã có nhãn {label}."), false);
+            return;
+        }
+        for &message in &messages {
+            self.changed("", None, Command::AddLabel { account, message, label: label.clone() });
+        }
+        let text = match messages.len() {
+            1 => format!("Đã gắn nhãn {label}."),
+            n => format!("Đã gắn nhãn {label} cho {n} thư."),
+        };
+        self.undo_toast(text, UndoAction::Label { account, label, messages });
+    }
+
+    /// Takes a bulk label back off the messages it was put on.
+    fn undo_label(&mut self, action: &UndoAction) {
+        let UndoAction::Label { account, label, messages } = action else { return };
+        self.toasts.retain(|t| t.undo.as_ref() != Some(action));
+        for &message in messages {
+            self.changed("", None, Command::RemoveLabel { account: *account, message, label: label.clone() });
         }
         self.toast("Đã hoàn tác.", false);
     }
@@ -5850,7 +5988,8 @@ impl DesktopApp {
         }
         match undo {
             Some(UndoAction::Send(target)) => self.undo_send(target),
-            Some(action @ UndoAction::Trash { .. }) => self.undo_trash(&action),
+            Some(action @ (UndoAction::Trash { .. } | UndoAction::Move { .. })) => self.undo_trash(&action),
+            Some(action @ UndoAction::Label { .. }) => self.undo_label(&action),
             Some(action @ UndoAction::Archive { .. }) => self.undo_archive(&action),
             Some(action @ UndoAction::DiscardDraft { .. }) => self.undo_discard_draft(&action),
             None => {}
@@ -7005,7 +7144,7 @@ mod tests {
         rig.app.on_read_intent(target, ReadIntent::Delete);
         assert!(rig.app.open.is_empty() && rig.app.pending_purge.is_none());
         let undo = rig.app.toasts.iter().find_map(|t| t.undo.clone()).expect("Hoàn tác");
-        assert_eq!(undo, UndoAction::Trash { account, moves: vec![TrashMove { message: target, from: open, trash }] });
+        assert_eq!(undo, UndoAction::Trash { account, moves: vec![FolderMove { message: target, from: open, to: trash }] });
         wait(&mut rig, &|| {
             let f = folders();
             f.contains(&trash) && !f.contains(&open)
@@ -7442,6 +7581,84 @@ mod tests {
     }
 
     #[test]
+    fn bulk_move_and_label_apply_to_every_selected_message_and_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let account = rig.account;
+        rig.until(|app| {
+            app.records.len() >= 2
+                && app.mailboxes.iter().any(|m| m.record.role == Some(MailboxRole::Inbox))
+                && app.mailboxes.iter().any(|m| m.record.role == Some(MailboxRole::Junk))
+        });
+        let role = |app: &DesktopApp, role| {
+            app.mailboxes.iter().find(|m| m.record.role == Some(role)).map(|m| m.record.id).unwrap()
+        };
+        let (inbox, junk) = (role(&rig.app, MailboxRole::Inbox), role(&rig.app, MailboxRole::Junk));
+        let mut ids: Vec<MessageId> =
+            rig.app.records.values().filter(|r| r.mailboxes.contains(&inbox)).map(|r| r.id).collect();
+        ids.sort();
+        let (a, b) = (ids[0], ids[1]);
+        let (runtime, host) = (Arc::clone(&rig.runtime), Arc::clone(&rig.host));
+        let stored = move |message| {
+            let q = Query::Message { account, message };
+            let QueryResult::Message { message: Some(r) } = runtime.block_on(host.engine().query(q)).unwrap() else {
+                panic!("the message is still stored")
+            };
+            r
+        };
+        let wait = |rig: &mut Rig, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !done() {
+                assert!(Instant::now() < deadline, "the engine did not apply the bulk action");
+                rig.app.handle(&rig.ctx);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // Di chuyển: both go to Thư rác, one "Hoàn tác" brings both back.
+        rig.app.move_messages(account, vec![a, b], junk);
+        let undo = rig.app.toasts.iter().find_map(|t| t.undo.clone()).expect("Hoàn tác");
+        assert_eq!(
+            undo,
+            UndoAction::Move {
+                account,
+                moves: vec![FolderMove { message: a, from: inbox, to: junk }, FolderMove { message: b, from: inbox, to: junk }]
+            }
+        );
+        assert!(rig.app.toasts.iter().any(|t| t.text.starts_with("Đã chuyển 2 thư tới ")));
+        wait(&mut rig, &|| [a, b].iter().all(|m| stored(*m).mailboxes.contains(&junk)));
+        rig.app.undo_trash(&undo);
+        assert!(rig.app.toasts.iter().all(|t| t.undo.is_none()));
+        wait(&mut rig, &|| [a, b].iter().all(|m| stored(*m).mailboxes == [inbox].into()));
+
+        // Gắn nhãn: a first, then a and b; "Hoàn tác" only takes it off b, which lacked it.
+        let label = "Dự án Hà Nội";
+        let keyword = vietmail_model::label_keyword(label).unwrap();
+        let labelled = |m| stored(m).keywords.contains(&keyword);
+        rig.app.toasts.clear();
+        rig.app.label_messages(account, vec![a], label.to_owned());
+        wait(&mut rig, &|| labelled(a));
+        rig.app.reload(false);
+        rig.until(|app| app.has_label(a, label));
+        assert!(rig.app.label_choices().iter().any(|l| l == label), "offered in the bulk menu from now on");
+
+        rig.app.toasts.clear();
+        rig.app.label_messages(account, vec![a, b], label.to_owned());
+        let undo = rig.app.toasts.iter().find_map(|t| t.undo.clone()).expect("Hoàn tác");
+        assert_eq!(undo, UndoAction::Label { account, label: label.to_owned(), messages: vec![b] });
+        wait(&mut rig, &|| labelled(b));
+        rig.app.undo_label(&undo);
+        wait(&mut rig, &|| !labelled(b));
+        assert!(labelled(a), "the label a already had stays");
+
+        // Everything already labelled: nothing to undo, just a note.
+        rig.app.toasts.clear();
+        rig.app.label_messages(account, vec![a], label.to_owned());
+        assert!(rig.app.toasts.iter().all(|t| t.undo.is_none()));
+        assert!(rig.app.toasts.iter().any(|t| t.text.contains("đã có nhãn")));
+    }
+
+    #[test]
     fn list_delete_reuses_trash_undo_and_asks_before_purging_in_trash() {
         let dir = tempfile::tempdir().unwrap();
         let mut rig = Rig::open(dir.path());
@@ -7476,7 +7693,7 @@ mod tests {
         rig.app.apply_row_action(account, RowKey::Message(target), vec![target], 0, widgets::RowAction::Delete);
         assert!(!rig.app.selected_rows.contains(&RowKey::Message(target)));
         let undo = rig.app.toasts.iter().find_map(|t| t.undo.clone()).expect("Hoàn tác");
-        assert_eq!(undo, UndoAction::Trash { account, moves: vec![TrashMove { message: target, from: inbox, trash }] });
+        assert_eq!(undo, UndoAction::Trash { account, moves: vec![FolderMove { message: target, from: inbox, to: trash }] });
         wait(&mut rig, &|| {
             let f = folders();
             f.contains(&trash) && !f.contains(&inbox)

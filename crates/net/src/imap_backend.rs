@@ -826,11 +826,14 @@ impl MailBackend for ImapSmtpBackend {
         let query = query.clone();
         self.with(move |me, s| {
             Box::pin(async move {
-                if s.list.is_empty() && s.client.capabilities().gmail() {
+                let gmail = s.client.capabilities().gmail();
+                if s.list.is_empty() && gmail {
                     Self::refresh_list(s).await?;
                 }
                 let name = match &query.mailbox {
                     Some(m) => Self::imap_name(m)?.to_owned(),
+                    // Gmail: All Mail also holds archived, sent and label-only mail.
+                    None if gmail => Self::all_mail(s).await.unwrap_or_else(|_| "INBOX".to_owned()),
                     None => "INBOX".to_owned(),
                 };
                 let id = me.cfg.mailboxes.id_of(&name).ok_or(ErrorCode::NotFound { entity: EntityKind::Mailbox })?;
@@ -843,6 +846,12 @@ impl MailBackend for ImapSmtpBackend {
                 let (fetched, _) = me.fetch_meta(s, &UidSet::from_uids(&slice), (id, &name, uidvalidity), true, None).await?;
                 Self::remember_located(s, &name, &fetched);
                 let mut hits: Vec<RemoteMessage> = fetched.into_iter().map(|(_, m)| m).collect();
+                // Gmail leaves All Mail out of X-GM-LABELS: an archived hit has no label, and
+                // opening it must still know where it lives.
+                let delimiter = s.list.iter().find(|e| e.name == name).and_then(|e| e.delimiter);
+                for hit in hits.iter_mut().filter(|h| h.mailboxes.is_empty()) {
+                    hit.mailboxes.push(ServerMailboxRef::Imap { name: name.clone(), delimiter });
+                }
                 hits.sort_by_key(|m| std::cmp::Reverse(m.received_at));
                 Ok(SearchPage { hits, total: Some(total) })
             })

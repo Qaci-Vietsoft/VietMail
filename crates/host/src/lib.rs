@@ -468,8 +468,31 @@ fn render_notification(notice: &vietmail_ports::Notification) -> (String, String
         }
         NotificationKind::AuthRequired => "Hãy đăng nhập lại để đồng bộ thư.".to_owned(),
         NotificationKind::OutboxNeedsReview => "Có thư trong Hộp thư đi cần bạn xem lại.".to_owned(),
+        NotificationKind::ScheduledSentLate { subject, scheduled_for } => {
+            // Vietnam time (UTC+7), as everywhere in VietMail.
+            let t = scheduled_for.saturating_add_millis(7 * 3_600_000).to_civil();
+            let title = subject.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("(Không có tiêu đề)");
+            format!(
+                "Đã gửi bù thư hẹn giờ \u{201c}{title}\u{201d} (hẹn {:02}:{:02} {:02}/{:02}/{}): VietMail không mở vào giờ hẹn.",
+                t.hour, t.minute, t.day, t.month, t.year
+            )
+        }
     };
     ("VietMail".to_owned(), body)
+}
+
+#[test]
+fn a_late_scheduled_send_says_when_it_was_due_in_vietnam_time() {
+    let n = vietmail_ports::Notification {
+        account: None,
+        kind: vietmail_ports::NotificationKind::ScheduledSentLate {
+            subject: Some("Báo cáo tuần".into()),
+            // 2026-12-17 01:00 UTC = 08:00 in Vietnam.
+            scheduled_for: vietmail_core_types::UtcTimestamp::from_millis(1_797_469_200_000),
+        },
+    };
+    let (_, body) = render_notification(&n);
+    assert!(body.contains("Báo cáo tuần") && body.contains("08:00 17/12/2026") && body.contains("gửi bù"), "{body}");
 }
 
 #[test]

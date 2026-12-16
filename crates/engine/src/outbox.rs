@@ -21,6 +21,9 @@ const SCHEDULED_PREFIX: &str = "scheduled/";
 const ATTEMPTS_PREFIX: &str = "send_attempts/";
 /// First automatic retry delay; doubled each attempt.
 const RETRY_BASE_MS: i64 = 30_000;
+/// A send VietMail held that leaves this long after its time was caught up after VietMail was
+/// closed: the user is told it went late.
+const LATE_NOTICE_MS: i64 = 2 * 60_000;
 
 /// A submission the server holds until its release time (cancellable until then).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -280,6 +283,7 @@ impl Core {
             self.commit(account, vec![StoreMutation::SetOutboxState { id: item.id, state: dispatching.clone() }])?;
             self.emit_state(account, item.id, Some(dispatching));
             let raw = self.read_blob(account, &item.mime)?;
+            let late = self.late_schedule(account, &item, started_at);
             let request = SubmitRequest {
                 raw,
                 envelope_from: item.envelope_from.clone(),
@@ -302,6 +306,9 @@ impl Core {
                     txn.extend(self.delivered_txn(account, &item, schedule)?);
                     self.commit(account, txn)?;
                     self.emit_state(account, item.id, None);
+                    if let Some((subject, scheduled_for)) = late {
+                        self.notify(account, NotificationKind::ScheduledSentLate { subject, scheduled_for });
+                    }
                 }
                 Err(e) if e.phase == SubmitPhase::AfterTransmissionStarted => {
                     let state = OutboxState::UncertainNeedsReview { started_at };
@@ -335,6 +342,22 @@ impl Core {
             }
         }
         Ok(attempted)
+    }
+
+    /// A scheduled send VietMail held (`scheduled_locally`) whose time passed while VietMail was
+    /// closed: its subject and time, for the notice once it is sent.
+    fn late_schedule(
+        &self,
+        account: AccountId,
+        item: &OutboxItem,
+        started_at: UtcTimestamp,
+    ) -> Option<(Option<String>, UtcTimestamp)> {
+        let OutboxState::Pending { send_at } = item.state else { return None };
+        if !item.scheduled_locally || started_at.as_millis().saturating_sub(send_at.as_millis()) < LATE_NOTICE_MS {
+            return None;
+        }
+        let subject = self.draft(account, item.draft).ok().map(|d| d.content.subject);
+        Some((subject, send_at))
     }
 
     /// Server-held sends past their release time are final: their drafts go.

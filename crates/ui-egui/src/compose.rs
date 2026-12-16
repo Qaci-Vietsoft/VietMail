@@ -413,6 +413,9 @@ pub struct Compose {
     pub(crate) uploads: usize,
     /// Forwarded original message attached on send (`draft.forwarded_message.is_some()`).
     pub(crate) forwarded: bool,
+    /// The longest delay the account's server holds a scheduled send, in seconds (`None`:
+    /// VietMail holds it, so it goes only while VietMail is open, as with Gmail).
+    pub server_schedule: Option<u64>,
     /// "Viết lại bằng AI" (offered once the app gives the account's provider).
     pub rewrite: crate::ai::DraftRewrite,
 }
@@ -483,6 +486,7 @@ impl Compose {
             closing: false,
             uploads: 0,
             forwarded: draft.forwarded_message.is_some(),
+            server_schedule: None,
             rewrite: crate::ai::DraftRewrite::default(),
         };
         // As shown: the fields round-trip the stored content, so an untouched window is clean.
@@ -1483,6 +1487,7 @@ impl Compose {
                 sticky_menu(ui, icons::atom(Icon::ChevronDown, 16.0), |ui| {
                     ui.set_min_width(260.0);
                     ui.label(RichText::new(texts::compose::SCHEDULE).strong());
+                    ui.label(RichText::new(send_later::schedule_note(self.server_schedule)).small().weak());
                     for (label, at) in send_later::quick_times(env.now) {
                         let text = format!("{label} · {}", texts::date_time(at));
                         if ui.add(egui::Button::new((icons::atom(Icon::Clock, 14.0), text)).frame(false)).clicked() {

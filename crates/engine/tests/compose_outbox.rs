@@ -360,6 +360,61 @@ async fn scheduled_sends_fall_back_to_the_local_outbox_and_cancel_locally() {
     }
 }
 
+/// Gmail (no server-held send): a send scheduled while VietMail is closed at its time goes out
+/// exactly once when VietMail opens again, and the user is told it went late.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scheduled_send_missed_while_closed_goes_out_once_on_reopen_and_says_so() {
+    let (h, server, a) = setup(Flavor::Imap, "me@gmail.com").await;
+    let id = ready(&h, a, "Báo cáo tuần").await;
+    let send_at = at(T0 + HOUR_MS);
+    let item = send(&h, a, id, SendSchedule::At { send_at }).await;
+    assert!(item.scheduled_locally, "the server cannot hold it: VietMail does");
+
+    // VietMail is closed; it opens again a day after the scheduled time.
+    h.clock.advance(DAY_MS);
+    let h = h.restart().await;
+    let record = h.store.accounts().unwrap().into_iter().find(|r| r.id == a).unwrap();
+    h.attach(record, &server).await;
+    assert_eq!(h.store.outbox(a).unwrap().len(), 1, "kept while closed, never lost");
+
+    // Several outbox passes (worker tick, a sync kick, a second start-up pass) run at once.
+    let pass = || h.try_exec(Command::ProcessOutbox { account: a });
+    let (one, two, three) = tokio::join!(pass(), pass(), pass());
+    for r in [one, two, three] {
+        r.unwrap();
+    }
+    h.exec(Command::ProcessOutbox { account: a }).await;
+    assert_eq!(server.st().submitted.len(), 1, "sent exactly once");
+    assert!(h.store.outbox(a).unwrap().is_empty());
+    assert!(draft(&h, a, id).await.is_none(), "sent: the draft is gone");
+    let late: Vec<_> =
+        h.notes.kinds().into_iter().filter(|k| matches!(k, NotificationKind::ScheduledSentLate { .. })).collect();
+    assert_eq!(
+        late,
+        [NotificationKind::ScheduledSentLate { subject: Some("Báo cáo tuần".into()), scheduled_for: send_at }],
+        "told once that it went late"
+    );
+
+    // Another restart sends nothing more.
+    let h = h.restart().await;
+    let record = h.store.accounts().unwrap().into_iter().find(|r| r.id == a).unwrap();
+    h.attach(record, &server).await;
+    h.exec(Command::ProcessOutbox { account: a }).await;
+    assert_eq!(server.st().submitted.len(), 1);
+}
+
+/// A scheduled send VietMail holds and sends on time carries no "late" notice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scheduled_send_on_time_has_no_late_notice() {
+    let (h, server, a) = setup(Flavor::Imap, "me@gmail.com").await;
+    let id = ready(&h, a, "Đúng giờ").await;
+    send(&h, a, id, SendSchedule::At { send_at: at(T0 + HOUR_MS) }).await;
+    h.clock.advance(HOUR_MS + 1_000);
+    h.exec(Command::ProcessOutbox { account: a }).await;
+    assert_eq!(server.st().submitted.len(), 1);
+    assert!(!h.notes.kinds().iter().any(|k| matches!(k, NotificationKind::ScheduledSentLate { .. })));
+}
+
 /// Replying / forwarding flags the original `$answered` / `$forwarded` once sent.
 #[tokio::test(flavor = "multi_thread")]
 async fn sending_a_reply_or_forward_flags_the_original() {

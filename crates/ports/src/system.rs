@@ -72,6 +72,13 @@ pub enum NotificationKind {
     },
     AuthRequired,
     OutboxNeedsReview,
+    /// A send scheduled for `scheduled_for` and held by VietMail (the server cannot hold it) went
+    /// out late, because VietMail was not open then: sent once, as soon as it opened again.
+    ScheduledSentLate {
+        #[serde(default)]
+        subject: Option<String>,
+        scheduled_for: vietmail_core_types::UtcTimestamp,
+    },
 }
 
 /// A system notification.

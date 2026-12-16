@@ -72,6 +72,42 @@ pub const fn shift_month(year: i64, month: u32, forward: bool) -> (i64, u32) {
     }
 }
 
+/// Said where a send is scheduled when VietMail, not the mail server, holds it (Gmail, Outlook,
+/// any IMAP account): it leaves only while VietMail runs.
+pub const ONLY_WHILE_OPEN: &str = "Chỉ gửi khi VietMail đang mở: nếu lúc đó VietMail đóng hoặc máy tắt, thư sẽ \
+     được gửi bù ngay khi bạn mở lại VietMail.";
+
+/// Whether VietMail holds a send scheduled for `at` (as the engine decides): the server holds it
+/// only when it can (`server_max`: the longest delay it holds, in seconds) and `at` is within that.
+#[must_use]
+pub fn held_locally(at: UtcTimestamp, now: UtcTimestamp, server_max: Option<u64>) -> bool {
+    let delay = u64::try_from(at.as_unix_seconds().saturating_sub(now.as_unix_seconds())).unwrap_or(u64::MAX);
+    server_max.is_none_or(|max| delay > max)
+}
+
+/// What the "Gửi sau" menu says about who holds the send (`server_max` as in [`held_locally`]).
+#[must_use]
+pub fn schedule_note(server_max: Option<u64>) -> String {
+    match server_max {
+        None => ONLY_WHILE_OPEN.to_owned(),
+        Some(max) => format!(
+            "Máy chủ giữ và gửi đúng giờ thư hẹn trong vòng {} ngày, kể cả khi VietMail đóng. Hẹn xa hơn: {}",
+            max / 86_400,
+            ONLY_WHILE_OPEN.to_lowercase()
+        ),
+    }
+}
+
+/// The toast once a send is scheduled for `at` (`locally`: [`vietmail_ports::OutboxItem::scheduled_locally`]).
+#[must_use]
+pub fn scheduled_toast(at: &str, locally: bool) -> String {
+    if locally {
+        format!("Đã hẹn gửi lúc {at}. {ONLY_WHILE_OPEN} Có thể hủy trong Hộp thư đi.")
+    } else {
+        format!("Đã hẹn gửi lúc {at}. Có thể hủy trong Hộp thư đi.")
+    }
+}
+
 /// Why `at` cannot be used, if so: it must be at least [`MIN_AHEAD_MINUTES`] after `now`.
 #[must_use]
 pub fn validate_pick(at: UtcTimestamp, now: UtcTimestamp) -> Option<&'static str> {
@@ -131,6 +167,21 @@ mod tests {
         assert_eq!(nov[5][0], Some(30));
         assert_eq!(shift_month(2026, 12, true), (2027, 1));
         assert_eq!(shift_month(2027, 1, false), (2026, 12));
+    }
+
+    #[test]
+    fn a_send_vietmail_holds_says_it_goes_only_while_vietmail_is_open() {
+        let now = at("17/12/2026 10:00");
+        let tomorrow = at("18/12/2026 08:00");
+        assert!(held_locally(tomorrow, now, None), "Gmail: no server-held send");
+        assert!(!held_locally(tomorrow, now, Some(7 * 86_400)), "within the server's limit");
+        assert!(held_locally(at("30/12/2026 08:00"), now, Some(7 * 86_400)), "beyond it");
+        assert!(schedule_note(None).contains("Chỉ gửi khi VietMail đang mở"));
+        assert!(schedule_note(Some(7 * 86_400)).contains("7 ngày"));
+        let local = scheduled_toast("18/12/2026 08:00", true);
+        assert!(local.contains("18/12/2026 08:00") && local.contains("Chỉ gửi khi VietMail đang mở"));
+        assert!(local.contains("gửi bù"));
+        assert!(!scheduled_toast("18/12/2026 08:00", false).contains("gửi bù"));
     }
 
     #[test]

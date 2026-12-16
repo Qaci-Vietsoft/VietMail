@@ -210,8 +210,12 @@ pub enum SearchCriterion {
     Subject(String),
     HasAttachment,
     Unread,
+    /// Starred (Gmail) / `\Flagged` / `$flagged`.
+    Flagged,
     After(UtcTimestamp),
     Before(UtcTimestamp),
+    /// Messages the inner criterion does not match.
+    Not(Box<SearchCriterion>),
 }
 
 /// A server search (criteria are ANDed).

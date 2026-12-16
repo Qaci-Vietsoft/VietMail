@@ -5,8 +5,9 @@
 //!   combining marks removed, `đ`/`Đ` → `d`), so `"don hang da duyet"` finds
 //!   `"Đơn hàng tháng 12 đã duyệt"`.
 //! - [`SearchIndex`]: an in-memory inverted word index per field with prefix matching.
-//! - [`parse_query`]: `from:` `to:` `subject:` `has:attachment` `is:unread` `is:read`
-//!   `after:` `before:` plus free text and `"quoted phrases"`.
+//! - [`parse_query`] / [`parse_query_at`]: free text, `"quoted phrases"`, `-` to leave out,
+//!   `from:` `to:` `cc:` `subject:` `body:` `filename:` `has:attachment` `is:unread` `is:read`
+//!   `is:starred` `after:` `before:` (dates or days in words) `newer_than:` `older_than:`.
 //!
 //! Encrypted messages: only their outer headers are indexed. Decrypted body text and the names
 //! of attachments inside the encryption are never accepted (design §2, EFAIL & at-rest hygiene).
@@ -17,7 +18,7 @@ mod query;
 mod tokenizer;
 
 pub use index::{IndexDocument, SearchIndex};
-pub use query::{Query, Term, parse_query};
+pub use query::{MAX_QUERY_CHARS, MAX_TERMS, Query, Term, parse_query, parse_query_at};
 pub use tokenizer::{normalize, tokenize};
 
 /// A searchable field.

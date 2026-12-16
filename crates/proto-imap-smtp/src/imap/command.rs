@@ -337,30 +337,14 @@ impl Encoder {
     /// `UID SEARCH [CHARSET UTF-8] keys` (all criteria ANDed).
     pub fn uid_search(&mut self, criteria: &[SearchCriterion]) -> Encoded {
         let mut b = self.begin("UID SEARCH");
-        let needs_utf8 = criteria.iter().any(|c| match c {
-            SearchCriterion::Text(s) | SearchCriterion::From(s) | SearchCriterion::To(s) | SearchCriterion::Subject(s) => {
-                !s.is_ascii()
-            }
-            _ => false,
-        });
-        if needs_utf8 {
+        if criteria.iter().any(needs_utf8) {
             b.atom("CHARSET UTF-8");
         }
         if criteria.is_empty() {
             b.atom("ALL");
         }
         for c in criteria {
-            match c {
-                SearchCriterion::Text(s) => b.atom("TEXT").astring(s.as_bytes()),
-                SearchCriterion::From(s) => b.atom("FROM").astring(s.as_bytes()),
-                SearchCriterion::To(s) => b.atom("TO").astring(s.as_bytes()),
-                SearchCriterion::Subject(s) => b.atom("SUBJECT").astring(s.as_bytes()),
-                // No standard key; a mixed multipart is the usual sign of an attachment.
-                SearchCriterion::HasAttachment => b.atom("HEADER Content-Type \"multipart/mixed\""),
-                SearchCriterion::Unread => b.atom("UNSEEN"),
-                SearchCriterion::After(t) => b.atom("SINCE").atom(&search_date(*t)),
-                SearchCriterion::Before(t) => b.atom("BEFORE").atom(&search_date(*t)),
-            };
+            search_key(&mut b, c);
         }
         b.finish()
     }
@@ -389,6 +373,36 @@ pub fn keyword_to_flag(k: &Keyword) -> String {
         "$deleted" => "\\Deleted".to_owned(),
         other => other.to_owned(),
     }
+}
+
+/// Whether a criterion carries non-ASCII text (`CHARSET UTF-8` needed).
+fn needs_utf8(c: &SearchCriterion) -> bool {
+    match c {
+        SearchCriterion::Text(s) | SearchCriterion::From(s) | SearchCriterion::To(s) | SearchCriterion::Subject(s) => !s.is_ascii(),
+        SearchCriterion::Not(inner) => needs_utf8(inner),
+        _ => false,
+    }
+}
+
+/// One `SEARCH` key (RFC 3501 §6.4.4).
+fn search_key(b: &mut Builder, c: &SearchCriterion) {
+    match c {
+        SearchCriterion::Text(s) => b.atom("TEXT").astring(s.as_bytes()),
+        SearchCriterion::From(s) => b.atom("FROM").astring(s.as_bytes()),
+        SearchCriterion::To(s) => b.atom("TO").astring(s.as_bytes()),
+        SearchCriterion::Subject(s) => b.atom("SUBJECT").astring(s.as_bytes()),
+        // No standard key; a mixed multipart is the usual sign of an attachment.
+        SearchCriterion::HasAttachment => b.atom("HEADER Content-Type \"multipart/mixed\""),
+        SearchCriterion::Unread => b.atom("UNSEEN"),
+        SearchCriterion::Flagged => b.atom("FLAGGED"),
+        SearchCriterion::After(t) => b.atom("SINCE").atom(&search_date(*t)),
+        SearchCriterion::Before(t) => b.atom("BEFORE").atom(&search_date(*t)),
+        SearchCriterion::Not(inner) => {
+            b.atom("NOT");
+            search_key(b, inner);
+            b
+        }
+    };
 }
 
 /// The keyword for an IMAP flag (`\Recent` and unknown system flags are dropped).
@@ -464,6 +478,11 @@ mod tests {
         assert_eq!(wire(&e), "V2 APPEND Drafts (\\Draft) {16+}\r\nSubject: x\r\n\r\nhi\r\n");
         let after = UtcTimestamp::parse_rfc3339("2026-11-01T00:00:00Z").unwrap();
         assert_eq!(wire(&enc.uid_search(&[SearchCriterion::After(after)])), "V3 UID SEARCH SINCE 1-Nov-2026\r\n");
+        let not = SearchCriterion::Not(Box::new(SearchCriterion::From("quảng cáo".into())));
+        assert_eq!(
+            wire(&enc.uid_search(&[not, SearchCriterion::Flagged, SearchCriterion::Not(Box::new(SearchCriterion::Unread))])),
+            format!("V4 UID SEARCH CHARSET UTF-8 NOT FROM {{{}+}}\r\nquảng cáo FLAGGED NOT UNSEEN\r\n", "quảng cáo".len())
+        );
     }
 
     #[test]

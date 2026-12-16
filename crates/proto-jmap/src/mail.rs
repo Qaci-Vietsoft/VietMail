@@ -167,20 +167,24 @@ pub fn parse_changes(args: &Map<String, Value>) -> Result<Changes, ErrorCode> {
 
 /// An `Email/query` filter: the criteria ANDed, within a mailbox and/or after a date.
 #[must_use]
+/// One `FilterCondition` (or a `NOT` operator around one).
+fn filter_condition(c: &SearchCriterion) -> Value {
+    match c {
+        SearchCriterion::Text(s) => json!({ "text": s }),
+        SearchCriterion::From(s) => json!({ "from": s }),
+        SearchCriterion::To(s) => json!({ "to": s }),
+        SearchCriterion::Subject(s) => json!({ "subject": s }),
+        SearchCriterion::HasAttachment => json!({ "hasAttachment": true }),
+        SearchCriterion::Unread => json!({ "notKeyword": "$seen" }),
+        SearchCriterion::Flagged => json!({ "hasKeyword": "$flagged" }),
+        SearchCriterion::After(t) => json!({ "after": t.to_rfc3339() }),
+        SearchCriterion::Before(t) => json!({ "before": t.to_rfc3339() }),
+        SearchCriterion::Not(inner) => json!({ "operator": "NOT", "conditions": [filter_condition(inner)] }),
+    }
+}
+
 pub fn search_filter(criteria: &[SearchCriterion], in_mailbox: Option<&str>, after: Option<UtcTimestamp>) -> Value {
-    let mut conds: Vec<Value> = criteria
-        .iter()
-        .map(|c| match c {
-            SearchCriterion::Text(s) => json!({ "text": s }),
-            SearchCriterion::From(s) => json!({ "from": s }),
-            SearchCriterion::To(s) => json!({ "to": s }),
-            SearchCriterion::Subject(s) => json!({ "subject": s }),
-            SearchCriterion::HasAttachment => json!({ "hasAttachment": true }),
-            SearchCriterion::Unread => json!({ "notKeyword": "$seen" }),
-            SearchCriterion::After(t) => json!({ "after": t.to_rfc3339() }),
-            SearchCriterion::Before(t) => json!({ "before": t.to_rfc3339() }),
-        })
-        .collect();
+    let mut conds: Vec<Value> = criteria.iter().map(filter_condition).collect();
     if let Some(m) = in_mailbox.filter(|m| is_valid_id(m)) {
         conds.push(json!({ "inMailbox": m }));
     }
@@ -667,6 +671,13 @@ mod tests {
             json!({"operator": "AND", "conditions": [{"from": "ketoan"}, {"notKeyword": "$seen"}, {"after": "2025-01-01T00:00:00Z"}]})
         );
         assert_eq!(search_filter(&[SearchCriterion::HasAttachment], None, None), json!({"hasAttachment": true}));
+        assert_eq!(
+            search_filter(&[SearchCriterion::Not(Box::new(SearchCriterion::Text("quảng cáo".into()))), SearchCriterion::Flagged], None, None),
+            json!({"operator": "AND", "conditions": [
+                {"operator": "NOT", "conditions": [{"text": "quảng cáo"}]},
+                {"hasKeyword": "$flagged"}
+            ]})
+        );
         let q = email_query("a1", json!({}), 50, 25);
         assert_eq!(q["position"], 50);
         assert_eq!(q["limit"], 25);

@@ -1,6 +1,7 @@
 //! The inverted word index.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use vietmail_core_types::{EmailAddress, MailboxId, MessageId, UtcTimestamp};
 
@@ -11,6 +12,15 @@ use crate::{Field, tokenize};
 const MAX_INDEXED_BODY_BYTES: usize = 1024 * 1024;
 /// Attachment text beyond this many bytes per message is not indexed.
 const MAX_INDEXED_ATTACHMENT_TEXT_BYTES: usize = 2 * 1024 * 1024;
+/// Most pairs of neighbouring words kept per message for phrase search; past it a phrase is
+/// looked for in the text indexed so far (subject and addresses first, then the body).
+const MAX_PAIRS: usize = 50_000;
+/// A phrase whose last (prefix) word stands for more index words than this only needs its
+/// last word somewhere, not right after the one before it.
+const MAX_PREFIX_EXPANSIONS: usize = 512;
+/// Every field bit.
+const ALL_FIELDS: [Field; 7] =
+    [Field::Subject, Field::From, Field::To, Field::Cc, Field::Body, Field::Attachment, Field::AttachmentText];
 
 /// What the index learns about one message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +40,8 @@ pub struct IndexDocument {
     pub has_attachment: bool,
     pub received_at: UtcTimestamp,
     pub unread: bool,
+    /// Starred / flagged.
+    pub flagged: bool,
     /// S/MIME or OpenPGP encrypted: body and attachment names are never indexed.
     pub encrypted: bool,
 }
@@ -39,9 +51,12 @@ struct DocMeta {
     mailboxes: Vec<MailboxId>,
     received_at: UtcTimestamp,
     unread: bool,
+    flagged: bool,
     has_attachment: bool,
     /// Indexed words, to remove the postings on update.
     words: Vec<String>,
+    /// Hashes of neighbouring word pairs by field ([`pair_key`]), sorted, for phrases.
+    pairs: Box<[u64]>,
 }
 
 /// An in-memory inverted index: word → message → fields containing it.
@@ -74,8 +89,17 @@ impl SearchIndex {
     pub fn upsert(&mut self, doc: &IndexDocument) {
         self.remove(doc.id);
         let mut fields: HashMap<String, u8> = HashMap::new();
+        let mut pairs: Vec<u64> = Vec::new();
         let mut add = |text: &str, field: Field| {
-            for word in tokenize(text) {
+            let words = tokenize(text);
+            for pair in words.windows(2) {
+                if let [a, b] = pair
+                    && pairs.len() < MAX_PAIRS
+                {
+                    pairs.push(pair_key(field, a, b));
+                }
+            }
+            for word in words {
                 *fields.entry(word).or_default() |= field.bit();
             }
         };
@@ -100,6 +124,8 @@ impl SearchIndex {
                 left -= part.len();
             }
         }
+        pairs.sort_unstable();
+        pairs.dedup();
         for (word, mask) in &fields {
             self.postings.entry(word.clone()).or_default().insert(doc.id, *mask);
         }
@@ -109,8 +135,10 @@ impl SearchIndex {
                 mailboxes: doc.mailboxes.clone(),
                 received_at: doc.received_at,
                 unread: doc.unread,
+                flagged: doc.flagged,
                 has_attachment: doc.has_attachment,
                 words: fields.into_keys().collect(),
+                pairs: pairs.into_boxed_slice(),
             },
         );
     }
@@ -146,20 +174,15 @@ impl SearchIndex {
     /// mailbox (`None`: the whole account).
     #[must_use]
     pub fn search(&self, query: &Query, mailbox: Option<MailboxId>) -> Vec<MessageId> {
+        // The messages each word term matches (negated or not), worked out once.
+        let hits: Vec<Option<HashSet<MessageId>>> = query.terms.iter().map(|t| self.word_hits(t)).collect();
+        // Positive word terms narrow the messages looked at.
         let mut candidates: Option<HashSet<MessageId>> = None;
-        for term in &query.terms {
-            let (words, mask) = match term {
-                Term::Text(words) => (words, u8::MAX),
-                Term::In(field, words) => (words, field.bit()),
-                _ => continue,
-            };
-            for word in words {
-                let hits = self.prefix_hits(word, mask);
-                candidates = Some(match candidates {
-                    None => hits,
-                    Some(c) => c.intersection(&hits).copied().collect(),
-                });
-            }
+        for set in query.terms.iter().zip(&hits).filter_map(|(t, h)| h.as_ref().filter(|_| !matches!(t, Term::Not(_)))) {
+            candidates = Some(match candidates {
+                None => set.clone(),
+                Some(c) => c.intersection(set).copied().collect(),
+            });
         }
         let pool: Box<dyn Iterator<Item = MessageId>> = match candidates {
             Some(c) => Box::new(c.into_iter()),
@@ -168,11 +191,62 @@ impl SearchIndex {
         let mut found: Vec<(UtcTimestamp, MessageId)> = pool
             .filter_map(|id| self.docs.get(&id).map(|m| (id, m)))
             .filter(|(_, m)| mailbox.is_none_or(|mb| m.mailboxes.contains(&mb)))
-            .filter(|(_, m)| query.terms.iter().all(|t| flag_matches(t, m)))
+            .filter(|(id, m)| query.terms.iter().zip(&hits).all(|(t, h)| term_matches(t, h.as_ref(), *id, m)))
             .map(|(id, m)| (m.received_at, id))
             .collect();
         found.sort_unstable_by(|a, b| b.cmp(a));
         found.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// The messages a word or phrase term (or its negation's inner term) matches; `None` for
+    /// flags and dates.
+    fn word_hits(&self, term: &Term) -> Option<HashSet<MessageId>> {
+        match term {
+            Term::Not(inner) => self.word_hits(inner),
+            Term::Text(words) => Some(self.all_words(words, u8::MAX)),
+            Term::In(field, words) => Some(self.all_words(words, field.bit())),
+            Term::Phrase(field, words) => Some(self.phrase_hits(words, field.map_or(u8::MAX, Field::bit))),
+            _ => None,
+        }
+    }
+
+    /// Messages where every word prefix-matches a word in one of the `mask` fields.
+    fn all_words(&self, words: &[String], mask: u8) -> HashSet<MessageId> {
+        let mut out: Option<HashSet<MessageId>> = None;
+        for word in words {
+            let hits = self.prefix_hits(word, mask);
+            out = Some(match out {
+                None => hits,
+                Some(c) => c.intersection(&hits).copied().collect(),
+            });
+        }
+        out.unwrap_or_default()
+    }
+
+    /// Messages where `words` stand one after another in one of the `mask` fields: every word
+    /// but the last whole, the last as a prefix.
+    fn phrase_hits(&self, words: &[String], mask: u8) -> HashSet<MessageId> {
+        let Some((last, init)) = words.split_last() else { return HashSet::new() };
+        let Some(before_last) = init.last() else { return self.prefix_hits(last, mask) };
+        let mut found = self.prefix_hits(last, mask);
+        for word in init {
+            let exact: HashSet<MessageId> = self
+                .postings
+                .get(word)
+                .map(|p| p.iter().filter(|(_, m)| **m & mask != 0).map(|(id, _)| *id).collect())
+                .unwrap_or_default();
+            found.retain(|id| exact.contains(id));
+        }
+        let expansions: Vec<&String> =
+            self.postings.range(last.clone()..).take_while(|(w, _)| w.starts_with(last.as_str())).map(|(w, _)| w).take(MAX_PREFIX_EXPANSIONS + 1).collect();
+        let fields: Vec<Field> = ALL_FIELDS.into_iter().filter(|f| f.bit() & mask != 0).collect();
+        found.retain(|id| {
+            let Some(meta) = self.docs.get(id) else { return false };
+            let has = |a: &str, b: &str| fields.iter().any(|f| meta.pairs.binary_search(&pair_key(*f, a, b)).is_ok());
+            init.windows(2).all(|p| matches!(p, [a, b] if has(a, b)))
+                && (expansions.len() > MAX_PREFIX_EXPANSIONS || expansions.iter().any(|e| has(before_last, e)))
+        });
+        found
     }
 
     /// Messages with a word starting with `prefix` in one of the `mask` fields.
@@ -185,14 +259,24 @@ impl SearchIndex {
     }
 }
 
-fn flag_matches(term: &Term, m: &DocMeta) -> bool {
+/// Two neighbouring words of a field, hashed.
+fn pair_key(field: Field, a: &str, b: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    (field.bit(), a, b).hash(&mut h);
+    h.finish()
+}
+
+/// Whether message `id` matches `term`; `hits` is what [`SearchIndex::word_hits`] found for it.
+fn term_matches(term: &Term, hits: Option<&HashSet<MessageId>>, id: MessageId, m: &DocMeta) -> bool {
     match term {
+        Term::Not(inner) => !term_matches(inner, hits, id, m),
+        Term::Text(_) | Term::In(..) | Term::Phrase(..) => hits.is_some_and(|h| h.contains(&id)),
         Term::HasAttachment => m.has_attachment,
         Term::Unread => m.unread,
         Term::Read => !m.unread,
+        Term::Starred => m.flagged,
         Term::After(t) => m.received_at >= *t,
         Term::Before(t) => m.received_at < *t,
-        Term::Text(_) | Term::In(..) => true,
     }
 }
 
@@ -227,6 +311,7 @@ mod tests {
             has_attachment: false,
             received_at: UtcTimestamp::from_millis(0),
             unread: false,
+            flagged: false,
             encrypted: false,
         }
     }
@@ -333,13 +418,57 @@ mod tests {
         assert_eq!(ix.search(&parse_query("hop", 0), None), vec![new.id, old.id]);
     }
 
+    #[test]
+    fn a_minus_leaves_out_what_it_matches() {
+        let mut ix = SearchIndex::new();
+        let invoice = doc("Hóa đơn tháng 12", "shop@x.example", "Quảng cáo khuyến mãi");
+        let mut report = doc("Hóa đơn điện", "evn@x.example", "Kỳ thanh toán");
+        report.has_attachment = true;
+        report.flagged = true;
+        ix.upsert(&invoice);
+        ix.upsert(&report);
+        let find = |q: &str| ix.search(&parse_query(q, 0), None);
+        assert_eq!(find("hoa don -quang"), vec![report.id]);
+        assert_eq!(find("hoa don -from:shop"), vec![report.id]);
+        assert_eq!(find("-has:attachment"), vec![invoice.id]);
+        assert_eq!(find("-is:starred"), vec![invoice.id]);
+        assert_eq!(find("is:starred"), vec![report.id]);
+        assert_eq!(find("hoa -\"quang cao\""), vec![report.id]);
+        // Only negations: everything else.
+        assert_eq!(find("-evn"), vec![invoice.id]);
+        assert!(find("-hoa").is_empty());
+    }
+
+    #[test]
+    fn a_phrase_needs_its_words_one_after_another() {
+        let mut ix = SearchIndex::new();
+        let report = doc("Báo cáo tháng 11", "a@x.example", "");
+        let reversed = doc("Cáo báo", "b@x.example", "báo động, cáo phó");
+        let apart = doc("Thư", "c@x.example", "báo cho biết cáo trạng");
+        for d in [&report, &reversed, &apart] {
+            ix.upsert(d);
+        }
+        let find = |q: &str| ix.search(&parse_query(q, 0), None);
+        assert_eq!(find("\"bao cao\""), vec![report.id]);
+        assert_eq!(find("\"Báo cáo th\""), vec![report.id], "the last word is a prefix");
+        assert_eq!(find("subject:\"bao cao\""), vec![report.id]);
+        assert!(find("body:\"bao cao\"").is_empty());
+        let mut all = find("bao cao");
+        all.sort_unstable();
+        let mut expected = vec![report.id, reversed.id, apart.id];
+        expected.sort_unstable();
+        assert_eq!(all, expected, "unquoted words are found anywhere");
+        // The pair must be in one field: subject "... 11" then sender "a" is not a phrase.
+        assert!(find("\"11 a\"").is_empty());
+    }
+
     proptest! {
         #[test]
         fn every_indexed_subject_finds_itself(subject in "\\PC{1,40}") {
             let mut ix = SearchIndex::new();
             let d = doc(&subject, "a@x.example", "");
             ix.upsert(&d);
-            let q = parse_query(&subject.replace(['"', ':'], " "), 0);
+            let q = parse_query(&subject.replace(['"', ':', '-'], " "), 0);
             if !q.terms.is_empty() {
                 prop_assert_eq!(ix.search(&q, None), vec![d.id]);
             }

@@ -8,7 +8,7 @@ use vietmail_core_types::{AccountId, ErrorCode, Keyword, MailboxId, MessageId, S
 use vietmail_link::ContentKind;
 use vietmail_mime_codec::{AttachmentPart, ParseLimits, ParsedMessage};
 use vietmail_ports::{BlobRef, MessageRecord, Page, RemoteMessage, SearchCriterion, ServerSearch, StoreMutation, TextSource};
-use vietmail_search_index::{Field, IndexDocument, Query, SearchIndex, Term, parse_query};
+use vietmail_search_index::{Field, IndexDocument, Query, SearchIndex, Term, parse_query_at};
 
 use crate::api::{CommandResult, QueryResult};
 use crate::core::{Core, lock};
@@ -52,6 +52,11 @@ pub(crate) fn text_source(name: &str, data: &[u8]) -> Option<TextSource> {
 }
 
 impl Core {
+    /// A search as the user typed it, made now (for `after:today` and the like).
+    pub(crate) fn parse(&self, input: &str) -> Query {
+        parse_query_at(input, self.config.utc_offset_minutes, self.now())
+    }
+
     /// The text of the readable attachments of a clear message body. A file that is damaged,
     /// password-protected, too big or too slow to read is left out.
     fn attachment_texts(&self, body: &BlobRef, parts: &[AttachmentPart]) -> AttachmentTexts {
@@ -86,7 +91,7 @@ impl Core {
 
     /// The attachments of a message whose name or text holds every word of `input`.
     pub(crate) fn query_attachment_matches(&self, account: AccountId, message: MessageId, input: &str) -> Result<QueryResult, ErrorCode> {
-        let query = parse_query(input, self.config.utc_offset_minutes);
+        let query = self.parse(input);
         let m = self.message(account, message)?;
         let mut names = Vec::new();
         if let (Some(parsed), Some(body)) = (self.clear_body(account, &m), &m.body) {
@@ -117,6 +122,7 @@ impl Core {
             attachment_names = parsed.attachments.into_iter().filter(|a| !a.inline).filter_map(|a| a.filename).collect();
         }
         let unread = Keyword::new(Keyword::SEEN).is_ok_and(|seen| !m.keywords.contains(&seen));
+        let flagged = Keyword::new(Keyword::FLAGGED).is_ok_and(|flag| m.keywords.contains(&flag));
         IndexDocument {
             id: m.id,
             mailboxes: m.mailboxes.iter().copied().collect(),
@@ -130,6 +136,7 @@ impl Core {
             has_attachment: m.has_attachment,
             received_at: m.received_at,
             unread,
+            flagged,
             encrypted: m.encrypted,
         }
     }
@@ -204,7 +211,7 @@ impl Core {
     }
 
     pub(crate) fn query_search(&self, account: AccountId, input: &str, mailbox: Option<MailboxId>) -> Result<QueryResult, ErrorCode> {
-        let query = parse_query(input, self.config.utc_offset_minutes);
+        let query = self.parse(input);
         let mut messages = Vec::new();
         for id in self.local_search(account, &query, mailbox)? {
             if let Some(m) = self.blocking(|| self.store.message(account, id))? {
@@ -224,7 +231,7 @@ impl Core {
         mailbox: Option<MailboxId>,
         page: Page,
     ) -> Result<QueryResult, ErrorCode> {
-        let query = parse_query(input, self.config.utc_offset_minutes);
+        let query = self.parse(input);
         let local: HashSet<MessageId> = self.local_search(account, &query, mailbox)?.into_iter().collect();
         let server_mailbox = match mailbox {
             Some(id) => self.mailbox(account, id)?.server,
@@ -282,30 +289,55 @@ pub(crate) fn body_text(parsed: &ParsedMessage) -> Option<String> {
     parsed.text_body.clone().or_else(|| parsed.html_body.as_deref().map(vietmail_html_blocks::extract_plain_text))
 }
 
-/// Server criteria for a parsed query (read-state filters the server cannot express are left
-/// to the local result).
-fn criteria(query: &Query) -> Vec<SearchCriterion> {
-    query
-        .terms
-        .iter()
-        .filter_map(|t| match t {
-            Term::Text(words) => Some(SearchCriterion::Text(words.join(" "))),
-            Term::In(Field::Subject, words) => Some(SearchCriterion::Subject(words.join(" "))),
-            Term::In(Field::From, words) => Some(SearchCriterion::From(words.join(" "))),
-            Term::In(Field::To, words) => Some(SearchCriterion::To(words.join(" "))),
-            Term::In(_, words) => Some(SearchCriterion::Text(words.join(" "))),
-            Term::HasAttachment => Some(SearchCriterion::HasAttachment),
-            Term::Unread => Some(SearchCriterion::Unread),
-            Term::Read => None,
-            Term::After(t) => Some(SearchCriterion::After(*t)),
-            Term::Before(t) => Some(SearchCriterion::Before(*t)),
-        })
-        .collect()
+/// Server criteria for a parsed query. Text goes as the user typed it (accents kept), so a
+/// server that does not fold accents still finds what was typed with them.
+pub(crate) fn criteria(query: &Query) -> Vec<SearchCriterion> {
+    query.terms_with_raw().filter_map(|(t, raw)| criterion(t, raw)).collect()
+}
+
+fn criterion(term: &Term, raw: &str) -> Option<SearchCriterion> {
+    let text = |field: Option<Field>| {
+        let s = raw.to_owned();
+        match field {
+            Some(Field::Subject) => SearchCriterion::Subject(s),
+            Some(Field::From) => SearchCriterion::From(s),
+            Some(Field::To) => SearchCriterion::To(s),
+            // No narrower key on every server: the whole text (more hits, never fewer).
+            _ => SearchCriterion::Text(s),
+        }
+    };
+    Some(match term {
+        Term::Text(_) => text(None),
+        Term::In(field, _) | Term::Phrase(Some(field), _) => text(Some(*field)),
+        Term::Phrase(None, _) => text(None),
+        Term::HasAttachment => SearchCriterion::HasAttachment,
+        Term::Unread => SearchCriterion::Unread,
+        Term::Read => SearchCriterion::Not(Box::new(SearchCriterion::Unread)),
+        Term::Starred => SearchCriterion::Flagged,
+        Term::After(t) => SearchCriterion::After(*t),
+        Term::Before(t) => SearchCriterion::Before(*t),
+        // A negated wider criterion (`-cc:x` sent as `NOT TEXT x`) finds fewer, never wrong ones.
+        Term::Not(inner) => SearchCriterion::Not(Box::new(criterion(inner, raw)?)),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_criteria_keep_accents_and_negations() {
+        let q = vietmail_search_index::parse_query(r#"Hợp from:Lan subject:"Báo cáo" -quảng is:read is:starred has:attachment"#, 0);
+        assert_eq!(criteria(&q), vec![
+            SearchCriterion::Text("Hợp".into()),
+            SearchCriterion::From("Lan".into()),
+            SearchCriterion::Subject("Báo cáo".into()),
+            SearchCriterion::Not(Box::new(SearchCriterion::Text("quảng".into()))),
+            SearchCriterion::Not(Box::new(SearchCriterion::Unread)),
+            SearchCriterion::Flagged,
+            SearchCriterion::HasAttachment,
+        ]);
+    }
 
     #[test]
     fn only_files_whose_bytes_match_their_name_are_read() {

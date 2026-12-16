@@ -2635,6 +2635,11 @@ impl DesktopApp {
                         (AuthMethod::Password, ErrorCode::AuthRequired { .. }) if f.gmail_password() => {
                             "Google từ chối đăng nhập. Kiểm tra địa chỉ Gmail và dùng mật khẩu ứng dụng mới do Google tạo.".to_owned()
                         }
+                        (AuthMethod::Password, ErrorCode::AuthRequired { .. } | ErrorCode::SmtpAuthDisabledByTenant)
+                            if f.outlook() =>
+                        {
+                            crate::account_form::OUTLOOK_PASSWORD_NOTE.to_owned()
+                        }
                         (AuthMethod::Password, ErrorCode::NetworkUnavailable) if f.gmail_password() => {
                             "Không kết nối được với Gmail. Kiểm tra kết nối mạng rồi thử lại.".to_owned()
                         }

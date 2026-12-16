@@ -89,6 +89,17 @@ impl Preset {
     }
 }
 
+/// Outlook with a password: what works today, said plainly (no Microsoft app is registered yet).
+pub const OUTLOOK_PASSWORD_NOTE: &str = "Outlook.com, Hotmail và phần lớn tài khoản Microsoft 365 không còn cho ứng dụng \
+     thư đăng nhập bằng mật khẩu, nên bản VietMail này chưa kết nối được. Tài khoản cơ quan đã được quản trị viên CNTT \
+     bật IMAP và SMTP AUTH thì vẫn dùng mật khẩu được.";
+
+/// Outlook with OAuth: the Client ID is for IT administrators; everyone else is told why it is
+/// not there yet instead of being left with an empty field.
+pub const OUTLOOK_OAUTH_NOTE: &str = "Đăng nhập Microsoft cần Client ID của ứng dụng do quản trị viên CNTT đăng ký trên \
+     Microsoft Entra. Nếu bạn không có, bản VietMail này chưa đăng nhập Outlook được: VietMail sẽ có sẵn đăng nhập \
+     Microsoft trong bản sau.";
+
 /// What the dialog asks the window to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FormAction {
@@ -255,6 +266,11 @@ impl AccountForm {
 
     pub(crate) fn gmail_password(&self) -> bool {
         self.preset == Preset::Gmail && self.method == AuthMethod::Password
+    }
+
+    /// Outlook.com / Microsoft 365 is picked: this build has no Microsoft app registered.
+    pub(crate) fn outlook(&self) -> bool {
+        self.preset == Preset::Outlook
     }
 
     pub fn set_method(&mut self, method: AuthMethod) {
@@ -590,9 +606,8 @@ impl AccountForm {
             }
         });
         let note = match (self.method, self.preset) {
-            (AuthMethod::Password, Preset::Outlook) => Some(
-                "Outlook.com / Microsoft 365 thường đã tắt đăng nhập bằng mật khẩu: chọn \"OAuth 2.0 (PKCE)\" ở trên.",
-            ),
+            (AuthMethod::Password, Preset::Outlook) => Some(OUTLOOK_PASSWORD_NOTE),
+            (AuthMethod::OAuth, Preset::Outlook) => Some(OUTLOOK_OAUTH_NOTE),
             (AuthMethod::OAuth, Preset::Imap | Preset::Stalwart) => {
                 Some("Nhập địa chỉ cấp quyền, lấy token và phạm vi do quản trị máy chủ thư cung cấp.")
             }
@@ -749,6 +764,17 @@ mod tests {
         assert!(form.request().err().unwrap().contains("mật khẩu"), "OAuth fields do not stand in for a password");
         form.password = Zeroizing::new("abcd efgh ijkl mnop".into());
         assert!(matches!(form.request(), Ok(NewRequest::Password(_))));
+    }
+
+    #[test]
+    fn outlook_is_recognised_whatever_the_sign_in_method() {
+        let mut form = AccountForm::new(false);
+        assert!(!form.outlook());
+        form.set_preset(Preset::Outlook);
+        assert!(form.outlook());
+        form.set_method(AuthMethod::OAuth);
+        assert!(form.outlook());
+        assert!(OUTLOOK_OAUTH_NOTE.contains("quản trị viên"));
     }
 
     #[test]

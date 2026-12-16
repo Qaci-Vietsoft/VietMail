@@ -250,6 +250,27 @@ struct UndoTarget {
     draft: DraftId,
 }
 
+/// Messages waiting for "Tạm ẩn › Chọn ngày giờ…".
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SnoozePick {
+    account: AccountId,
+    messages: Vec<MessageId>,
+    picker: crate::compose::Picker,
+    error: Option<&'static str>,
+}
+
+/// The toast for snoozed messages back in Hộp thư đến (`None`: subject not on screen).
+fn woke_up_text(subjects: &[Option<String>]) -> Option<String> {
+    match subjects {
+        [] => None,
+        [Some(subject)] if !subject.trim().is_empty() => {
+            Some(format!("Thư \u{201c}{}\u{201d} đã quay lại Hộp thư đến.", subject.trim()))
+        }
+        [_] => Some("Một thư tạm ẩn đã quay lại Hộp thư đến.".to_owned()),
+        many => Some(format!("{} thư tạm ẩn đã quay lại Hộp thư đến.", many.len())),
+    }
+}
+
 /// What the multi-select bar asks for: a row action, "Di chuyển" or "Gắn nhãn".
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum BulkChoice {
@@ -1009,6 +1030,10 @@ pub struct DesktopApp {
     pending_link: Option<(String, reading::LinkRisk)>,
     /// Messages waiting for the "Xóa vĩnh viễn?" confirmation.
     pending_purge: Option<(AccountId, Vec<MessageId>)>,
+    /// "Tạm ẩn › Chọn ngày giờ…" waiting for a time.
+    snooze_pick: Option<SnoozePick>,
+    /// Subjects of snoozed messages that came back since the last frame, toasted together.
+    woke_up: Vec<Option<String>>,
     toasts: Vec<Toast>,
     /// Per-account sync state observed from reliable engine signals.
     sync_states: HashMap<AccountId, AccountSyncState>,
@@ -1145,6 +1170,8 @@ impl DesktopApp {
             server_search_request: 0,
             pending_link: None,
             pending_purge: None,
+            snooze_pick: None,
+            woke_up: Vec::new(),
             toasts: Vec::new(),
             sync_states: HashMap::new(),
             sync_requests: 0,
@@ -1822,6 +1849,9 @@ impl DesktopApp {
                 },
             }
         }
+        if let Some(text) = woke_up_text(&std::mem::take(&mut self.woke_up)) {
+            self.toast(text, false);
+        }
         let now = Instant::now();
         self.tick_autosave(ctx, now);
         self.expire_toasts(now);
@@ -1900,6 +1930,16 @@ impl DesktopApp {
             DomainEvent::OutboxNeedsReview { account, item } => {
                 let subject = self.outbox_tracker.subject(*item).map(str::to_owned);
                 self.uncertain_sends.note_needs_review(*account, *item, subject);
+            }
+            DomainEvent::SnoozeWokeUp { message, .. } => {
+                let subject = self
+                    .snoozed
+                    .iter()
+                    .find(|v| v.message.id == *message)
+                    .map(|v| &v.message)
+                    .or_else(|| self.records.get(message))
+                    .map(|r| r.subject.clone());
+                self.woke_up.push(subject);
             }
             _ => {}
         }
@@ -3262,12 +3302,7 @@ impl DesktopApp {
                     self.changed("", Some(message), Command::DeclineReadReceipt { account, message });
                 }
             }
-            ReadIntent::Snooze { choice } => {
-                let wake_at = choice.wake_at(self.clock.now_utc());
-                self.remove_from_reader(message);
-                let toast = format!("Đã tạm ẩn đến {}.", texts::date_time(wake_at));
-                self.changed(&toast, None, Command::Snooze { account, message, wake_at });
-            }
+            ReadIntent::Snooze { choice } => self.snooze_messages(account, vec![message], choice),
         }
     }
 
@@ -4713,9 +4748,10 @@ impl DesktopApp {
                             clear = true;
                         }
                         let snooze = widgets::icon_button(ui, Icon::Clock, "Tạm ẩn", 28.0);
-                        egui::Popup::menu(&snooze).width(190.0).show(|ui| {
-                            for choice in reading::SnoozeChoice::ALL {
-                                if ui.button(choice.label()).clicked() {
+                        egui::Popup::menu(&snooze).width(240.0).show(|ui| {
+                            let now = self.clock.now_utc();
+                            for choice in reading::SnoozeChoice::offered(now) {
+                                if ui.button(choice.menu_text(now)).clicked() {
                                     action = Some(BulkChoice::Row(widgets::RowAction::Snooze(choice)));
                                 }
                             }
@@ -5635,9 +5671,15 @@ impl DesktopApp {
         }
     }
 
-    /// Snoozes `ids` until `choice.wake_at(now)` with one combined toast.
+    /// Snoozes `ids` until `choice.wake_at(now)` with one combined toast; "Chọn ngày giờ…"
+    /// first asks for the time.
     fn snooze_messages(&mut self, account: AccountId, ids: Vec<MessageId>, choice: reading::SnoozeChoice) {
         if ids.is_empty() {
+            return;
+        }
+        if choice == reading::SnoozeChoice::Custom {
+            let picker = crate::compose::Picker::starting(self.clock.now_utc());
+            self.snooze_pick = Some(SnoozePick { account, messages: ids, picker, error: None });
             return;
         }
         let n = ids.len();
@@ -5719,6 +5761,45 @@ impl DesktopApp {
                 self.toast(if n == 1 { "Đã xóa vĩnh viễn thư.".to_owned() } else { format!("Đã xóa vĩnh viễn {n} thư.") }, false);
             }
             Some(false) => self.pending_purge = None,
+            None => {}
+        }
+    }
+
+    /// "Tạm ẩn › Chọn ngày giờ…": the send-later calendar, confirmed with "Tạm ẩn".
+    fn snooze_pick_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut pick) = self.snooze_pick.take() else { return };
+        let now = self.clock.now_utc();
+        let mut open = true;
+        let mut chosen = None;
+        let mut cancel = false;
+        egui::Window::new("Tạm ẩn đến…")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .constrain_to(ctx.content_rect().shrink(8.0))
+            .show(ctx, |ui| {
+                if let Some(confirm) = crate::compose::calendar(ui, &mut pick.picker, now, "Tạm ẩn") {
+                    let picker = pick.picker;
+                    let at = crate::send_later::at_local(picker.year, picker.month, picker.day, picker.hour, picker.minute);
+                    pick.error = at.and_then(|at| crate::send_later::validate_pick(at, now));
+                    if confirm && pick.error.is_none() {
+                        chosen = at;
+                    }
+                }
+                if let Some(err) = pick.error {
+                    ui.label(RichText::new(err).color(Palette::get(ui).danger).small());
+                }
+                if widgets::button(ui, Kind::Secondary, None, "Hủy", 30.0).clicked() {
+                    cancel = true;
+                }
+            });
+        match chosen {
+            Some(at) => {
+                let SnoozePick { account, messages, .. } = pick;
+                self.selected_rows.clear();
+                self.snooze_messages(account, messages, reading::SnoozeChoice::At(at));
+            }
+            None if open && !cancel => self.snooze_pick = Some(pick),
             None => {}
         }
     }
@@ -6335,6 +6416,7 @@ impl DesktopApp {
         self.folder_window(&ctx);
         self.link_dialog(&ctx);
         self.purge_dialog(&ctx);
+        self.snooze_pick_dialog(&ctx);
         self.show_speech(&ctx);
         self.toasts(&ctx);
         self.persist_prefs();
@@ -7656,6 +7738,72 @@ mod tests {
         rig.app.label_messages(account, vec![a], label.to_owned());
         assert!(rig.app.toasts.iter().all(|t| t.undo.is_none()));
         assert!(rig.app.toasts.iter().any(|t| t.text.contains("đã có nhãn")));
+    }
+
+    #[test]
+    fn woken_snoozes_are_toasted_together() {
+        assert_eq!(woke_up_text(&[]), None);
+        assert_eq!(
+            woke_up_text(&[Some("Hợp đồng quý I".into())]).as_deref(),
+            Some("Thư \u{201c}Hợp đồng quý I\u{201d} đã quay lại Hộp thư đến.")
+        );
+        assert_eq!(woke_up_text(&[None]).as_deref(), Some("Một thư tạm ẩn đã quay lại Hộp thư đến."));
+        assert_eq!(
+            woke_up_text(&[Some("A".into()), None, Some("B".into())]).as_deref(),
+            Some("3 thư tạm ẩn đã quay lại Hộp thư đến.")
+        );
+    }
+
+    #[test]
+    fn snooze_schedules_quick_and_picked_times_and_toasts_the_return() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let account = rig.account;
+        rig.until(|app| app.records.len() >= 2);
+        let mut ids: Vec<MessageId> = rig.app.records.keys().copied().collect();
+        ids.sort();
+        let (a, b) = (ids[0], ids[1]);
+        let (runtime, host) = (Arc::clone(&rig.runtime), Arc::clone(&rig.host));
+        let snoozed = move || {
+            let q = Query::Snoozed { account };
+            let QueryResult::Snoozed { items } = runtime.block_on(host.engine().query(q)).unwrap() else { panic!() };
+            items.into_iter().map(|v| (v.message.id, v.wake_at)).collect::<HashMap<_, _>>()
+        };
+        let wait = |rig: &mut Rig, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !done() {
+                assert!(Instant::now() < deadline, "the engine did not snooze");
+                rig.app.handle(&rig.ctx);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // "Cuối tuần" from the reading pane.
+        let now = rig.app.clock.now_utc();
+        let weekend = reading::SnoozeChoice::Weekend.wake_at(now);
+        rig.app.on_read_intent(a, ReadIntent::Snooze { choice: reading::SnoozeChoice::Weekend });
+        wait(&mut rig, &|| snoozed().get(&a) == Some(&weekend));
+
+        // "Chọn ngày giờ…" asks first; the picked time is what gets stored.
+        rig.app.snooze_messages(account, vec![b], reading::SnoozeChoice::Custom);
+        let pick = rig.app.snooze_pick.clone().expect("the calendar opens");
+        assert_eq!(pick.messages, [b]);
+        assert_eq!(pick.picker, crate::compose::Picker::starting(now));
+        assert!(!snoozed().contains_key(&b), "nothing is snoozed before a time is picked");
+        let picked = crate::send_later::at_local(2031, 1, 2, 17, 45).unwrap();
+        rig.app.snooze_pick = None;
+        rig.app.snooze_messages(account, pick.messages, reading::SnoozeChoice::At(picked));
+        assert!(rig.app.toasts.iter().any(|t| t.text == "Đã tạm ẩn đến 02/01/2031 17:45."));
+        wait(&mut rig, &|| snoozed().get(&b) == Some(&picked));
+
+        // The engine says a snoozed message woke up: one toast naming it.
+        rig.app.toasts.clear();
+        rig.until(|app| app.snoozed.iter().any(|v| v.message.id == a));
+        let subject = rig.app.snoozed.iter().find(|v| v.message.id == a).map(|v| v.message.subject.clone()).unwrap();
+        rig.app.on_event(&DomainEvent::SnoozeWokeUp { account, message: a });
+        rig.app.handle(&rig.ctx);
+        let texts: Vec<&str> = rig.app.toasts.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(texts, [format!("Thư \u{201c}{}\u{201d} đã quay lại Hộp thư đến.", subject.trim())]);
     }
 
     #[test]

@@ -147,26 +147,69 @@ pub enum ReadIntent {
     },
 }
 
-/// The wake times offered by the "Tạm ẩn" menu.
+/// The wake times offered by the "Tạm ẩn" menu (decision 8.2), all in Vietnam time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnoozeChoice {
     /// In three hours.
     LaterToday,
-    /// 08:00 tomorrow (Vietnam time).
+    /// 13:00 today, offered only before 12:30.
+    ThisAfternoon,
+    /// 08:00 tomorrow.
     Tomorrow,
+    /// 08:00 on Saturday, offered Monday to Thursday.
+    Weekend,
     /// 08:00 next Monday.
     NextWeek,
+    /// "Chọn ngày giờ…": asks for a time; its [`wake_at`](Self::wake_at) is where the calendar
+    /// starts (tomorrow 08:00).
+    Custom,
+    /// A time picked in the calendar.
+    At(UtcTimestamp),
 }
 
 impl SnoozeChoice {
-    pub const ALL: [Self; 3] = [Self::LaterToday, Self::Tomorrow, Self::NextWeek];
+    /// The menu entries at `now`: the quick times that make sense then, and "Chọn ngày giờ…".
+    #[must_use]
+    pub fn offered(now: UtcTimestamp) -> Vec<Self> {
+        let local = crate::send_later::local(now);
+        let mut out = vec![Self::LaterToday];
+        if local.hour * 60 + local.minute < 12 * 60 + 30 {
+            out.push(Self::ThisAfternoon);
+        }
+        out.push(Self::Tomorrow);
+        let tomorrow = Self::Tomorrow.wake_at(now);
+        // Friday: Saturday morning is tomorrow; the weekend itself: next week comes first.
+        if (0..4).contains(&weekday(now)) {
+            out.push(Self::Weekend);
+        }
+        if Self::NextWeek.wake_at(now) != tomorrow {
+            out.push(Self::NextWeek);
+        }
+        out.push(Self::Custom);
+        out
+    }
 
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
             Self::LaterToday => "Ba giờ nữa",
+            Self::ThisAfternoon => "Chiều nay",
             Self::Tomorrow => "8:00 sáng mai",
+            Self::Weekend => "Cuối tuần",
             Self::NextWeek => "8:00 thứ Hai tuần sau",
+            Self::Custom => "Chọn ngày giờ…",
+            Self::At(_) => "Giờ đã chọn",
+        }
+    }
+
+    /// The menu text at `now`: the label, then the wake time where the label does not say it.
+    #[must_use]
+    pub fn menu_text(self, now: UtcTimestamp) -> String {
+        match self {
+            Self::LaterToday | Self::ThisAfternoon | Self::Weekend | Self::At(_) => {
+                format!("{} · {}", self.label(), texts::date_time(self.wake_at(now)))
+            }
+            Self::Tomorrow | Self::NextWeek | Self::Custom => self.label().to_owned(),
         }
     }
 
@@ -180,12 +223,21 @@ impl SnoozeChoice {
         let eight = 8 * 3_600_000;
         let days = match self {
             Self::LaterToday => return now.saturating_add_millis(3 * 3_600_000),
-            Self::Tomorrow => 1,
-            // 1970-01-01 was a Thursday: day 0 → weekday 3 counting from Monday.
-            Self::NextWeek => 7 - (local.div_euclid(DAY) + 3).rem_euclid(7),
+            Self::At(at) => return at,
+            Self::ThisAfternoon => return UtcTimestamp::from_millis(today + 13 * 3_600_000 - shift),
+            Self::Tomorrow | Self::Custom => 1,
+            Self::Weekend => (5 - weekday(now)).rem_euclid(7).max(1),
+            Self::NextWeek => 7 - weekday(now),
         };
         UtcTimestamp::from_millis(today + days * DAY + eight - shift)
     }
+}
+
+/// The weekday in Vietnam at `now`, Monday = 0.
+fn weekday(now: UtcTimestamp) -> i64 {
+    let local = now.as_millis().saturating_add(crate::texts::ICT_OFFSET_MINUTES * 60_000);
+    // 1970-01-01 was a Thursday: day 0 → weekday 3 counting from Monday.
+    (local.div_euclid(86_400_000) + 3).rem_euclid(7)
 }
 
 /// What the reading pane needs besides the message: where it can go and how it is labelled.
@@ -354,8 +406,9 @@ fn more_menu(
             ui.data_mut(|d| d.insert_temp(id, text));
         });
         SubMenuButton::new((icons::atom(Icon::Clock, 16.0), "Tạm ẩn")).ui(ui, |ui| {
-            for choice in SnoozeChoice::ALL {
-                if ui.button(choice.label()).clicked() {
+            let now = crate::app::now();
+            for choice in SnoozeChoice::offered(now) {
+                if ui.button(choice.menu_text(now)).clicked() {
                     ask(ReadIntent::Snooze { choice });
                 }
             }
@@ -1362,6 +1415,31 @@ mod tests {
         assert_eq!(super::SnoozeChoice::NextWeek.wake_at(at("14/12/2026 07:00")), at("21/12/2026 08:00"));
         // 00:30 ICT is still the previous day in UTC.
         assert_eq!(super::SnoozeChoice::Tomorrow.wake_at(at("10/12/2026 00:30")), at("11/12/2026 08:00"));
+    }
+
+    #[test]
+    fn snooze_offers_this_afternoon_the_weekend_and_a_picked_time() {
+        use super::SnoozeChoice::{At, Custom, LaterToday, NextWeek, ThisAfternoon, Tomorrow, Weekend};
+        let at = |t: &str| crate::texts::parse_local_time(t).unwrap();
+        // Thursday 17/12/2026 10:00: everything is on offer.
+        let thu = at("17/12/2026 10:00");
+        assert_eq!(super::SnoozeChoice::offered(thu), [LaterToday, ThisAfternoon, Tomorrow, Weekend, NextWeek, Custom]);
+        assert_eq!(ThisAfternoon.wake_at(thu), at("17/12/2026 13:00"));
+        assert_eq!(Weekend.wake_at(thu), at("19/12/2026 08:00"));
+        assert_eq!(Weekend.menu_text(thu), "Cuối tuần · 19/12/2026 08:00");
+        // Monday: the weekend is five days on.
+        assert_eq!(Weekend.wake_at(at("14/12/2026 23:30")), at("19/12/2026 08:00"));
+        // Friday afternoon: no "Chiều nay", and Saturday morning is already "Sáng mai".
+        let fri = at("18/12/2026 14:00");
+        assert_eq!(super::SnoozeChoice::offered(fri), [LaterToday, Tomorrow, NextWeek, Custom]);
+        // Sunday evening: next Monday is tomorrow, offered once.
+        assert_eq!(super::SnoozeChoice::offered(at("20/12/2026 20:00")), [LaterToday, Tomorrow, Custom]);
+        // 00:30 ICT Friday (still Thursday in UTC): this afternoon is Friday's.
+        assert_eq!(ThisAfternoon.wake_at(at("18/12/2026 00:30")), at("18/12/2026 13:00"));
+        // A picked time is kept as is; the calendar starts tomorrow 8:00.
+        let picked = at("24/12/2026 17:45");
+        assert_eq!(At(picked).wake_at(thu), picked);
+        assert_eq!(Custom.wake_at(thu), at("18/12/2026 08:00"));
     }
 
     use vietmail_core_types::{SignatureCoverage, SignatureReport, SignatureStatus};

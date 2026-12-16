@@ -730,9 +730,10 @@ impl MailRow<'_> {
                     if resp.clicked() {
                         snooze_clicked = true;
                     }
-                    egui::Popup::menu(&resp).id(snooze_popup_id).width(190.0).show(|ui| {
-                        for choice in crate::reading::SnoozeChoice::ALL {
-                            if ui.button(choice.label()).clicked() {
+                    egui::Popup::menu(&resp).id(snooze_popup_id).width(240.0).show(|ui| {
+                        let now = crate::app::now();
+                        for choice in crate::reading::SnoozeChoice::offered(now) {
+                            if ui.button(choice.menu_text(now)).clicked() {
                                 action = Some(RowAction::Snooze(choice));
                             }
                         }

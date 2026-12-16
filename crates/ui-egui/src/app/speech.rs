@@ -2,8 +2,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use vietmail_core_types::{
-    AccountId, DictationEvent, DraftId, ErrorCode, ImmersiveReaderDocument, MessageId, ReadAloudStatus, SpeechLocale,
-    SpeechRate,
+    AccountId, DictationEvent, DraftId, ErrorCode, ImmersiveReaderDocument, MessageId, ReadAloudStatus,
+    RequiredCapability, SpeechLocale, SpeechRate,
 };
 use vietmail_engine::{Command, Query};
 
@@ -20,6 +20,9 @@ const POLL_INTERVAL: Duration = Duration::from_millis(120);
 #[derive(Default)]
 pub(super) struct SpeechUi {
     pub(super) dictation: Option<DictationSession>,
+    /// Windows said it has no recognizer for the dictation language (Vietnamese): the menu item
+    /// is greyed out for the rest of the session.
+    pub(super) no_recognizer: bool,
     reader: Option<Reader>,
     last_poll: Option<Instant>,
 }
@@ -76,6 +79,9 @@ impl DesktopApp {
 
     pub(super) fn dictation_error(&mut self, draft: DraftId, error: &ErrorCode) {
         self.dictation_ended(draft);
+        if matches!(error, ErrorCode::CapabilityMissing { capability: RequiredCapability::SpeechRecognition }) {
+            self.speech.no_recognizer = true;
+        }
         self.toast(texts::error(error), true);
     }
 

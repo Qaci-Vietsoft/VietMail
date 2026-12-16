@@ -203,6 +203,17 @@ pub fn event_span(start: &CalendarTime, end: Option<&CalendarTime>) -> String {
     out
 }
 
+/// Đọc chính tả found no recognizer. VietMail dictates in Vietnamese (`vi-VN`) through the
+/// Windows desktop speech recognizer (SAPI), which Windows does not offer in Vietnamese; Windows 11
+/// voice typing (Windows + H) lists Vietnamese among its languages.
+pub const DICTATION_NO_VIETNAMESE: &str = "Đọc chính tả của VietMail dùng bộ nhận dạng giọng nói cổ điển của Windows, \
+     và Windows không cung cấp tiếng Việt cho bộ này. Để nói thay vì gõ bằng tiếng Việt, hãy bấm vào ô nội dung thư \
+     rồi nhấn phím Windows + H (Gõ bằng giọng nói của Windows 11).";
+
+/// The tooltip of the disabled "Đọc chính tả" once Windows said it has no Vietnamese recognizer.
+pub const DICTATION_UNAVAILABLE: &str =
+    "Windows không có nhận dạng giọng nói tiếng Việt cho tính năng này. Thử phím Windows + H trong ô nội dung thư.";
+
 /// The user-facing sentence for an engine error.
 #[must_use]
 pub fn error(e: &ErrorCode) -> String {
@@ -210,7 +221,7 @@ pub fn error(e: &ErrorCode) -> String {
         ErrorCode::StoreLocked => "Dữ liệu đang được một tiến trình VietMail khác sử dụng.".into(),
         ErrorCode::MicrophonePermissionDenied => "Windows chưa cấp quyền dùng micrô. Kiểm tra quyền micrô trong Cài đặt.".into(),
         ErrorCode::CapabilityMissing { capability: vietmail_core_types::RequiredCapability::SpeechRecognition } => {
-            "Windows chưa có bộ nhận dạng giọng nói cho ngôn ngữ này hoặc không tìm thấy micrô.".into()
+            DICTATION_NO_VIETNAMESE.into()
         }
         ErrorCode::CapabilityMissing { capability: vietmail_core_types::RequiredCapability::TextToSpeech } => {
             "Windows chưa có giọng đọc cho ngôn ngữ này.".into()
@@ -968,6 +979,19 @@ fn code<V: serde::Serialize>(v: &V) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_dictation_says_windows_has_no_vietnamese_recognizer_and_points_to_voice_typing() {
+        use vietmail_core_types::RequiredCapability;
+        let text = error(&ErrorCode::CapabilityMissing { capability: RequiredCapability::SpeechRecognition });
+        assert_eq!(text, DICTATION_NO_VIETNAMESE);
+        assert!(text.contains("không cung cấp tiếng Việt"), "{text}");
+        assert!(text.contains("Windows + H"), "{text}");
+        for misleading in ["chưa có", "cài", "Cài", "micrô"] {
+            assert!(!text.contains(misleading), "{misleading:?} suggests it can be installed: {text}");
+        }
+        assert!(DICTATION_UNAVAILABLE.contains("tiếng Việt") && DICTATION_UNAVAILABLE.contains("Windows + H"));
+    }
 
     #[test]
     fn ai_errors_point_to_the_ai_settings_and_never_to_a_local_model() {

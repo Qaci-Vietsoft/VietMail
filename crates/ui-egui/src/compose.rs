@@ -316,6 +316,8 @@ pub struct ComposeEnv<'a> {
     pub templates: &'a [(String, DraftKind)],
     pub now: UtcTimestamp,
     pub(crate) dictation: Option<&'a DictationSession>,
+    /// Windows answered that it has no recognizer for dictation: "Đọc chính tả" is greyed out.
+    pub dictation_unavailable: bool,
     /// The account can send large files as download links.
     pub cloud_upload: bool,
     /// Files are being dragged over the window.
@@ -1633,9 +1635,15 @@ impl Compose {
                 self.rewrite.choose(&self.text, self.security.encrypt);
                 ui.close();
             }
-            if env.dictation.is_none() && widgets::menu_item(ui, Icon::Mic, texts::compose::DICTATE).clicked() {
-                *intent = Some(ComposeIntent::StartDictation);
-                ui.close();
+            if env.dictation.is_none() {
+                let item = ui
+                    .add_enabled_ui(!env.dictation_unavailable, |ui| widgets::menu_item(ui, Icon::Mic, texts::compose::DICTATE))
+                    .inner
+                    .on_disabled_hover_text(texts::DICTATION_UNAVAILABLE);
+                if item.clicked() {
+                    *intent = Some(ComposeIntent::StartDictation);
+                    ui.close();
+                }
             }
             ui.separator();
             if widgets::menu_item(ui, Icon::Table, texts::compose::TABLE).clicked() {
@@ -2176,6 +2184,7 @@ mod tests {
             templates: &[],
             now: UtcTimestamp::from_millis(1_800_000_000_000),
             dictation: None,
+            dictation_unavailable: false,
             cloud_upload: false,
             dragging_files: false,
         };
@@ -2362,6 +2371,7 @@ mod tests {
             templates: &[],
             now: UtcTimestamp::from_millis(1_800_000_000_000),
             dictation: None,
+            dictation_unavailable: false,
             cloud_upload: false,
             dragging_files: false,
         };

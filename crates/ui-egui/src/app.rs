@@ -5480,6 +5480,7 @@ impl DesktopApp {
                         templates: &templates,
                         now,
                         dictation: self.speech.dictation.as_ref().filter(|s| s.draft == compose.draft),
+                        dictation_unavailable: self.speech.no_recognizer,
                         cloud_upload,
                         dragging_files,
                     };
@@ -6463,6 +6464,7 @@ impl DesktopApp {
                 templates: &templates,
                 now: self.clock.now_utc(),
                 dictation: self.speech.dictation.as_ref().filter(|s| s.draft == compose.draft),
+                dictation_unavailable: self.speech.no_recognizer,
                 cloud_upload,
                 dragging_files: ctx.input(|i| !i.raw.hovered_files.is_empty()),
             };
@@ -7943,6 +7945,20 @@ mod tests {
         let c = rig.compose();
         assert!(c.subject.ends_with("Nguyễn Văn An - [Mã số sinh viên]"), "{}", c.subject);
         assert!(c.text.contains("Em là Nguyễn Văn An,"), "{}", c.text);
+    }
+
+    #[test]
+    fn no_recognizer_for_dictation_explains_and_greys_out_the_menu_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let draft = rig.new_draft();
+        assert!(!rig.app.speech.no_recognizer);
+        rig.app.dictation_error(draft, &ErrorCode::MicrophonePermissionDenied);
+        assert!(!rig.app.speech.no_recognizer, "a permission problem can be fixed: the item stays");
+        let missing = ErrorCode::CapabilityMissing { capability: vietmail_core_types::RequiredCapability::SpeechRecognition };
+        rig.app.dictation_error(draft, &missing);
+        assert!(rig.app.speech.no_recognizer);
+        assert!(rig.app.toasts.iter().any(|t| t.text == texts::DICTATION_NO_VIETNAMESE));
     }
 
     #[test]

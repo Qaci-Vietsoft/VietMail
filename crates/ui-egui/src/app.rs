@@ -984,6 +984,8 @@ pub struct DesktopApp {
     /// Multi-selected rows in the message list.
     selected_rows: HashSet<RowKey>,
     templates: Vec<TemplateInfo>,
+    /// "Mẫu cho sinh viên": the quick-fill form of the template just picked.
+    template_form: Option<crate::template_fill::TemplateForm>,
     outbox: Vec<OutboxItem>,
     draft_subjects: HashMap<DraftId, String>,
     show_outbox: bool,
@@ -1141,6 +1143,7 @@ impl DesktopApp {
             last_progressive: Instant::now(),
             selected_rows: HashSet::new(),
             templates: Vec::new(),
+            template_form: None,
             outbox: Vec::new(),
             draft_subjects: HashMap::new(),
             show_outbox: false,
@@ -4648,6 +4651,7 @@ impl DesktopApp {
     #[allow(clippy::too_many_lines)] // compose button, accounts, folders and labels
     fn sidebar(&mut self, ui: &mut egui::Ui) -> bool {
         let mut kind = None;
+        let mut form = None;
         let width = ui.available_width();
         ui.add_enabled_ui(self.account.is_some(), |ui| {
             ui.horizontal(|ui| {
@@ -4666,10 +4670,7 @@ impl DesktopApp {
                     ui.label(RichText::new("Mẫu cho sinh viên").weak());
                     for t in &self.templates {
                         if widgets::menu_item(ui, Icon::Template, &t.name).clicked() {
-                            kind = Some(DraftKind::StudentTemplate {
-                                template: t.id.clone(),
-                                fields: std::collections::BTreeMap::new(),
-                            });
+                            form = Some(crate::template_fill::TemplateForm::new(t));
                         }
                     }
                     if !self.user_templates.is_empty() {
@@ -4688,6 +4689,10 @@ impl DesktopApp {
         let mut acted = false;
         if let Some(kind) = kind {
             self.new_draft(kind);
+            acted = true;
+        }
+        if form.is_some() {
+            self.template_form = form;
             acted = true;
         }
         ui.add_space(12.0);
@@ -6434,6 +6439,14 @@ impl DesktopApp {
     fn windows(&mut self, ctx: &egui::Context) {
         let ctx = ctx.clone();
         self.drop_files_on_compose(&ctx);
+        if let Some(form) = &mut self.template_form
+            && let Some(answer) = form.show(&ctx)
+        {
+            self.template_form = None;
+            if let crate::template_fill::FormAnswer::Open(kind) = answer {
+                self.new_draft(kind);
+            }
+        }
         let floating_compose = self.compose.as_ref().is_some_and(|c| c.inline.is_none());
         let templates = if floating_compose { self.template_choices() } else { Vec::new() };
         if floating_compose && let Some(compose) = &mut self.compose {
@@ -7884,6 +7897,52 @@ mod tests {
         let toast = rig.app.toasts.iter().find(|t| t.text.starts_with("Đã hẹn gửi")).expect("a toast");
         assert!(toast.text.contains("02/01/2031 08:00"), "{}", toast.text);
         assert!(toast.text.contains(crate::send_later::ONLY_WHILE_OPEN), "{}", toast.text);
+    }
+
+    #[test]
+    fn tao_thu_in_the_student_template_form_opens_the_draft_with_the_typed_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        theme::install(&rig.ctx, false);
+        rig.until(|app| !app.templates.is_empty());
+        let info = rig.app.templates.iter().find(|t| t.id == "xin-phep-nghi").unwrap().clone();
+        let mut form = crate::template_fill::TemplateForm::new(&info);
+        form.set("ho_ten", "Nguyễn Văn An");
+        rig.app.template_form = Some(form);
+        let frame = |rig: &mut Rig, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = rig.ctx.run_ui(input, |ui| rig.app.windows(&ui.ctx().clone()));
+            out.textures_delta.clear();
+            out.shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.visual_bounding_rect())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let _ = frame(&mut rig, Vec::new());
+        let texts = frame(&mut rig, Vec::new());
+        assert!(texts.iter().any(|(t, _)| t == "Mã số sinh viên"), "the form lists the fields");
+        let at = texts.iter().find(|(t, _)| t == crate::template_fill::CREATE).expect("Tạo thư").1.center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = frame(&mut rig, vec![egui::Event::PointerMoved(at)]);
+        let _ = frame(&mut rig, vec![button(true)]);
+        let _ = frame(&mut rig, vec![button(false)]);
+        assert!(rig.app.template_form.is_none(), "the form closes");
+        rig.until(|app| app.compose.is_some());
+        let c = rig.compose();
+        assert!(c.subject.ends_with("Nguyễn Văn An - [Mã số sinh viên]"), "{}", c.subject);
+        assert!(c.text.contains("Em là Nguyễn Văn An,"), "{}", c.text);
     }
 
     #[test]

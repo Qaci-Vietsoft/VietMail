@@ -34,7 +34,7 @@ pub use rules::{
     Rule, RuleField, SieveMailbox, TextOp, VACATION_SCRIPT_NAME, compile_sieve, compile_vacation, disable_redirect,
     run_client_rules, sieve_redirects, with_include, with_rules_include,
 };
-pub use student_templates::{STUDENT_TEMPLATES, StudentTemplate, TemplateField, student_template};
+pub use student_templates::{STUDENT_TEMPLATES, StudentTemplate, TemplateField, student_template, unfilled_placeholders};
 pub use triage::{
     Focus, FocusSignals, MAX_QUICK_ACTIONS, MAX_QUICK_STEPS, QuickAction, QuickStep, SweepMode, classify, sweep_targets,
     validate_quick_steps,

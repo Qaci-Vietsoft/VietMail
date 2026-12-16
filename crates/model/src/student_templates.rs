@@ -128,6 +128,26 @@ pub fn student_template(id: &str) -> Option<&'static StudentTemplate> {
     STUDENT_TEMPLATES.iter().find(|t| t.id == id)
 }
 
+/// The `[Label]` placeholders of the built-in templates still in `subject` or `body` (a field the
+/// user left empty), each once, in the order they first appear. Fields with a default never show
+/// as a placeholder and are not looked for.
+#[must_use]
+pub fn unfilled_placeholders(subject: &str, body: &str) -> Vec<String> {
+    let text = format!("{subject}\n{body}");
+    let mut found: Vec<(usize, String)> = Vec::new();
+    for f in STUDENT_TEMPLATES.iter().flat_map(|t| t.fields).filter(|f| f.default.is_none()) {
+        let placeholder = format!("[{}]", f.label);
+        if found.iter().any(|(_, p)| *p == placeholder) {
+            continue;
+        }
+        if let Some(at) = text.find(&placeholder) {
+            found.push((at, placeholder));
+        }
+    }
+    found.sort_by_key(|(at, _)| *at);
+    found.into_iter().map(|(_, p)| p).collect()
+}
+
 impl StudentTemplate {
     /// The subject and body with `values` filled in (blank values count as missing).
     ///
@@ -213,6 +233,20 @@ mod tests {
         assert_eq!(subject, "[[Môn học]] Xin phép nghỉ học ngày [Ngày nghỉ] - Nguyễn Văn An - 20210001");
         assert!(body.starts_with("Kính gửi Thầy/Cô {ho_ten},\n\nEm là Nguyễn Văn An, sinh viên lớp [Lớp]"));
         assert!(body.ends_with("Trân trọng,\nNguyễn Văn An\n"));
+    }
+
+    #[test]
+    fn unfilled_placeholders_are_found_until_every_field_is_filled() {
+        let t = student_template("xin-phep-nghi").unwrap();
+        let (subject, body) = t.render(&values(&[("ho_ten", "Nguyễn Văn An")])).unwrap();
+        assert_eq!(
+            unfilled_placeholders(&subject, &body),
+            ["[Môn học]", "[Ngày nghỉ]", "[Mã số sinh viên]", "[Tên giảng viên]", "[Lớp]", "[Lý do]"]
+        );
+        let all: BTreeMap<String, String> = t.fields.iter().map(|f| (f.id.to_owned(), "x".to_owned())).collect();
+        let (subject, body) = t.render(&all).unwrap();
+        assert!(unfilled_placeholders(&subject, &body).is_empty());
+        assert!(unfilled_placeholders("Chào thầy", "Em gửi bài [đính kèm].").is_empty());
     }
 
     #[test]

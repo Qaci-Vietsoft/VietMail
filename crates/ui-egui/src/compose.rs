@@ -375,6 +375,11 @@ pub struct Compose {
     pub reminder: Option<String>,
     /// What "Vẫn gửi" sends once the reminder is answered.
     pending_send: Option<ComposeIntent>,
+    /// Student-template placeholders (`[Họ và tên]`…) still in the message when Gửi was pressed,
+    /// waiting for "Vẫn gửi" or "Quay lại sửa"; `true` until the question has been drawn once.
+    pub unfilled: Option<(Vec<String>, bool)>,
+    /// "Vẫn gửi" was answered to the placeholder question: not asked again for this window.
+    unfilled_ok: bool,
     /// Why Gửi did nothing (no recipient, a wrong address, files too large).
     pub blocked: Option<String>,
     pub hint: Option<String>,
@@ -473,6 +478,8 @@ impl Compose {
             base: c.clone(),
             attachments: c.attachments.clone(),
             reminder: None,
+            unfilled: None,
+            unfilled_ok: false,
             pending_send: None,
             blocked: None,
             hint: None,
@@ -768,6 +775,16 @@ impl Compose {
             return None;
         }
         self.blocked = None;
+        if !self.unfilled_ok {
+            let left = vietmail_model::unfilled_placeholders(&self.subject, &self.text);
+            if !left.is_empty() {
+                self.unfilled = Some((left, true));
+                self.reminder = None;
+                self.pending_send = Some(intent);
+                return None;
+            }
+        }
+        self.unfilled = None;
         let acknowledged = matches!(intent, ComposeIntent::Send { acknowledge: true });
         if let Some(phrase) = needs_attachment_prompt(&self.subject, &self.text, self.has_files(), acknowledged) {
             self.reminder = Some(texts::error(&ErrorCode::PossibleMissingAttachment { matched_phrase: phrase }));
@@ -1310,6 +1327,24 @@ impl Compose {
         }
         if let Some(over) = self.oversize() {
             oversize_banner(ui, &over, self.blocked.is_some(), env.cloud_upload, intent);
+        }
+        if let Some((left, focus)) = self.unfilled.as_mut() {
+            let answer = crate::template_fill::unfilled_banner(ui, left, *focus);
+            *focus = false;
+            match answer {
+                Some(true) => {
+                    self.unfilled = None;
+                    self.unfilled_ok = true;
+                    if let Some(pending) = self.pending_send.take() {
+                        *intent = self.try_send(pending);
+                    }
+                }
+                Some(false) => {
+                    self.unfilled = None;
+                    self.pending_send = None;
+                }
+                None => {}
+            }
         }
         if let Some(reminder) = self.reminder.clone() {
             widgets::banner(ui, Tone::Wait, Some(Icon::Paperclip), |ui| {
@@ -2109,6 +2144,96 @@ mod tests {
         assert_eq!(c.pending_send, Some(ComposeIntent::SendAt { at }));
         assert_eq!(c.try_send(ComposeIntent::Send { acknowledge: true }), Some(ComposeIntent::Send { acknowledge: true }));
         assert!(c.reminder.is_none() && c.pending_send.is_none());
+    }
+
+    #[test]
+    fn send_asks_while_template_placeholders_are_left_and_goes_when_all_are_filled() {
+        let mut c = Compose::from_draft(&draft_with(None));
+        c.to.push(EmailAddress::new("thay.binh@truong.edu.vn"));
+        c.subject = "[Lập trình] Xin phép nghỉ học ngày 12/12 - Nguyễn Văn An - [Mã số sinh viên]".into();
+        c.text = "Kính gửi Thầy/Cô [Tên giảng viên],\n\nEm là Nguyễn Văn An.".into();
+        assert_eq!(c.try_send(ComposeIntent::Send { acknowledge: false }), None, "asks first");
+        let (left, focus) = c.unfilled.clone().unwrap();
+        assert_eq!(left, ["[Mã số sinh viên]", "[Tên giảng viên]"]);
+        assert!(focus, "\"Quay lại sửa\" takes the focus");
+        assert_eq!(c.pending_send, Some(ComposeIntent::Send { acknowledge: false }));
+        // "[Lập trình]" is the subject's own bracket, not a placeholder.
+        assert!(!left.iter().any(|p| p == "[Lập trình]"));
+
+        // Every field filled: sends without asking.
+        c.subject = "[Lập trình] Xin phép nghỉ học ngày 12/12 - Nguyễn Văn An - 20210001".into();
+        c.text = "Kính gửi Thầy/Cô Bình,\n\nEm là Nguyễn Văn An.".into();
+        assert_eq!(c.try_send(ComposeIntent::Send { acknowledge: false }), Some(ComposeIntent::Send { acknowledge: false }));
+        assert!(c.unfilled.is_none() && c.pending_send.is_none());
+    }
+
+    #[test]
+    fn the_placeholder_question_goes_back_or_sends_from_the_window() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx, false);
+        let env = ComposeEnv {
+            accounts: &[],
+            templates: &[],
+            now: UtcTimestamp::from_millis(1_800_000_000_000),
+            dictation: None,
+            cloud_upload: false,
+            dragging_files: false,
+        };
+        let draw = |c: &mut Compose, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(900.0, 800.0))),
+                events,
+                ..Default::default()
+            };
+            let mut open = true;
+            let mut intent = None;
+            let mut out = ctx.run_ui(input, |ui| intent = c.show(ui.ctx(), &mut open, &env));
+            out.textures_delta.clear();
+            let texts: Vec<(String, Rect)> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.visual_bounding_rect())),
+                    _ => None,
+                })
+                .collect();
+            (intent, texts)
+        };
+        let click = |c: &mut Compose, label: &str| {
+            let _ = draw(c, Vec::new());
+            let (_, texts) = draw(c, Vec::new());
+            let at = texts.iter().find(|(t, _)| t == label).unwrap_or_else(|| panic!("no {label}")).1.center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let _ = draw(c, vec![egui::Event::PointerMoved(at)]);
+            let _ = draw(c, vec![button(true)]);
+            draw(c, vec![button(false)]).0
+        };
+        let asking = || {
+            let mut c = Compose::from_draft(&draft_with(None));
+            c.to.push(EmailAddress::new("thay.binh@truong.edu.vn"));
+            c.text = "Em là [Họ và tên], mã số sinh viên [Mã số sinh viên].".into();
+            assert_eq!(c.try_send(ComposeIntent::Send { acknowledge: false }), None);
+            c
+        };
+
+        let mut c = asking();
+        let _ = draw(&mut c, Vec::new()); // a new window is sized, not shown, on its first frame
+        let (_, texts) = draw(&mut c, Vec::new());
+        assert!(
+            texts.iter().any(|(t, _)| t == "Thư còn chỗ chưa điền: [Họ và tên], [Mã số sinh viên]. Vẫn gửi?"),
+            "the question is shown: {texts:?}"
+        );
+        assert_eq!(click(&mut c, crate::template_fill::BACK_TO_EDIT), None, "nothing is sent");
+        assert!(c.unfilled.is_none() && c.pending_send.is_none());
+
+        let mut c = asking();
+        assert_eq!(click(&mut c, crate::template_fill::SEND_ANYWAY), Some(ComposeIntent::Send { acknowledge: false }));
+        assert_eq!(c.try_send(ComposeIntent::Send { acknowledge: false }), Some(ComposeIntent::Send { acknowledge: false }), "asked once");
     }
 
     #[test]

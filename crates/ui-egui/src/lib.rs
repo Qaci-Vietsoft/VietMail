@@ -26,6 +26,7 @@ pub mod send_later;
 pub mod settings;
 pub mod sign_in;
 pub mod startup;
+pub mod template_fill;
 pub mod texts;
 pub mod theme;
 pub mod veco;

@@ -312,19 +312,19 @@ enum Field {
     Bcc,
 }
 
-/// The "Chọn ngày giờ…" calendar of the send-later menu (Vietnam time).
+/// The "Chọn ngày giờ…" calendar of the send-later menu (Vietnam time); "Tạm ẩn" uses it too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Picker {
-    year: i64,
-    month: u32,
-    day: u32,
-    hour: u32,
-    minute: u32,
+pub(crate) struct Picker {
+    pub(crate) year: i64,
+    pub(crate) month: u32,
+    pub(crate) day: u32,
+    pub(crate) hour: u32,
+    pub(crate) minute: u32,
 }
 
 impl Picker {
     /// Tomorrow 8:00.
-    fn starting(now: UtcTimestamp) -> Self {
+    pub(crate) fn starting(now: UtcTimestamp) -> Self {
         let t = send_later::local(crate::reading::SnoozeChoice::Tomorrow.wake_at(now));
         Self { year: t.year, month: t.month, day: t.day, hour: 8, minute: 0 }
     }
@@ -1500,7 +1500,7 @@ impl Compose {
                             }
                         }
                         Some(mut picker) => {
-                            if let Some(at) = calendar(ui, &mut picker, env.now) {
+                            if let Some(at) = calendar(ui, &mut picker, env.now, texts::compose::SCHEDULE_SEND) {
                                 match send_later::at_local(picker.year, picker.month, picker.day, picker.hour, picker.minute) {
                                     Some(at_time) if at && send_later::validate_pick(at_time, env.now).is_none() => {
                                         *intent = self.try_send(ComposeIntent::SendAt { at: at_time });
@@ -1652,9 +1652,9 @@ impl Compose {
     }
 }
 
-/// The month calendar and hour / minute of "Chọn ngày giờ…"; `Some(true)` when "Hẹn gửi" was
-/// pressed, `Some(false)` when something changed.
-fn calendar(ui: &mut egui::Ui, picker: &mut Picker, now: UtcTimestamp) -> Option<bool> {
+/// The month calendar and hour / minute of "Chọn ngày giờ…"; `Some(true)` when the `action`
+/// button ("Hẹn gửi", "Tạm ẩn") was pressed, `Some(false)` when something changed.
+pub(crate) fn calendar(ui: &mut egui::Ui, picker: &mut Picker, now: UtcTimestamp, action: &str) -> Option<bool> {
     use egui::RichText;
     let today = send_later::local(now);
     let mut changed = false;
@@ -1720,7 +1720,7 @@ fn calendar(ui: &mut egui::Ui, picker: &mut Picker, now: UtcTimestamp) -> Option
     if send_later::at_local(picker.year, picker.month, picker.day, 0, 0).is_none() {
         picker.day = 1;
     }
-    let schedule = widgets::button(ui, Kind::Primary, Some(Icon::Clock), texts::compose::SCHEDULE_SEND, 30.0).clicked();
+    let schedule = widgets::button(ui, Kind::Primary, Some(Icon::Clock), action, 30.0).clicked();
     (schedule || changed).then_some(schedule)
 }
 

@@ -646,7 +646,16 @@ impl Settings {
             return None;
         };
         if !form.available {
-            ui.label("Máy chủ của tài khoản này không hỗ trợ trả lời tự động (Sieve vacation).");
+            match web_auto_reply(&self.address) {
+                Some((provider, steps, url)) => {
+                    ui.label(format!("Với {provider}, hãy bật trả lời tự động trên trang web của {provider}:"));
+                    ui.label(steps);
+                    ui.hyperlink_to(format!("Mở cài đặt {provider}"), url);
+                }
+                None => {
+                    ui.label("Máy chủ của tài khoản này không hỗ trợ trả lời tự động (Sieve vacation).");
+                }
+            }
             ui.label(RichText::new("VietMail không tự trả lời từ máy này: hai thiết bị cùng mở sẽ gửi lặp.").weak());
             return None;
         }
@@ -708,6 +717,27 @@ impl Settings {
             intent = Some(asked);
         }
         intent
+    }
+}
+
+/// Where a provider without Sieve vacation sets its automatic replies: name, steps, settings page.
+#[must_use]
+pub fn web_auto_reply(address: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    let domain = address.rsplit_once('@').map_or("", |(_, d)| d).to_ascii_lowercase();
+    if crate::app_password::is_gmail(address) {
+        Some((
+            "Gmail",
+            "Cài đặt › Xem tất cả chế độ cài đặt › Chung › Trả lời tự động › Bật, rồi Lưu thay đổi.",
+            "https://mail.google.com/mail/u/0/#settings/general",
+        ))
+    } else if ["outlook.com", "hotmail.com", "live.com", "msn.com"].contains(&domain.as_str()) {
+        Some((
+            "Outlook",
+            "Cài đặt › Thư › Trả lời tự động › Bật trả lời tự động, rồi Lưu.",
+            "https://outlook.live.com/mail/0/options/mail/automaticReplies",
+        ))
+    } else {
+        None
     }
 }
 
@@ -1093,6 +1123,15 @@ fn action_rows(ui: &mut eframe::egui::Ui, rule: usize, actions: &mut Vec<Action>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn providers_without_sieve_point_to_their_own_auto_reply_page() {
+        let gmail = web_auto_reply("An@Gmail.com").unwrap();
+        assert_eq!(gmail.0, "Gmail");
+        assert!(gmail.2.starts_with("https://mail.google.com/"));
+        assert_eq!(web_auto_reply("an@hotmail.com").map(|w| w.0), Some("Outlook"));
+        assert_eq!(web_auto_reply("an@company.edu.vn"), None);
+    }
 
     #[test]
     fn removal_needs_a_confirmation_with_the_choice_shown_and_cancel_changes_nothing() {

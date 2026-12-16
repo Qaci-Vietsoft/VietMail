@@ -157,7 +157,9 @@ impl AppPassword {
     }
 }
 
-fn is_gmail(address: &str) -> bool {
+/// A Gmail address (`gmail.com`, `googlemail.com`).
+#[must_use]
+pub fn is_gmail(address: &str) -> bool {
     let domain = address.rsplit_once('@').map_or("", |(_, d)| d).to_ascii_lowercase();
     domain == "gmail.com" || domain == "googlemail.com"
 }

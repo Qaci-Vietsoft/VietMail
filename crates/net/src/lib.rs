@@ -12,6 +12,7 @@ pub mod imap_backend;
 pub mod imap_client;
 pub mod jmap_backend;
 pub mod oauth;
+pub mod public_ip;
 pub mod sieve_client;
 pub mod smtp_client;
 pub mod srv;

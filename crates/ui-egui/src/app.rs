@@ -31,7 +31,7 @@ use crate::bridge::{Bridge, Done, Update};
 use crate::compose::{CloseAction, Compose, ComposeIntent, InlineTarget, close_action, content_type_for};
 use crate::icons::{self, Icon};
 use crate::outbox::{
-    self, OutboxNotice, OutboxTracker, UNDO_SEND_SECONDS, UncertainAction, UncertainEffect, UncertainSendState,
+    self, OutboxNotice, OutboxTracker, UncertainAction, UncertainEffect, UncertainSendState,
 };
 use crate::prefs::{InboxTab, Prefs, Theme};
 use crate::reading::{self, MessageSummary, ReadContext, ReadIntent};
@@ -2199,7 +2199,7 @@ impl DesktopApp {
                 self.toasts.push(Toast {
                     text: outbox::TOAST_SENT.to_owned(),
                     error: false,
-                    until: Instant::now() + Duration::from_secs(u64::from(UNDO_SEND_SECONDS)),
+                    until: Instant::now() + Duration::from_secs(u64::from(outbox::undo_send_seconds())),
                     undo: Some(UndoAction::Send(UndoTarget { account, item: item.id, draft: item.draft })),
                     sending: None,
                     detail: None,
@@ -2954,7 +2954,7 @@ impl DesktopApp {
         self.toasts.push(Toast {
             text: texts::compose::DISCARDED.to_owned(),
             error: false,
-            until: Instant::now() + Duration::from_secs(u64::from(UNDO_SEND_SECONDS)),
+            until: Instant::now() + Duration::from_secs(u64::from(outbox::undo_send_seconds())),
             undo: Some(UndoAction::DiscardDraft { account: c.account, draft: c.draft, message: c.message, content }),
             sending: None,
             detail: None,
@@ -3402,7 +3402,7 @@ impl DesktopApp {
                 self.bridge.run(Tag::Sent { account, draft }, move |host| async move {
                     let engine = host.engine();
                     engine.execute(Command::UpdateDraft { account, draft, content }).await?;
-                    let schedule = SendSchedule::UndoWindow { seconds: UNDO_SEND_SECONDS };
+                    let schedule = SendSchedule::UndoWindow { seconds: outbox::undo_send_seconds() };
                     engine
                         .execute(Command::Send { account, draft, schedule, acknowledge_no_attachment: acknowledge })
                         .await
@@ -5522,7 +5522,7 @@ impl DesktopApp {
         self.toasts.push(Toast {
             text,
             error: false,
-            until: Instant::now() + Duration::from_secs(u64::from(UNDO_SEND_SECONDS)),
+            until: Instant::now() + Duration::from_secs(u64::from(outbox::undo_send_seconds())),
             undo: Some(undo),
             sending: None,
             detail: None,
@@ -5640,7 +5640,7 @@ impl DesktopApp {
         self.toasts.push(Toast {
             text,
             error: false,
-            until: Instant::now() + Duration::from_secs(u64::from(UNDO_SEND_SECONDS)),
+            until: Instant::now() + Duration::from_secs(u64::from(outbox::undo_send_seconds())),
             undo: Some(UndoAction::Archive { account, messages: ids }),
             sending: None,
             detail: None,
@@ -6036,7 +6036,7 @@ impl DesktopApp {
                             ui.add(egui::Label::new(RichText::new(&t.text).color(fg)).wrap());
                             if let Some(u) = &t.undo {
                                 let ms = t.until.saturating_duration_since(now).as_millis();
-                                let secs = ms.div_ceil(1000).clamp(1, u128::from(UNDO_SEND_SECONDS));
+                                let secs = ms.div_ceil(1000).clamp(1, u128::from(outbox::undo_send_seconds()));
                                 let label = format!("Hoàn tác ({secs}s)");
                                 if widgets::button(ui, Kind::Secondary, Some(Icon::Undo), &label, 28.0).clicked() {
                                     undo = Some(u.clone());

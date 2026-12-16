@@ -1526,6 +1526,29 @@ impl DesktopApp {
         self.reconcile_inline_reply();
     }
 
+    /// A notification was clicked: its account's Inbox, and its message when it names one. An
+    /// account no longer here leaves the screen as it is.
+    fn activate(&mut self, account: AccountId, message: Option<MessageId>) {
+        if !self.accounts.iter().any(|a| a.record.id == account) {
+            return;
+        }
+        if self.account == Some(account) {
+            let inbox = self.mailboxes.iter().find(|m| m.record.role == Some(MailboxRole::Inbox)).map(|m| m.record.id);
+            if let Some(inbox) = inbox
+                && self.mailbox != Some(inbox)
+            {
+                self.select_mailbox(inbox);
+            }
+        } else {
+            // The account's mailbox list opens on its Inbox when it arrives.
+            self.select_account(account);
+        }
+        if let Some(message) = message {
+            self.read(account, vec![message]);
+        }
+        self.dirty = true;
+    }
+
     fn select_account(&mut self, account: AccountId) {
         if self.account != Some(account) {
             self.outbox.clear();
@@ -6186,6 +6209,10 @@ impl eframe::App for DesktopApp {
                 None => {}
             }
         } else if self.accounts_loaded {
+            #[cfg(windows)]
+            if let Some((account, message)) = vietmail_platform_win::notifier::take_activation() {
+                self.activate(account, message);
+            }
             self.mailbox_ui(ui, &ctx);
         } else {
             // The first account list is on its way (a moment): neither the first-run screen nor
@@ -7864,6 +7891,25 @@ mod tests {
         let mut rig = Rig::open(dir.path());
         rig.app.open_settings();
         assert!(rig.app.settings.as_ref().is_some_and(|s| s.own_keys.available()));
+    }
+
+    #[test]
+    fn a_clicked_notification_opens_its_message_and_ignores_unknown_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        rig.until(|app| app.mailbox.is_some() && !app.threads.is_empty());
+        let account = rig.account;
+        let before = (rig.app.account, rig.app.mailbox, rig.app.open.clone());
+        rig.app.activate(AccountId::new(), Some(MessageId::new()));
+        assert_eq!((rig.app.account, rig.app.mailbox, rig.app.open.clone()), before, "unknown account: nothing moves");
+
+        let message = *rig.app.threads[0].messages.last().unwrap();
+        let other = rig.app.mailboxes.iter().find(|m| m.record.role != Some(MailboxRole::Inbox)).unwrap().record.id;
+        rig.app.select_mailbox(other);
+        rig.app.activate(account, Some(message));
+        assert_eq!(rig.app.open, vec![message]);
+        let inbox = rig.app.mailboxes.iter().find(|m| m.record.role == Some(MailboxRole::Inbox)).map(|m| m.record.id);
+        assert_eq!(rig.app.mailbox, inbox, "opened in the Inbox");
     }
 
     #[test]

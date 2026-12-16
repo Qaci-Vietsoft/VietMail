@@ -378,7 +378,9 @@ pub fn keyword_to_flag(k: &Keyword) -> String {
 /// Whether a criterion carries non-ASCII text (`CHARSET UTF-8` needed).
 fn needs_utf8(c: &SearchCriterion) -> bool {
     match c {
-        SearchCriterion::Text(s) | SearchCriterion::From(s) | SearchCriterion::To(s) | SearchCriterion::Subject(s) => !s.is_ascii(),
+        SearchCriterion::Text(s) | SearchCriterion::From(s) | SearchCriterion::To(s) | SearchCriterion::Subject(s) => {
+            !s.is_ascii()
+        }
         SearchCriterion::Not(inner) => needs_utf8(inner),
         _ => false,
     }
@@ -480,8 +482,15 @@ mod tests {
         assert_eq!(wire(&enc.uid_search(&[SearchCriterion::After(after)])), "V3 UID SEARCH SINCE 1-Nov-2026\r\n");
         let not = SearchCriterion::Not(Box::new(SearchCriterion::From("quảng cáo".into())));
         assert_eq!(
-            wire(&enc.uid_search(&[not, SearchCriterion::Flagged, SearchCriterion::Not(Box::new(SearchCriterion::Unread))])),
-            format!("V4 UID SEARCH CHARSET UTF-8 NOT FROM {{{}+}}\r\nquảng cáo FLAGGED NOT UNSEEN\r\n", "quảng cáo".len())
+            wire(&enc.uid_search(&[
+                not,
+                SearchCriterion::Flagged,
+                SearchCriterion::Not(Box::new(SearchCriterion::Unread))
+            ])),
+            format!(
+                "V4 UID SEARCH CHARSET UTF-8 NOT FROM {{{}+}}\r\nquảng cáo FLAGGED NOT UNSEEN\r\n",
+                "quảng cáo".len()
+            )
         );
     }
 

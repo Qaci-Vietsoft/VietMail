@@ -178,7 +178,8 @@ impl SearchIndex {
         let hits: Vec<Option<HashSet<MessageId>>> = query.terms.iter().map(|t| self.word_hits(t)).collect();
         // Positive word terms narrow the messages looked at.
         let mut candidates: Option<HashSet<MessageId>> = None;
-        for set in query.terms.iter().zip(&hits).filter_map(|(t, h)| h.as_ref().filter(|_| !matches!(t, Term::Not(_)))) {
+        for set in query.terms.iter().zip(&hits).filter_map(|(t, h)| h.as_ref().filter(|_| !matches!(t, Term::Not(_))))
+        {
             candidates = Some(match candidates {
                 None => set.clone(),
                 Some(c) => c.intersection(set).copied().collect(),
@@ -237,8 +238,13 @@ impl SearchIndex {
                 .unwrap_or_default();
             found.retain(|id| exact.contains(id));
         }
-        let expansions: Vec<&String> =
-            self.postings.range(last.clone()..).take_while(|(w, _)| w.starts_with(last.as_str())).map(|(w, _)| w).take(MAX_PREFIX_EXPANSIONS + 1).collect();
+        let expansions: Vec<&String> = self
+            .postings
+            .range(last.clone()..)
+            .take_while(|(w, _)| w.starts_with(last.as_str()))
+            .map(|(w, _)| w)
+            .take(MAX_PREFIX_EXPANSIONS + 1)
+            .collect();
         let fields: Vec<Field> = ALL_FIELDS.into_iter().filter(|f| f.bit() & mask != 0).collect();
         found.retain(|id| {
             let Some(meta) = self.docs.get(id) else { return false };

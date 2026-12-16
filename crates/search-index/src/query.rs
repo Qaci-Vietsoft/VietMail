@@ -125,23 +125,24 @@ fn parse(input: &str, offset: i32, now: Option<UtcTimestamp>) -> Query {
     let clock = Clock { offset, now };
     let mut query = Query::default();
     for word in scan(input) {
-        let (term, raw) = match word.operator.as_ref().and_then(|(key, value)| operator_term(key, value, word.value_quoted, clock)) {
-            Some(found) => found,
-            None => {
-                // Text: the whole word, the operator's key included when it was not one.
-                let text = match &word.operator {
-                    Some((key, value)) => format!("{key}:{value}"),
-                    None => word.text.clone(),
-                };
-                let tokens = tokenize(&text);
-                if tokens.is_empty() {
-                    continue;
+        let (term, raw) =
+            match word.operator.as_ref().and_then(|(key, value)| operator_term(key, value, word.value_quoted, clock)) {
+                Some(found) => found,
+                None => {
+                    // Text: the whole word, the operator's key included when it was not one.
+                    let text = match &word.operator {
+                        Some((key, value)) => format!("{key}:{value}"),
+                        None => word.text.clone(),
+                    };
+                    let tokens = tokenize(&text);
+                    if tokens.is_empty() {
+                        continue;
+                    }
+                    let quoted = word.operator.is_none() && word.quoted;
+                    let term = if quoted && tokens.len() > 1 { Term::Phrase(None, tokens) } else { Term::Text(tokens) };
+                    (term, text)
                 }
-                let quoted = word.operator.is_none() && word.quoted;
-                let term = if quoted && tokens.len() > 1 { Term::Phrase(None, tokens) } else { Term::Text(tokens) };
-                (term, text)
-            }
-        };
+            };
         query.terms.push(if word.negate { Term::Not(Box::new(term)) } else { term });
         query.raw.push(raw);
     }
@@ -176,7 +177,10 @@ fn tokens(input: &str) -> Vec<(String, Option<usize>)> {
     let mut quoted = false;
     let mut chars = input.chars().take(MAX_QUERY_CHARS).peekable();
     while let Some(c) = chars.next() {
-        if c == '\\' && quoted && let Some(escaped) = chars.next_if(|n| matches!(n, '"' | '\\')) {
+        if c == '\\'
+            && quoted
+            && let Some(escaped) = chars.next_if(|n| matches!(n, '"' | '\\'))
+        {
             cur.push(escaped);
             continue;
         }
@@ -224,7 +228,9 @@ fn scan(input: &str) -> Vec<Word> {
             Some(i) if i + 1 == body.len() && quote_at.is_none() => {
                 // `from: lan`: the value is the next word, unless that is an operator itself.
                 let next = tokens.next_if(|(next, q)| {
-                    !next.split_once(':').is_some_and(|(k, _)| q.is_none_or(|q| k.len() < q) && is_operator(k.trim_start_matches('-')))
+                    !next
+                        .split_once(':')
+                        .is_some_and(|(k, _)| q.is_none_or(|q| k.len() < q) && is_operator(k.trim_start_matches('-')))
                 });
                 match next {
                     Some((value, q)) => (Some((body[..i].to_owned(), value)), q == Some(0)),
@@ -285,7 +291,8 @@ fn day_start(value: &str, clock: Clock) -> Option<UtcTimestamp> {
     // 1970-01-01 was a Thursday: days since then plus 3, mod 7, is 0 on a Monday.
     let local_days = today.as_millis().saturating_add(i64::from(clock.offset) * 60_000).div_euclid(DAY_MS);
     let monday = today.saturating_add_millis(-(local_days + 3).rem_euclid(7) * DAY_MS);
-    let (last_month_year, last_month) = if local.month == 1 { (local.year - 1, 12) } else { (local.year, local.month - 1) };
+    let (last_month_year, last_month) =
+        if local.month == 1 { (local.year - 1, 12) } else { (local.year, local.month - 1) };
     match normalize(value.trim()).as_str() {
         "today" | "hom nay" => Some(today),
         "yesterday" | "hom qua" => Some(today.saturating_add_millis(-DAY_MS)),
@@ -313,7 +320,9 @@ fn ago(value: &str, clock: Clock) -> Option<UtcTimestamp> {
             let c = shifted.to_civil();
             let total = c.year * 12 + i64::from(c.month) - 1 - months;
             let (year, month) = (total.div_euclid(12), u32::try_from(total.rem_euclid(12)).ok()? + 1);
-            (1..=c.day).rev().find_map(|day| UtcTimestamp::from_civil(CivilDateTime { year, month, day, ..c }, clock.offset))
+            (1..=c.day)
+                .rev()
+                .find_map(|day| UtcTimestamp::from_civil(CivilDateTime { year, month, day, ..c }, clock.offset))
         }
         _ => None,
     }
@@ -327,8 +336,21 @@ fn local_midnight(date: &str, utc_offset_minutes: i32) -> Option<UtcTimestamp> {
     if ![a, b, c].iter().all(|p| !p.is_empty() && p.bytes().all(|x| x.is_ascii_digit())) {
         return None;
     }
-    let (y, m, d) = if a.len() == 4 { (a, b, c) } else if c.len() == 4 && a.len() <= 2 { (c, b, a) } else { return None };
-    let civil = CivilDateTime { year: y.parse().ok()?, month: m.parse().ok()?, day: d.parse().ok()?, hour: 0, minute: 0, second: 0 };
+    let (y, m, d) = if a.len() == 4 {
+        (a, b, c)
+    } else if c.len() == 4 && a.len() <= 2 {
+        (c, b, a)
+    } else {
+        return None;
+    };
+    let civil = CivilDateTime {
+        year: y.parse().ok()?,
+        month: m.parse().ok()?,
+        day: d.parse().ok()?,
+        hour: 0,
+        minute: 0,
+        second: 0,
+    };
     UtcTimestamp::from_civil(civil, utc_offset_minutes)
 }
 
@@ -426,8 +448,14 @@ mod tests {
         assert_eq!(parse_query(r#""is:unread""#, 0).terms, vec![Term::Phrase(None, words(&["is", "unread"]))]);
         assert_eq!(parse_query(r#"-"is:unread""#, 0).terms, vec![not(Term::Phrase(None, words(&["is", "unread"])))]);
         // A value in quotes belongs to its operator, whatever it reads like.
-        assert_eq!(parse_query(r#"subject:"is:unread""#, 0).terms, vec![Term::Phrase(Some(Field::Subject), words(&["is", "unread"]))]);
-        assert_eq!(parse_query(r#"subject: "is:unread""#, 0).terms, vec![Term::Phrase(Some(Field::Subject), words(&["is", "unread"]))]);
+        assert_eq!(
+            parse_query(r#"subject:"is:unread""#, 0).terms,
+            vec![Term::Phrase(Some(Field::Subject), words(&["is", "unread"]))]
+        );
+        assert_eq!(
+            parse_query(r#"subject: "is:unread""#, 0).terms,
+            vec![Term::Phrase(Some(Field::Subject), words(&["is", "unread"]))]
+        );
         // Escapes inside quotes; an unclosed quote runs to the end.
         assert_eq!(parse_query(r#""a \"b\" c\\d""#, 0).terms, vec![Term::Phrase(None, words(&["a", "b", "c", "d"]))]);
         assert_eq!(parse_query(r#""lich thi"#, 0).terms, vec![Term::Phrase(None, words(&["lich", "thi"]))]);
@@ -437,7 +465,10 @@ mod tests {
     #[test]
     fn a_space_after_the_colon_is_allowed() {
         assert_eq!(parse_query("from: lan", 0).terms, vec![Term::In(Field::From, words(&["lan"]))]);
-        assert_eq!(parse_query("from: \"Lan Anh\"", 0).terms, vec![Term::Phrase(Some(Field::From), words(&["lan", "anh"]))]);
+        assert_eq!(
+            parse_query("from: \"Lan Anh\"", 0).terms,
+            vec![Term::Phrase(Some(Field::From), words(&["lan", "anh"]))]
+        );
         // Nothing after it yet, or another operator after it: the key asks for nothing.
         assert!(parse_query("from:", 0).terms.is_empty());
         assert_eq!(parse_query("from: is:unread", 0).terms, vec![Term::Unread]);
@@ -446,7 +477,10 @@ mod tests {
 
     #[test]
     fn starred_and_attachment_spellings() {
-        assert_eq!(parse_query("is:starred IS:Flagged has:attachments", 0).terms, vec![Term::Starred, Term::Starred, Term::HasAttachment]);
+        assert_eq!(
+            parse_query("is:starred IS:Flagged has:attachments", 0).terms,
+            vec![Term::Starred, Term::Starred, Term::HasAttachment]
+        );
     }
 
     #[test]
@@ -459,7 +493,11 @@ mod tests {
     #[test]
     fn days_in_words_resolve_at_the_time_of_the_search() {
         // Wednesday 16 December 2026, 10:00 in Hanoi.
-        let now = UtcTimestamp::from_civil(CivilDateTime { year: 2026, month: 12, day: 16, hour: 10, minute: 0, second: 0 }, 420).unwrap();
+        let now = UtcTimestamp::from_civil(
+            CivilDateTime { year: 2026, month: 12, day: 16, hour: 10, minute: 0, second: 0 },
+            420,
+        )
+        .unwrap();
         let at = |q: &str| match parse_query_at(q, 420, now).terms.as_slice() {
             [Term::After(t) | Term::Before(t)] => *t,
             other => panic!("{q}: {other:?}"),
@@ -478,15 +516,27 @@ mod tests {
         assert_eq!(at("newer_than:2d"), now.saturating_add_millis(-2 * DAY_MS));
         assert_eq!(at("older_than:1w"), now.saturating_add_millis(-7 * DAY_MS));
         // Calendar months, the day clamped to the shorter month.
-        let may31 = UtcTimestamp::from_civil(CivilDateTime { year: 2026, month: 5, day: 31, hour: 0, minute: 0, second: 0 }, 0).unwrap();
-        let apr30 = UtcTimestamp::from_civil(CivilDateTime { year: 2026, month: 4, day: 30, hour: 0, minute: 0, second: 0 }, 0).unwrap();
+        let may31 =
+            UtcTimestamp::from_civil(CivilDateTime { year: 2026, month: 5, day: 31, hour: 0, minute: 0, second: 0 }, 0)
+                .unwrap();
+        let apr30 =
+            UtcTimestamp::from_civil(CivilDateTime { year: 2026, month: 4, day: 30, hour: 0, minute: 0, second: 0 }, 0)
+                .unwrap();
         assert_eq!(parse_query_at("newer_than:1m", 0, may31).terms, vec![Term::After(apr30)]);
         assert_eq!(parse_query_at("newer_than:1y", 0, may31).terms.len(), 1);
         assert_eq!(parse_query_at("newer_than:x", 0, now).terms, vec![Term::Text(words(&["newer", "than", "x"]))]);
         // Week starts on Monday, also on a Monday and a Sunday.
-        let monday = UtcTimestamp::from_civil(CivilDateTime { year: 2026, month: 12, day: 14, hour: 0, minute: 30, second: 0 }, 420).unwrap();
+        let monday = UtcTimestamp::from_civil(
+            CivilDateTime { year: 2026, month: 12, day: 14, hour: 0, minute: 30, second: 0 },
+            420,
+        )
+        .unwrap();
         assert_eq!(parse_query_at("after:\"this week\"", 420, monday).terms, vec![Term::After(day("2026-12-14"))]);
-        let sunday = UtcTimestamp::from_civil(CivilDateTime { year: 2026, month: 12, day: 20, hour: 23, minute: 59, second: 0 }, 420).unwrap();
+        let sunday = UtcTimestamp::from_civil(
+            CivilDateTime { year: 2026, month: 12, day: 20, hour: 23, minute: 59, second: 0 },
+            420,
+        )
+        .unwrap();
         assert_eq!(parse_query_at("after:\"this week\"", 420, sunday).terms, vec![Term::After(day("2026-12-14"))]);
     }
 

@@ -327,16 +327,22 @@ mod tests {
 
     #[test]
     fn server_criteria_keep_accents_and_negations() {
-        let q = vietmail_search_index::parse_query(r#"Hợp from:Lan subject:"Báo cáo" -quảng is:read is:starred has:attachment"#, 0);
-        assert_eq!(criteria(&q), vec![
-            SearchCriterion::Text("Hợp".into()),
-            SearchCriterion::From("Lan".into()),
-            SearchCriterion::Subject("Báo cáo".into()),
-            SearchCriterion::Not(Box::new(SearchCriterion::Text("quảng".into()))),
-            SearchCriterion::Not(Box::new(SearchCriterion::Unread)),
-            SearchCriterion::Flagged,
-            SearchCriterion::HasAttachment,
-        ]);
+        let q = vietmail_search_index::parse_query(
+            r#"Hợp from:Lan subject:"Báo cáo" -quảng is:read is:starred has:attachment"#,
+            0,
+        );
+        assert_eq!(
+            criteria(&q),
+            vec![
+                SearchCriterion::Text("Hợp".into()),
+                SearchCriterion::From("Lan".into()),
+                SearchCriterion::Subject("Báo cáo".into()),
+                SearchCriterion::Not(Box::new(SearchCriterion::Text("quảng".into()))),
+                SearchCriterion::Not(Box::new(SearchCriterion::Unread)),
+                SearchCriterion::Flagged,
+                SearchCriterion::HasAttachment,
+            ]
+        );
     }
 
     #[test]

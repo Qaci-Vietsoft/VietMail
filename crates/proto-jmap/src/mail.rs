@@ -672,7 +672,11 @@ mod tests {
         );
         assert_eq!(search_filter(&[SearchCriterion::HasAttachment], None, None), json!({"hasAttachment": true}));
         assert_eq!(
-            search_filter(&[SearchCriterion::Not(Box::new(SearchCriterion::Text("quảng cáo".into()))), SearchCriterion::Flagged], None, None),
+            search_filter(
+                &[SearchCriterion::Not(Box::new(SearchCriterion::Text("quảng cáo".into()))), SearchCriterion::Flagged],
+                None,
+                None
+            ),
             json!({"operator": "AND", "conditions": [
                 {"operator": "NOT", "conditions": [{"text": "quảng cáo"}]},
                 {"hasKeyword": "$flagged"}

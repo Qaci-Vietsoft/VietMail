@@ -2388,7 +2388,7 @@ impl DesktopApp {
             (Tag::Scheduled, Done::Command(CommandResult::Outbox { item })) => {
                 self.compose = None;
                 let at = scheduled_for(&item, UtcTimestamp::from_millis(0)).map(texts::date_time).unwrap_or_default();
-                self.toast(format!("Đã hẹn gửi lúc {at}. Có thể hủy trong Hộp thư đi."), false);
+                self.toast(crate::send_later::scheduled_toast(&at, item.scheduled_locally), false);
                 self.dirty = true;
             }
             (Tag::Correspondents(account), Done::Query(QueryResult::Correspondents { people })) => {
@@ -3509,14 +3509,21 @@ impl DesktopApp {
 
     /// Stores a picked file for `draft`; it joins the draft's attachments when stored.
     /// Per-frame upkeep of the open compose window: whether "Viết lại" is offered (an AI
-    /// provider ready, not being set up), and the confirmed rewrite to run once the window has
-    /// nothing else in flight: the latest content is saved first, then rewritten.
+    /// provider ready, not being set up), whether the server can hold scheduled mail, and the
+    /// confirmed rewrite to run once the window has nothing else in flight: the latest content
+    /// is saved first, then rewritten.
     fn tick_compose(&mut self) {
         let ai_busy = self.ai_saving.is_some() || self.ai_link.is_some();
         let Some(c) = self.compose.as_mut() else { return };
         if !ai_busy {
             c.rewrite.offer(self.ai.get(&c.account).and_then(|(_, s)| s.ready()));
         }
+        // "Gửi sau" says whether the server holds the message or VietMail must stay open.
+        c.server_schedule = self
+            .accounts
+            .iter()
+            .find(|a| a.record.id == c.account)
+            .and_then(|a| a.record.capabilities.delayed_send.as_ref().map(|d| d.max_seconds));
         if c.pending() || c.queued_intent.is_some() {
             return;
         }
@@ -7786,6 +7793,7 @@ mod tests {
         rig.compose().text = "Em chao co, em xin nop bai muon.".into();
         // No AI set up: nothing is offered.
         rig.app.tick_compose();
+        assert_eq!(rig.compose().server_schedule, None, "the sample account cannot hold scheduled mail");
         assert!(!rig.compose().rewrite.offered());
         let provider = ActiveProvider { kind: vietmail_core_types::AiProviderKind::OpenAi, model: "gpt".into() };
         rig.app.ai.insert(account, (0, AiStatus::Ready(provider)));
@@ -7800,6 +7808,22 @@ mod tests {
         rig.until(|app| app.compose.as_ref().is_some_and(|c| !c.rewrite.busy()));
         assert_eq!(rig.compose().text, text);
         assert_eq!(rig.stored(draft).content.text, text, "the latest text was saved before asking");
+    }
+
+    #[test]
+    fn a_send_scheduled_on_this_machine_says_it_needs_vietmail_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        rig.new_draft();
+        rig.compose().to.push(vietmail_core_types::EmailAddress::new("binh.tran@vietsoft.vn"));
+        rig.compose().subject = "Hẹn gửi".into();
+        rig.compose().text = "Nội dung".into();
+        let at = crate::send_later::at_local(2031, 1, 2, 8, 0).unwrap();
+        rig.app.on_compose_intent(ComposeIntent::SendAt { at });
+        rig.until(|app| app.compose.is_none());
+        let toast = rig.app.toasts.iter().find(|t| t.text.starts_with("Đã hẹn gửi")).expect("a toast");
+        assert!(toast.text.contains("02/01/2031 08:00"), "{}", toast.text);
+        assert!(toast.text.contains(crate::send_later::ONLY_WHILE_OPEN), "{}", toast.text);
     }
 
     #[test]

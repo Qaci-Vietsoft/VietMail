@@ -224,6 +224,7 @@ impl Core {
             Command::SetPgpIdentity { account, certificate, signing, decryption } => {
                 self.cmd_set_pgp_identity(account, certificate, signing, decryption)
             }
+            Command::UseOwnPgpKey { account, certificate } => self.cmd_use_own_pgp_key(account, certificate),
             Command::ImportPublicKey { account, data } => self.cmd_import_public_key(account, &data),
             Command::ConfirmKeyFingerprint { account, fingerprint } => self.cmd_confirm_fingerprint(account, &fingerprint),
             Command::AllowRemoteImages { account, sender, allow } => self.cmd_allow_remote_images(account, &sender, allow),
@@ -359,6 +360,7 @@ impl Core {
             Query::AutoReply { account } => self.query_auto_reply(account),
             Query::ForwardingAlerts { account } => self.query_forwarding_alerts(account),
             Query::AiSettings { account } => self.query_ai_settings(account),
+            Query::OwnKeys { account } => self.query_own_keys(account),
             Query::Rules { account } => {
                 self.record(account)?;
                 Ok(QueryResult::Rules { rules: self.setting(account, crate::sync::RULES)?.unwrap_or_default() })

@@ -792,4 +792,17 @@ mod tests {
             Err(ErrorCode::CryptoUnsupported { feature: CryptoFeature::KeyType })
         );
     }
+
+    /// Cài đặt › Bảo mật lists the user's real "Personal" store (USB-token certificates are
+    /// propagated there). Machine-dependent: `cargo test -p vietmail-platform-win -- --ignored`.
+    #[test]
+    #[ignore = "reads the real Windows certificate store of this machine"]
+    fn the_personal_store_of_this_machine_is_listed() {
+        let keys = WindowsCertStore::default().list_keys().unwrap();
+        for k in &keys {
+            let info = vietmail_smime::certificate_info(&k.public).map(|i| i.metadata.subject);
+            println!("{} {:?}", k.handle.0, info);
+        }
+        println!("{} certificate(s) with a private key", keys.len());
+    }
 }

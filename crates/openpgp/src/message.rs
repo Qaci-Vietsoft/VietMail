@@ -56,7 +56,7 @@ fn malformed<E>(_: E) -> ErrorCode {
     ErrorCode::CryptoMalformed
 }
 
-fn own_certificate(bytes: &[u8]) -> Result<SignedPublicKey, ErrorCode> {
+pub(crate) fn own_certificate(bytes: &[u8]) -> Result<SignedPublicKey, ErrorCode> {
     keyring::parse_keys(bytes)?.into_iter().next().ok_or(ErrorCode::CryptoMalformed)
 }
 

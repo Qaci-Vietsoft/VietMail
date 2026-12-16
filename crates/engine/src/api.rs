@@ -204,6 +204,10 @@ pub enum Command {
     /// The account's OpenPGP certificate and the `gpg-agent` keygrips of its signing key and
     /// encryption subkey.
     SetPgpIdentity { account: AccountId, certificate: Vec<u8>, signing: KeyHandle, decryption: KeyHandle },
+    /// The account's own OpenPGP certificate (exported from Kleopatra): the keygrips of its
+    /// signing key and encryption subkey are found in `gpg-agent`, then as [`Command::SetPgpIdentity`]
+    /// ([`CommandResult::Keys`]). `crypto_identity_missing` when Gpg4win does not hold its secret key.
+    UseOwnPgpKey { account: AccountId, certificate: Vec<u8> },
     /// Adds OpenPGP public keys (armored or binary) to the keyring, `Unverified` until confirmed.
     ImportPublicKey { account: AccountId, data: Vec<u8> },
     /// The user compared the fingerprint out of band: the key becomes `Verified`.
@@ -624,6 +628,19 @@ pub enum Query {
     /// The account's AI provider and whether an API key is stored (the key itself never leaves
     /// the secret store).
     AiSettings { account: AccountId },
+    /// The account's own S/MIME certificate and OpenPGP key, and the certificates with a private
+    /// key in the Windows store (USB tokens included) that S/MIME can use ([`QueryResult::OwnKeys`]).
+    OwnKeys { account: AccountId },
+}
+
+/// A certificate with a private key in the Windows store (or on a USB token).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmimeCandidate {
+    /// For [`Command::SetSmimeIdentity`].
+    pub handle: KeyHandle,
+    pub metadata: CertMetadata,
+    /// The certificate allows Email Protection: only those can be chosen.
+    pub email_protection: bool,
 }
 
 /// A built-in template, for the template picker.
@@ -773,6 +790,14 @@ pub enum QueryResult {
     AutoReply { reply: Option<AutoReply>, available: bool },
     ForwardingAlerts { alerts: Vec<ForwardingAlert> },
     AiSettings { config: Option<AiProviderConfig>, has_api_key: bool },
+    /// `smime`/`pgp`: the identity in use (certificate, fingerprint), `None` when not set.
+    /// `candidates` is empty when the store cannot be read (then `store_error` says why).
+    OwnKeys {
+        smime: Option<CertMetadata>,
+        pgp: Option<String>,
+        candidates: Vec<SmimeCandidate>,
+        store_error: Option<ErrorCode>,
+    },
     /// Ranked, one entry per address, with the latest display name seen; at most 500.
     Correspondents { people: Vec<EmailAddress> },
 }

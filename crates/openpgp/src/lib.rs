@@ -15,6 +15,7 @@
 mod delegated;
 mod keyring;
 mod message;
+mod own_key;
 mod policy;
 
 pub use keyring::{KeyOrigin, KeyTrust, KeyringEntry, PublicKeyring};
@@ -22,4 +23,5 @@ pub use message::{
     Decrypted, OwnKey, Verification, VerifyContext, certificate_fingerprint, decrypt, encrypt_entity, sign_entity,
     verify_detached,
 };
+pub use own_key::own_key_handles;
 pub use policy::MIN_RSA_BITS;

@@ -20,7 +20,10 @@ use vietmail_ports::{CertChainVerifier, CertMetadata, KeyHandle, KeyInfo, KeyPro
 use vietmail_smime::{ContentCipher, Signer};
 use zeroize::Zeroizing;
 
-use crate::api::{CommandResult, Draft, MessageView, Pkcs12Password, SecureProtocol, SecurityOptions, SignatureView};
+use crate::api::{
+    CommandResult, Draft, MessageView, Pkcs12Password, QueryResult, SecureProtocol, SecurityOptions, SignatureView,
+    SmimeCandidate,
+};
 use crate::core::{Core, put_setting};
 use crate::protection::Assessment;
 
@@ -109,6 +112,13 @@ fn smime_deps(deps: Option<&CryptoDeps>) -> Result<&SmimeDeps, ErrorCode> {
 
 fn pgp_provider(deps: Option<&CryptoDeps>) -> Result<&dyn KeyProvider, ErrorCode> {
     deps.and_then(|deps| deps.pgp.as_deref()).ok_or(ErrorCode::PlatformFailure { service: PlatformService::GpgAgent })
+}
+
+/// A store certificate as offered for S/MIME (`None`: not a readable X.509 certificate).
+fn smime_candidate(key: KeyInfo) -> Option<SmimeCandidate> {
+    let metadata = vietmail_smime::certificate_info(&key.public).ok()?.metadata;
+    let email_protection = vietmail_smime::certificate_has_email_protection(&key.public).unwrap_or(false);
+    Some(SmimeCandidate { handle: key.handle, metadata, email_protection })
 }
 
 /// A verification that failed outright, as a report the reader can show.
@@ -463,6 +473,27 @@ impl Core {
             vec![put_setting(IDENTITY.into(), &identity, Vec::new())?, put_setting(PGP_KEYRING.into(), &keyring, Vec::new())?],
         )?;
         Ok(CommandResult::Keys { fingerprints: vec![fingerprint] })
+    }
+
+    pub(crate) fn cmd_use_own_pgp_key(&self, account: AccountId, certificate: Vec<u8>) -> Result<CommandResult, ErrorCode> {
+        self.record(account)?;
+        let provider = pgp_provider(self.crypto.as_ref())?;
+        let keys = self.blocking(|| provider.list_keys())?;
+        let (signing, decryption) = vietmail_openpgp::own_key_handles(&certificate, &keys)?;
+        self.cmd_set_pgp_identity(account, certificate, signing, decryption)
+    }
+
+    /// The identities in use and the Windows store's certificates S/MIME could use.
+    pub(crate) fn query_own_keys(&self, account: AccountId) -> Result<QueryResult, ErrorCode> {
+        self.record(account)?;
+        let identity = self.identity(account)?;
+        let pgp = identity.pgp.as_ref().and_then(|p| vietmail_openpgp::certificate_fingerprint(&p.certificate).ok());
+        let listed = smime_deps(self.crypto.as_ref()).and_then(|deps| self.blocking(|| deps.smime_keys.list_keys()));
+        let (candidates, store_error) = match listed {
+            Ok(keys) => (keys.into_iter().filter_map(smime_candidate).collect(), None),
+            Err(e) => (Vec::new(), Some(e)),
+        };
+        Ok(QueryResult::OwnKeys { smime: identity.smime.map(|s| s.metadata), pgp, candidates, store_error })
     }
 
     pub(crate) fn cmd_import_public_key(&self, account: AccountId, data: &[u8]) -> Result<CommandResult, ErrorCode> {

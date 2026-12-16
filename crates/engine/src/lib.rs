@@ -50,7 +50,7 @@ pub use api::{
     DomainEvent, Draft, DraftAttachment, DraftContent, DraftKind, DraftOrigin, EInvoiceCertificateCheck, EInvoiceCertificateChecks, EInvoiceCertificateStatus, EInvoiceView, EngineError, InvitationApproval,
     InvitationView, MailboxView, MessageView, SnoozedView, OriginAction, Pkcs12Password, Query, QueryResult, ReadReceiptReport,
     ReadReceiptRequest, ReportFormat, ReportKind,
-    ReviewResolution, SecureProtocol, SecurityOptions, SecurityPolicy, SendSchedule, SignatureBlock, SignatureView,
+    ReviewResolution, SecureProtocol, SecurityOptions, SecurityPolicy, SendSchedule, SignatureBlock, SignatureView, SmimeCandidate,
     Signatures, SyncReport, TemplateFieldInfo, TemplateInfo, ThreadSort, ThreadView, UnsubscribeOption,
 };
 pub use core::{EngineConfig, EngineDeps};

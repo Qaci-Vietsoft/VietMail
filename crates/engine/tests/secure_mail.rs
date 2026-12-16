@@ -133,9 +133,35 @@ fn pgp_handles(name: &str) -> (KeyHandle, KeyHandle) {
     (KeyHandle(hex(k.primary_key.fingerprint().as_bytes())), KeyHandle(hex(enc.key.fingerprint().as_bytes())))
 }
 
+/// A public key as `gpg-agent` lists it (`READKEY`): a canonical S-expression with its
+/// modulus or its public point.
+fn agent_sexp(key: &impl KeyDetails) -> Vec<u8> {
+    use pgp::ser::Serialize;
+    let bytes = key.public_params().to_bytes().unwrap();
+    let (kind, mpi) = match key.public_params() {
+        pgp::types::PublicParams::RSA(_) => ("rsa", &bytes[..]),
+        // Curve OID (length, then OID), then the point.
+        _ => ("ecc", &bytes[1 + usize::from(bytes[0])..]),
+    };
+    let len = usize::from(u16::from_be_bytes([mpi[0], mpi[1]])).div_ceil(8);
+    let value = &mpi[2..2 + len];
+    let name = if kind == "rsa" { "n" } else { "q" };
+    let mut out = format!("(10:public-key(3:{kind}(1:{name}{}:", value.len()).into_bytes();
+    out.extend_from_slice(value);
+    out.extend_from_slice(b")))");
+    out
+}
+
 impl KeyProvider for SoftAgent {
     fn list_keys(&self) -> Result<Vec<KeyInfo>, ErrorCode> {
-        Ok(Vec::new())
+        let mut keys = Vec::new();
+        for k in &self.keys {
+            keys.push(KeyInfo { handle: KeyHandle(hex(k.primary_key.fingerprint().as_bytes())), public: agent_sexp(&k.primary_key) });
+            for sub in &k.secret_subkeys {
+                keys.push(KeyInfo { handle: KeyHandle(hex(sub.key.fingerprint().as_bytes())), public: agent_sexp(&sub.key) });
+            }
+        }
+        Ok(keys)
     }
 
     fn sign_digest(&self, key: &KeyHandle, _: SignatureAlgorithm, digest: &[u8]) -> Result<Vec<u8>, ErrorCode> {
@@ -565,4 +591,65 @@ async fn openpgp_private_operations_report_a_missing_gpg_agent() {
     let view = read(&w, id).await;
     assert!(!view.decrypted);
     assert_eq!(view.problems, [expected]);
+}
+
+// ---- Cài đặt › Bảo mật: chọn khóa và chứng thư của mình
+
+/// The user picks their own exported certificate: the keys are found in `gpg-agent`, and mail
+/// to them decrypts.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_own_openpgp_key_is_found_in_gpg_agent_from_its_certificate() {
+    let w = world().await;
+    let alice_pub = fx("pgp/alice.pub.asc");
+    let fingerprint = vietmail_openpgp::certificate_fingerprint(&alice_pub).unwrap();
+    let CommandResult::Keys { fingerprints } =
+        w.h.exec(Command::UseOwnPgpKey { account: w.alice, certificate: alice_pub.clone() }).await
+    else {
+        panic!()
+    };
+    assert_eq!(fingerprints, std::slice::from_ref(&fingerprint));
+    let QueryResult::OwnKeys { pgp, .. } = w.h.query(Query::OwnKeys { account: w.alice }).await else { panic!() };
+    assert_eq!(pgp, Some(fingerprint));
+    // The handles found are the right ones: Bob's encrypted mail opens.
+    let raw = [headers("Bí mật", "own-key").as_bytes(), &pgp_from_bob("Content-Type: text/plain; charset=utf-8\r\n\r\nChào Alice\r\n")].concat();
+    let id = deliver_and_sync(&w, raw, "Bí mật").await;
+    let view = read(&w, id).await;
+    assert!(view.decrypted && view.problems.is_empty(), "{:?}", view.problems);
+
+    // Gpg4win without that secret key, or without gpg-agent at all: refused.
+    let bob_only = SoftAgent::with(&["bob"]).list_keys().unwrap();
+    assert_eq!(vietmail_openpgp::own_key_handles(&alice_pub, &bob_only), Err(ErrorCode::CryptoIdentityMissing));
+    let none = world_with_crypto(true, false).await;
+    assert_eq!(
+        none.h.try_exec(Command::UseOwnPgpKey { account: none.alice, certificate: alice_pub }).await,
+        Err(ErrorCode::PlatformFailure { service: PlatformService::GpgAgent })
+    );
+}
+
+/// Cài đặt › Bảo mật lists the Windows store's certificates; picking one sets it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_windows_store_certificates_are_listed_and_one_can_be_chosen() {
+    let w = world().await;
+    let QueryResult::OwnKeys { smime, candidates, store_error, .. } = w.h.query(Query::OwnKeys { account: w.alice }).await
+    else {
+        panic!()
+    };
+    assert_eq!((smime, store_error), (None, None));
+    let alice = vietmail_smime::certificate_info(&fx("smime/alice.der")).unwrap().metadata;
+    let names: Vec<&str> = candidates.iter().map(|c| c.handle.0.as_str()).collect();
+    assert_eq!(names, ["alice", "bob"]);
+    assert_eq!(candidates[0].metadata, alice);
+    assert!(candidates[0].email_protection);
+    w.h.exec(Command::SetSmimeIdentity { account: w.alice, handle: candidates[0].handle.clone() }).await;
+    let QueryResult::OwnKeys { smime, .. } = w.h.query(Query::OwnKeys { account: w.alice }).await else { panic!() };
+    assert_eq!(smime, Some(alice));
+
+    // Without the Windows store: nothing listed, and why.
+    let none = world_with_crypto(false, true).await;
+    let QueryResult::OwnKeys { candidates, store_error, .. } = none.h.query(Query::OwnKeys { account: none.alice }).await
+    else {
+        panic!()
+    };
+    assert!(candidates.is_empty());
+    assert_eq!(store_error, Some(ErrorCode::CryptoIdentityMissing));
 }

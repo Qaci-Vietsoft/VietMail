@@ -301,6 +301,8 @@ Khi đồng bộ tăng dần Hộp thư đến, engine chỉ báo thư vừa lư
 
 `NotificationKind::ScheduledSentLate { subject, scheduled_for }`: thư hẹn giờ do VietMail giữ (`scheduled_locally`, máy chủ không giữ hộ như Gmail) đã quá giờ hẹn từ 2 phút trở lên khi VietMail mở lại. Thư được gửi đúng một lần, rồi mới báo.
 
+Khóa của chính mình: `Command::UseOwnPgpKey { account, certificate }` nhận chứng thư OpenPGP xuất từ Kleopatra, tự tìm keygrip của khóa ký và khóa con giải mã trong `gpg-agent` (so khớp khóa công khai), rồi làm như `SetPgpIdentity`; `crypto_identity_missing` khi Gpg4win không giữ khóa riêng đó. `Query::OwnKeys { account }` → `QueryResult::OwnKeys { smime, pgp, candidates, store_error }`: chứng thư S/MIME và dấu vân tay OpenPGP đang dùng, cùng các chứng thư có khóa riêng trong kho "Personal" của Windows (gồm USB Token) để chọn bằng `SetSmimeIdentity`.
+
 Desktop đăng ký `VietSoft.VietMail` qua lối tắt `%APPDATA%\Microsoft\Windows\Start Menu\Programs\VietSoft\VietMail.lnk` trỏ đến tệp đang chạy. Mỗi thư mục dữ liệu có `desktop.pid`. Windows giữ quyền ghi độc quyền đến khi cửa sổ đóng. Tệp còn lại sau khi thoát không ngăn lần chạy kế tiếp. Khóa `LOCK` của kho dữ liệu vẫn có hiệu lực.
 
 `MailBackend::interrupt_idle()` trả về `true` khi cần tiếp tục chờ kết thúc IDLE song song với thao tác cục bộ. IMAP chỉ dùng lại kết nối sau phản hồi thành công. Nếu hủy giữa chừng thì bỏ kết nối. Chu kỳ kiểm tra Hộp thư đến vẫn là 5 giây.

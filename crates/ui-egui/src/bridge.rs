@@ -106,4 +106,39 @@ impl<T: Send + 'static> Bridge<T> {
     pub fn drain(&self) -> Vec<Update<T>> {
         self.rx.try_iter().collect()
     }
+
+    /// A handle for a window that runs its own engine jobs and reads their answers itself
+    /// (Cài đặt › Bảo mật), without a tag of the app's.
+    #[must_use]
+    pub fn link(&self) -> EngineLink {
+        EngineLink { runtime: Arc::clone(&self.runtime), host: Arc::clone(&self.host), wake: Arc::clone(&self.wake) }
+    }
+}
+
+/// Runs engine jobs for one window; each answer comes back on the job's own channel.
+#[derive(Clone)]
+pub struct EngineLink {
+    runtime: Arc<tokio::runtime::Runtime>,
+    host: Arc<Host>,
+    wake: Waker,
+}
+
+impl EngineLink {
+    /// Runs `job` on the engine runtime; its answer arrives on the returned channel (and wakes
+    /// the UI). Dropping the receiver drops the answer.
+    pub fn spawn<R, F, Fut>(&self, job: F) -> mpsc::Receiver<Result<R, ErrorCode>>
+    where
+        R: Send + 'static,
+        F: FnOnce(Arc<Host>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<R, ErrorCode>> + Send + 'static,
+    {
+        let (tx, rx) = mpsc::channel();
+        let host = Arc::clone(&self.host);
+        let wake = Arc::clone(&self.wake);
+        self.runtime.spawn(async move {
+            let _ = tx.send(job(host).await);
+            wake();
+        });
+        rx
+    }
 }

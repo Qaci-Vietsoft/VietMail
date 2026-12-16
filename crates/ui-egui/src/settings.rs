@@ -93,6 +93,9 @@ pub struct Settings {
     pub integrations: Option<Vec<Integration>>,
     /// Cài đặt › Trợ lý AI.
     pub ai: AiSetup,
+    /// Cài đặt › Bảo mật: your own S/MIME certificate and OpenPGP key (offered once the app
+    /// connects it: `own_keys.connect(account, bridge.link())`).
+    pub own_keys: crate::own_keys::OwnKeys,
 }
 
 /// The local side of secure mail: where domestic root certificates go, how many are there, and
@@ -166,6 +169,7 @@ impl Settings {
             veco: None,
             integrations: None,
             ai: AiSetup::default(),
+            own_keys: crate::own_keys::OwnKeys::default(),
         }
     }
 
@@ -463,6 +467,7 @@ impl Settings {
                     RichText::new("Khóa riêng được đưa vào kho chứng thư của Windows, không lưu trong VietMail.")
                         .weak(),
                 );
+                self.own_keys.smime_ui(ui);
                 if let Some(trust) = &trust {
                     ui.add_space(8.0);
                     anchors_note(ui, trust);
@@ -484,6 +489,7 @@ impl Settings {
                     ui.label("Khóa riêng OpenPGP nằm trong Gpg4win; VietMail chỉ nhờ gpg-agent ký và giải mã.");
                 }
             }
+            self.own_keys.pgp_ui(ui);
             ui.add_space(4.0);
             if ui.button("Nhập khóa công khai của người nhận…").clicked() {
                 intent = Some(SettingsIntent::ImportPublicKey);
@@ -500,6 +506,7 @@ impl Settings {
                 }
             });
         });
+        self.own_keys.note_ui(ui);
         section(ui, Icon::Globe, "Tổ chức", None, |ui| match &mut self.policy {
             None => {
                 ui.spinner();

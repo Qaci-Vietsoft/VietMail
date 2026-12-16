@@ -226,7 +226,7 @@ async fn the_demo_settings_labels_and_compose_actions_work_offline() {
     };
     engine.execute(Command::SetSignatures { account, signatures: signatures.clone() }).await.unwrap();
     assert_eq!(engine.query(Query::Signatures { account }).await.unwrap(), QueryResult::Signatures { signatures });
-    let policy = SecurityPolicy { organization_domains: vec!["vietsoft.vn".into()], authserv_id: None };
+    let policy = SecurityPolicy { organization_domains: vec!["vietsoft.vn".into()], authserv_id: None, ..SecurityPolicy::default() };
     engine.execute(Command::SetSecurityPolicy { account, policy: policy.clone() }).await.unwrap();
     assert_eq!(engine.query(Query::SecurityPolicy { account }).await.unwrap(), QueryResult::SecurityPolicy { policy });
 

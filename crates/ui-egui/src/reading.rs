@@ -7,6 +7,8 @@
 
 #[path = "reading_images.rs"]
 mod reading_images;
+#[path = "reading_remote.rs"]
+mod reading_remote;
 use reading_images::Images;
 
 use eframe::egui::{self, Color32, RichText, Ui};
@@ -123,6 +125,10 @@ pub enum ReadIntent {
     /// Hide from Hộp thư đến until the chosen time.
     Snooze {
         choice: SnoozeChoice,
+    },
+    /// Always (`allow`) or never show this sender's remote images.
+    SenderImages {
+        allow: bool,
     },
     /// Answer the sender's read receipt request.
     ReadReceipt {
@@ -342,7 +348,7 @@ pub fn action_bar(
             }
         }
         let more = widgets::icon_button(ui, Icon::More, "Thêm", 36.0);
-        more_menu(&more, summary, readable, context, &mut ask);
+        more_menu(&more, summary, readable, None, context, &mut ask);
         ui.add_space(6.0);
         if summary.pinned {
             icons::show(ui, Icon::Pin, 16.0, Palette::get(ui).muted_fg).on_hover_text("Đã ghim");
@@ -360,6 +366,7 @@ fn more_menu(
     anchor: &egui::Response,
     summary: &MessageSummary,
     readable: bool,
+    view: Option<&MessageView>,
     context: &ReadContext,
     ask: &mut impl FnMut(ReadIntent),
 ) {
@@ -434,6 +441,9 @@ fn more_menu(
                 ask(ReadIntent::FocusSender { focus: Focus::Other });
             }
         });
+        if let Some(view) = view {
+            reading_remote::menu_items(ui, summary.id, view, ask);
+        }
         if !context.quick_steps.is_empty() {
             SubMenuButton::new((icons::atom(Icon::Bolt, 16.0), "Thao tác nhanh")).ui(ui, |ui| {
                 for name in &context.quick_steps {
@@ -550,7 +560,7 @@ pub fn message(
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if with_menu {
                     let more = widgets::icon_button(ui, Icon::More, "Thao tác với thư này", 32.0);
-                    more_menu(&more, summary, view.is_some_and(Result::is_ok), context, &mut ask);
+                    more_menu(&more, summary, view.is_some_and(Result::is_ok), view.and_then(|v| v.as_ref().ok()), context, &mut ask);
                     for (icon, tip, i) in [
                         (Icon::Forward, "Chuyển tiếp", ReadIntent::Forward),
                         (Icon::ReplyAll, "Trả lời tất cả", ReadIntent::Reply { all: true }),
@@ -585,7 +595,7 @@ pub fn message(
                     }
                 }
                 let more = widgets::icon_button(ui, Icon::More, "Thao tác với thư này", 32.0);
-                more_menu(&more, summary, view.is_some_and(Result::is_ok), context, &mut ask);
+                more_menu(&more, summary, view.is_some_and(Result::is_ok), view.and_then(|v| v.as_ref().ok()), context, &mut ask);
             }
         });
     }
@@ -677,6 +687,7 @@ pub fn message(
             {
                 ask(ReadIntent::ExportInvoices);
             }
+            reading_remote::bar(ui, summary.id, view, &mut ask);
             ui.add_space(2.0);
             widgets::card(ui, |ui| {
                 ui.style_mut()
@@ -1490,6 +1501,7 @@ mod tests {
             unsubscribe: None,
             invitation: None,
             read_receipt: None,
+            remote_images: Default::default(),
         }
     }
 

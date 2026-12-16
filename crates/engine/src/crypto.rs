@@ -21,8 +21,8 @@ use vietmail_smime::{ContentCipher, Signer};
 use zeroize::Zeroizing;
 
 use crate::api::{
-    CommandResult, Draft, MessageView, Pkcs12Password, QueryResult, SecureProtocol, SecurityOptions, SignatureView,
-    SmimeCandidate,
+    CommandResult, Draft, MessageView, Pkcs12Password, QueryResult, RemoteImagesStatus, SecureProtocol, SecurityOptions,
+    SignatureView, SmimeCandidate,
 };
 use crate::core::{Core, put_setting};
 use crate::protection::Assessment;
@@ -30,7 +30,6 @@ use crate::protection::Assessment;
 const IDENTITY: &str = "crypto/identity";
 const SMIME_CERTS: &str = "crypto/smime-certs";
 const PGP_KEYRING: &str = "crypto/pgp-keyring";
-const REMOTE_IMAGES: &str = "display/remote-images";
 /// Signed inside encrypted inside signed…: deeper nesting is not unwrapped.
 const MAX_NESTING: usize = 4;
 
@@ -354,9 +353,15 @@ impl Core {
         self.blocking(|| reading.walk(raw, false, true, 0));
         let Reading { parts, signatures, problems, collected, attachments, decrypted, inline_images, .. } = reading;
 
-        let allowed: Vec<String> = if pane { Vec::new() } else { self.setting(account, REMOTE_IMAGES)?.unwrap_or_default() };
+        let remote_images = self.remote_images_view(account, &record, raw, in_junk, decrypted)?;
+        // Print and speech keep to the "always show" list: an exported page loads nothing else.
+        let allowed = if pane { Vec::new() } else { self.image_senders_always(account)? };
         let options = RenderOptions {
-            allow_remote_images: pane || record.from.iter().any(|f| allowed.contains(&lower(f))),
+            allow_remote_images: if pane {
+                remote_images.status == RemoteImagesStatus::Shown
+            } else {
+                record.from.iter().any(|f| allowed.contains(&lower(f)))
+            },
             in_junk,
             has_decrypted_part: decrypted,
         };
@@ -421,6 +426,7 @@ impl Core {
             unsubscribe,
             invitation,
             read_receipt,
+            remote_images,
         })
     }
 
@@ -507,17 +513,6 @@ impl Core {
         let mut keyring = self.keyring(account)?;
         keyring.confirm(fingerprint)?;
         self.commit(account, vec![put_setting(PGP_KEYRING.into(), &keyring, Vec::new())?])?;
-        Ok(CommandResult::Done)
-    }
-
-    pub(crate) fn cmd_allow_remote_images(&self, account: AccountId, sender: &str, allow: bool) -> Result<CommandResult, ErrorCode> {
-        let sender = sender.to_ascii_lowercase();
-        let mut allowed: Vec<String> = self.setting(account, REMOTE_IMAGES)?.unwrap_or_default();
-        allowed.retain(|s| *s != sender);
-        if allow {
-            allowed.push(sender);
-        }
-        self.commit(account, vec![put_setting(REMOTE_IMAGES.into(), &allowed, Vec::new())?])?;
         Ok(CommandResult::Done)
     }
 

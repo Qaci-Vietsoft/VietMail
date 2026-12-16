@@ -294,7 +294,7 @@ async fn sender_outside_the_organisation_carries_an_external_warning() {
     // Default organisation: the account's own domain.
     assert_eq!(
         h.query(Query::SecurityPolicy { account: a }).await,
-        QueryResult::SecurityPolicy { policy: SecurityPolicy { organization_domains: vec!["company.edu.vn".into()], authserv_id: None } }
+        QueryResult::SecurityPolicy { policy: SecurityPolicy { organization_domains: vec!["company.edu.vn".into()], authserv_id: None, ..SecurityPolicy::default() } }
     );
     let external = read(&h, a, inbox_message(&h, a, "Hop dong")).await;
     assert_eq!(external.warnings, vec![PhishingWarning::ExternalSender { sender_domain: "gmail.com".into() }]);
@@ -302,14 +302,14 @@ async fn sender_outside_the_organisation_carries_an_external_warning() {
     assert!(!read(&h, a, inbox_message(&h, a, "Du an")).await.warnings.is_empty());
 
     // A configured list replaces the default.
-    let policy = SecurityPolicy { organization_domains: vec!["Company.edu.vn".into(), "partner.vn".into()], authserv_id: None };
+    let policy = SecurityPolicy { organization_domains: vec!["Company.edu.vn".into(), "partner.vn".into()], authserv_id: None, ..SecurityPolicy::default() };
     h.exec(Command::SetSecurityPolicy { account: a, policy }).await;
     assert!(read(&h, a, inbox_message(&h, a, "Du an")).await.warnings.is_empty());
     assert_eq!(read(&h, a, inbox_message(&h, a, "Hop dong")).await.warnings.len(), 1);
     assert_eq!(
         h.try_exec(Command::SetSecurityPolicy {
             account: a,
-            policy: SecurityPolicy { organization_domains: vec!["not a domain!".into()], authserv_id: None }
+            policy: SecurityPolicy { organization_domains: vec!["not a domain!".into()], authserv_id: None, ..SecurityPolicy::default() }
         })
         .await,
         Err(ErrorCode::InvalidInput { field: vietmail_core_types::InputField::Address })
@@ -332,7 +332,7 @@ async fn personal_gmail_skips_only_the_implicit_external_label() {
     let lookalike = read(&h, a, inbox_message(&h, a, "Lookalike")).await;
     assert!(matches!(lookalike.warnings.as_slice(), [PhishingWarning::HomographDomain { .. }]));
 
-    let policy = SecurityPolicy { organization_domains: vec!["gmail.com".into()], authserv_id: None };
+    let policy = SecurityPolicy { organization_domains: vec!["gmail.com".into()], authserv_id: None, ..SecurityPolicy::default() };
     h.exec(Command::SetSecurityPolicy { account: a, policy }).await;
     assert!(matches!(read(&h, a, news).await.warnings.as_slice(), [PhishingWarning::ExternalSender { .. }]));
     h.exec(Command::SetSecurityPolicy { account: a, policy: SecurityPolicy::default() }).await;
@@ -400,7 +400,7 @@ async fn dmarc_failure_hides_unsubscribe_and_is_reported() {
     // Without a trusted authserv-id, no verdict is read.
     assert_eq!(read(&h, a, id).await.auth_warnings, Vec::<AuthWarning>::new());
 
-    let policy = SecurityPolicy { organization_domains: Vec::new(), authserv_id: Some("MX.company.edu.vn".into()) };
+    let policy = SecurityPolicy { organization_domains: Vec::new(), authserv_id: Some("MX.company.edu.vn".into()), ..SecurityPolicy::default() };
     h.exec(Command::SetSecurityPolicy { account: a, policy }).await;
     let view = read(&h, a, id).await;
     assert_eq!(view.auth_warnings, vec![AuthWarning::DmarcFail]);

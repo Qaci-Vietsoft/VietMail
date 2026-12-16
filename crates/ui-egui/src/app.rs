@@ -3350,6 +3350,23 @@ impl DesktopApp {
                 }
             }
             ReadIntent::Snooze { choice } => self.snooze_messages(account, vec![message], choice),
+            ReadIntent::SenderImages { allow } => {
+                if let Some(sender) = self.records.get(&message).and_then(|r| r.from.first()).map(|f| f.addr.clone()) {
+                    let vouched = self
+                        .views
+                        .get(&message)
+                        .and_then(|v| v.as_ref().ok())
+                        .is_some_and(|v| v.remote_images.sender_vouched);
+                    let toast = match (allow, vouched) {
+                        (false, _) => "Sẽ không bao giờ hiện ảnh từ người gửi này.",
+                        (true, true) => "Sẽ luôn hiện ảnh từ người gửi này.",
+                        (true, false) => {
+                            "Đã ghi nhớ. Ảnh chỉ tự hiện khi máy chủ thư xác thực được người gửi này (DKIM/DMARC)."
+                        }
+                    };
+                    self.changed(toast, Some(message), Command::AllowRemoteImages { account, sender, allow });
+                }
+            }
         }
     }
 

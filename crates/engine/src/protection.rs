@@ -173,7 +173,7 @@ impl Core {
         // Stored in ASCII form, each once.
         let organization_domains = OrganizationDomains::new(&policy.organization_domains).as_slice().to_vec();
         let authserv_id = policy.authserv_id.map(|a| a.trim().to_ascii_lowercase()).filter(|a| !a.is_empty());
-        let stored = SecurityPolicy { organization_domains, authserv_id };
+        let stored = SecurityPolicy { organization_domains, authserv_id, remote_images: policy.remote_images };
         self.commit(account, vec![put_setting(SECURITY_POLICY.into(), &stored, Vec::new())?])?;
         Ok(CommandResult::Done)
     }

@@ -84,6 +84,48 @@ pub fn evaluate_authentication_results(headers: &[&str], authserv_id: &str) -> A
     summary
 }
 
+/// Whether the account's own receiving server vouches that the message really comes from
+/// `sender_domain`: its topmost header (see [`evaluate_authentication_results`]) has
+/// `dmarc=pass` for a `header.from` that is the sender's domain or a parent of it, or, when it
+/// gave no DMARC verdict at all, `dkim=pass` for such a `header.d` (or the domain of `header.i`).
+/// A DMARC verdict other than `pass` is never overruled by a signature. Comments and quoted
+/// strings cannot add a verdict. (Policy after MailCraft's `vouched`, written for VietMail.)
+#[must_use]
+pub fn sender_vouched(headers: &[&str], authserv_id: &str, sender_domain: &str) -> bool {
+    let sender_domain = sender_domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    if sender_domain.is_empty() || !sender_domain.is_ascii() {
+        return false;
+    }
+    let Some(top) = headers.first() else { return false };
+    let cleaned = strip_comments(top);
+    let mut sections = split_sections(&cleaned).into_iter();
+    let id = sections.next().and_then(|s| s.split_whitespace().next().map(str::to_owned)).unwrap_or_default();
+    if id.is_empty() || !id.eq_ignore_ascii_case(authserv_id.trim()) {
+        return false;
+    }
+    let clauses: Vec<Vec<&str>> = sections.map(|s| s.split_whitespace().collect()).collect();
+    let verdict = |words: &[&str]| {
+        let (method, result) = words.first()?.split_once('=')?;
+        Some((method.split('/').next().unwrap_or_default().to_ascii_lowercase(), AuthResult::parse(result)))
+    };
+    let property = |words: &[&str], key: &str| {
+        words.iter().skip(1).find_map(|w| w.split_once('=').filter(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.trim_matches('"').to_owned()))
+    };
+    let stands_for = |judged: &str| {
+        let judged = judged.trim_end_matches('.').to_ascii_lowercase();
+        judged == sender_domain
+            || (judged.contains('.') && sender_domain.strip_suffix(judged.as_str()).is_some_and(|head| head.ends_with('.')))
+    };
+    let dmarc_given = clauses.iter().any(|w| verdict(w).is_some_and(|(m, _)| m == "dmarc"));
+    clauses.iter().any(|words| match verdict(words) {
+        Some((m, AuthResult::Pass)) if m == "dmarc" => property(words, "header.from").is_some_and(|d| stands_for(&d)),
+        Some((m, AuthResult::Pass)) if m == "dkim" && !dmarc_given => property(words, "header.d")
+            .or_else(|| property(words, "header.i").and_then(|i| i.rsplit_once('@').map(|(_, d)| d.to_owned())))
+            .is_some_and(|d| stands_for(&d)),
+        _ => false,
+    })
+}
+
 /// Removes RFC 5322 comments `( ... )`, nested, outside quoted strings.
 fn strip_comments(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -185,9 +227,27 @@ mod tests {
         assert!(!evaluate_authentication_results(&["mx.vietmail.example.evil; dmarc=pass"], OURS).trusted);
     }
 
+    #[test]
+    fn vouched_needs_the_own_servers_pass_for_the_senders_domain() {
+        let v = |h: &str, d: &str| sender_vouched(&[h], OURS, d);
+        assert!(v("mx.vietmail.example; dmarc=pass header.from=shop.example", "shop.example"));
+        assert!(v("mx.vietmail.example; dmarc=pass header.from=shop.example", "news.shop.example"), "parent domain");
+        assert!(!v("mx.vietmail.example; dmarc=pass header.from=shop.example", "evilshop.example"));
+        assert!(!v("mx.vietmail.example; dmarc=pass header.from=example", "shop.example"), "a bare label stands for nobody");
+        assert!(!v("mx.vietmail.example; dmarc=fail header.from=shop.example; dkim=pass header.d=shop.example", "shop.example"));
+        assert!(v("mx.vietmail.example; spf=pass; dkim=pass header.i=@shop.example", "shop.example"), "DKIM without DMARC");
+        assert!(!v("mx.vietmail.example; dkim=pass header.d=other.example", "shop.example"));
+        assert!(!v("mx.vietmail.example; spf=pass smtp.mailfrom=shop.example", "shop.example"), "SPF alone is not enough");
+        assert!(!v("mx.vietmail.example (dmarc=pass header.from=shop.example); spf=pass", "shop.example"), "comment");
+        assert!(!v("fake.mx; dmarc=pass header.from=shop.example", "shop.example"), "not our server");
+        assert!(!sender_vouched(&["fake.mx; dmarc=pass header.from=a.example", "mx.vietmail.example; dmarc=pass header.from=a.example"], OURS, "a.example"));
+        assert!(!sender_vouched(&[], OURS, "a.example"));
+    }
+
     proptest! {
         #[test]
         fn never_panics(h in any::<String>(), id in "[a-z.]{1,20}") {
+            let _ = sender_vouched(&[&h], &id, "a.example");
             let _ = evaluate_authentication_results(&[&h], &id);
         }
     }

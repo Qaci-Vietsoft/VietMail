@@ -212,7 +212,9 @@ pub enum Command {
     ImportPublicKey { account: AccountId, data: Vec<u8> },
     /// The user compared the fingerprint out of band: the key becomes `Verified`.
     ConfirmKeyFingerprint { account: AccountId, fingerprint: String },
-    /// Allow this sender's remote images in print output. Ordinary reading already permits them.
+    /// `allow`: always show this sender's remote images (reading pane and print). Counts in the
+    /// reading pane only while the account's server vouches for the sender (DKIM / DMARC pass).
+    /// `!allow`: never show them. Either replaces the other.
     AllowRemoteImages { account: AccountId, sender: String, allow: bool },
     /// The account's sender-checking settings.
     SetSecurityPolicy { account: AccountId, policy: SecurityPolicy },
@@ -314,6 +316,45 @@ pub struct SecurityPolicy {
     /// Without it no SPF / DMARC verdict is trusted (and none is reported).
     #[serde(default)]
     pub authserv_id: Option<String>,
+    /// Whether the reading pane loads remote images by itself.
+    #[serde(default)]
+    pub remote_images: RemoteImagesMode,
+}
+
+/// The "Ảnh từ xa" setting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteImagesMode {
+    /// Luôn hiện: like other mail apps.
+    #[default]
+    Always,
+    /// Hỏi trước khi hiện: blocked until the user shows them.
+    Ask,
+}
+
+/// What the reading pane does with a message's remote images.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteImagesStatus {
+    /// They load (setting "Luôn hiện", or the sender is allowed and vouched for).
+    #[default]
+    Shown,
+    /// They wait for the user (setting "Hỏi trước khi hiện").
+    Ask,
+    /// The user never wants this sender's images.
+    SenderBlocked,
+    /// Junk or a decrypted message: never loaded, nothing overrides it.
+    Never,
+}
+
+/// The remote-image decision of a message, for the reading pane.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteImagesView {
+    pub status: RemoteImagesStatus,
+    /// The sender is on the "always show" list (whether or not it counts).
+    pub sender_allowed: bool,
+    /// The account's server says the sender's domain passed DKIM / DMARC.
+    pub sender_vouched: bool,
 }
 
 /// How unsubscribing from a mailing-list message would happen, once the user confirms.
@@ -549,6 +590,9 @@ pub struct MessageView {
     /// Absent in Junk, for the user's own messages, and once answered on any device.
     #[serde(default)]
     pub read_receipt: Option<ReadReceiptRequest>,
+    /// Whether the reading pane loads remote images, and why.
+    #[serde(default)]
+    pub remote_images: RemoteImagesView,
 }
 
 /// A read-only request.

@@ -37,6 +37,7 @@ mod messages;
 mod outbox;
 mod print;
 mod protection;
+mod remote_images;
 mod search;
 mod shared;
 mod snooze;
@@ -49,7 +50,7 @@ pub use api::{
     AccountStatus, AiApiKey, AccountView, AttachmentView, CalendarReply, CalendarSync, CloudLink, Command, CommandResult, Conflict,
     DomainEvent, Draft, DraftAttachment, DraftContent, DraftKind, DraftOrigin, EInvoiceCertificateCheck, EInvoiceCertificateChecks, EInvoiceCertificateStatus, EInvoiceView, EngineError, InvitationApproval,
     InvitationView, MailboxView, MessageView, SnoozedView, OriginAction, Pkcs12Password, Query, QueryResult, ReadReceiptReport,
-    ReadReceiptRequest, ReportFormat, ReportKind,
+    ReadReceiptRequest, RemoteImagesMode, RemoteImagesStatus, RemoteImagesView, ReportFormat, ReportKind,
     ReviewResolution, SecureProtocol, SecurityOptions, SecurityPolicy, SendSchedule, SignatureBlock, SignatureView, SmimeCandidate,
     Signatures, SyncReport, TemplateFieldInfo, TemplateInfo, ThreadSort, ThreadView, UnsubscribeOption,
 };

@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 
 use vietmail_core_types::{AccountId, EmailAddress, MailboxId, RuleId, UtcTimestamp};
-use vietmail_engine::{SecurityPolicy, SignatureBlock, Signatures};
+use vietmail_engine::{RemoteImagesMode, SecurityPolicy, SignatureBlock, Signatures};
 use vietmail_model::{Action, AutoReply, Condition, MatchMode, QuickAction, QuickStep, Rule, RuleField, TextOp};
 
 use crate::ai::{AiIntent, AiSetup};
@@ -74,6 +74,8 @@ pub struct Settings {
     pub quick_steps: Option<Vec<QuickStep>>,
     pub signatures: Option<(String, String)>,
     pub policy: Option<(String, String)>,
+    /// The policy as the engine last gave it (the remote-image choice saves on top of it).
+    saved_policy: Option<SecurityPolicy>,
     pfx_password: String,
     fingerprint: String,
     /// "Xóa cả dữ liệu trên máy" ticked (off by default: local mail is kept).
@@ -160,6 +162,7 @@ impl Settings {
             quick_steps: None,
             signatures: None,
             policy: None,
+            saved_policy: None,
             pfx_password: String::new(),
             fingerprint: String::new(),
             purge: false,
@@ -191,6 +194,7 @@ impl Settings {
 
     pub fn set_policy(&mut self, p: &SecurityPolicy) {
         self.policy = Some((p.organization_domains.join(", "), p.authserv_id.clone().unwrap_or_default()));
+        self.saved_policy = Some(p.clone());
     }
 
     /// Draws the window. `folders` are the account's folders the rules may move mail to.
@@ -444,9 +448,31 @@ impl Settings {
         }
     }
 
+    /// "Ảnh từ xa": saved as soon as it changes.
+    fn remote_images_section(&mut self, ui: &mut eframe::egui::Ui) -> Option<SettingsIntent> {
+        let mut intent = None;
+        section(ui, Icon::Image, "Ảnh từ xa", None, |ui| {
+            let Some(saved) = &mut self.saved_policy else {
+                ui.spinner();
+                return;
+            };
+            let mut mode = saved.remote_images;
+            ui.radio_value(&mut mode, RemoteImagesMode::Always, "Luôn hiện");
+            ui.radio_value(&mut mode, RemoteImagesMode::Ask, "Hỏi trước khi hiện");
+            ui.label(
+                "Ảnh từ xa có thể cho người gửi biết bạn đã mở thư. Thư rác và thư đã giải mã không bao giờ tải ảnh từ xa.",
+            );
+            if mode != saved.remote_images {
+                saved.remote_images = mode;
+                intent = Some(SettingsIntent::SavePolicy(saved.clone()));
+            }
+        });
+        intent
+    }
+
     fn security_tab(&mut self, ui: &mut eframe::egui::Ui) -> Option<SettingsIntent> {
         use eframe::egui::{RichText, TextEdit};
-        let mut intent = None;
+        let mut intent = self.remote_images_section(ui);
         let trust = self.trust.clone();
         section(
             ui,
@@ -537,7 +563,8 @@ impl Settings {
                         .map(str::to_lowercase)
                         .collect();
                     let authserv_id = Some(authserv.trim().to_owned()).filter(|a| !a.is_empty());
-                    intent = Some(SettingsIntent::SavePolicy(SecurityPolicy { organization_domains, authserv_id }));
+                    let remote_images = self.saved_policy.as_ref().map(|p| p.remote_images).unwrap_or_default();
+                    intent = Some(SettingsIntent::SavePolicy(SecurityPolicy { organization_domains, authserv_id, remote_images }));
                 }
             }
         });

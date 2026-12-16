@@ -22,7 +22,7 @@ pub mod student_templates;
 pub mod thread;
 pub mod triage;
 
-pub use auth_results::{AuthResult, AuthSummary, evaluate_authentication_results};
+pub use auth_results::{AuthResult, AuthSummary, evaluate_authentication_results, sender_vouched};
 pub use compose::{SalutationPart, attachment_mention, missing_salutation_parts, unquoted_text};
 pub use einvoice::{MAX_EINVOICE_BYTES, einvoice_csv, parse_einvoice};
 pub use labels::{LABEL_PREFIX, label_keyword};

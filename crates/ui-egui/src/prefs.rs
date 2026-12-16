@@ -43,6 +43,46 @@ pub enum Density {
     Compact,
 }
 
+/// Which inbox tab the list opens on (decision 8.3: Ưu tiên for new profiles).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxTab {
+    /// Ưu tiên: the default of a new profile.
+    #[default]
+    Focused,
+    /// Khác.
+    Other,
+    /// Tất cả: what every profile saw before the tab was remembered.
+    All,
+}
+
+impl InboxTab {
+    /// The tab of a profile whose saved preferences predate this field: it keeps "Tất cả".
+    fn legacy() -> Self {
+        Self::All
+    }
+
+    /// The list filter the tab stands for (`None`: every message).
+    #[must_use]
+    pub fn focus(self) -> Option<vietmail_model::Focus> {
+        match self {
+            Self::Focused => Some(vietmail_model::Focus::Focused),
+            Self::Other => Some(vietmail_model::Focus::Other),
+            Self::All => None,
+        }
+    }
+
+    /// The tab showing `focus`.
+    #[must_use]
+    pub fn from_focus(focus: Option<vietmail_model::Focus>) -> Self {
+        match focus {
+            Some(vietmail_model::Focus::Focused) => Self::Focused,
+            Some(vietmail_model::Focus::Other) => Self::Other,
+            None => Self::All,
+        }
+    }
+}
+
 /// Everything the window remembers between runs. Missing fields take their defaults and unknown
 /// fields from older builds (e.g. `undo_send_seconds`) are ignored, so saved files always load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,11 +93,20 @@ pub struct Prefs {
     pub density: Density,
     /// Group messages by conversation in the list (on by default).
     pub conversations: bool,
+    /// The inbox tab last shown. Missing from an older file: "Tất cả", as that profile had.
+    #[serde(default = "InboxTab::legacy")]
+    pub inbox_tab: InboxTab,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { theme: Theme::default(), pane: Pane::default(), density: Density::default(), conversations: true }
+        Self {
+            theme: Theme::default(),
+            pane: Pane::default(),
+            density: Density::default(),
+            conversations: true,
+            inbox_tab: InboxTab::default(),
+        }
     }
 }
 
@@ -69,9 +118,28 @@ impl Prefs {
     }
 
     /// The saved preferences, or the defaults when there are none or the file is unreadable.
+    ///
+    /// Without a preferences file, a profile that already has accounts (`servers.json`, written
+    /// by v0.1.0 which saved preferences only once changed) keeps the "Tất cả" tab it had; only
+    /// a new profile opens on "Ưu tiên".
     #[must_use]
     pub fn load(data_dir: &Path) -> Self {
-        std::fs::read(Self::path(data_dir)).ok().map_or_else(Self::default, |bytes| Self::parse(&bytes))
+        std::fs::read(Self::path(data_dir)).ok().map_or_else(
+            || {
+                if data_dir.join(vietmail_host::SERVERS_FILE).exists() {
+                    Self { inbox_tab: InboxTab::legacy(), ..Self::default() }
+                } else {
+                    Self::default()
+                }
+            },
+            |bytes| Self::parse(&bytes),
+        )
+    }
+
+    /// Whether the preferences file exists (a first run has none until it is written).
+    #[must_use]
+    pub fn saved(data_dir: &Path) -> bool {
+        Self::path(data_dir).exists()
     }
 
     /// Preferences from the file's bytes: corrupt JSON gives the defaults, unknown fields are
@@ -110,7 +178,13 @@ mod tests {
     #[test]
     fn preferences_round_trip_through_the_data_directory() {
         let dir = tempfile::tempdir().unwrap();
-        let prefs = Prefs { theme: Theme::Dark, pane: Pane::Bottom, density: Density::Compact, conversations: false };
+        let prefs = Prefs {
+            theme: Theme::Dark,
+            pane: Pane::Bottom,
+            density: Density::Compact,
+            conversations: false,
+            inbox_tab: InboxTab::Other,
+        };
         prefs.save(dir.path()).unwrap();
         assert_eq!(Prefs::load(dir.path()), prefs);
         assert!(!dir.path().join("ui-prefs.json.tmp").exists(), "the temporary file is renamed away");
@@ -132,13 +206,16 @@ mod tests {
         assert_eq!(Prefs::parse(br#"{"theme":"purple"}"#), Prefs::default(), "an unknown value is not guessed");
         let defaults = Prefs::default();
         assert_eq!(defaults.theme, Theme::Light);
-        assert_eq!((defaults.pane, defaults.density, defaults.conversations), (Pane::Right, Density::Comfortable, true));
+        assert_eq!(
+            (defaults.pane, defaults.density, defaults.conversations),
+            (Pane::Right, Density::Comfortable, true)
+        );
     }
 
     #[test]
     fn missing_fields_keep_their_defaults() {
         let prefs = Prefs::parse(br#"{"theme":"dark"}"#);
-        assert_eq!(prefs, Prefs { theme: Theme::Dark, ..Prefs::default() });
+        assert_eq!(prefs, Prefs { theme: Theme::Dark, inbox_tab: InboxTab::All, ..Prefs::default() });
         assert!(prefs.conversations, "old prefs without conversations default to true");
     }
 
@@ -148,13 +225,19 @@ mod tests {
         let prefs = Prefs::parse(legacy);
         assert_eq!(
             prefs,
-            Prefs { theme: Theme::Dark, pane: Pane::Bottom, density: Density::Compact, conversations: true }
+            Prefs {
+                theme: Theme::Dark,
+                pane: Pane::Bottom,
+                density: Density::Compact,
+                conversations: true,
+                inbox_tab: InboxTab::All,
+            }
         );
 
         // Out-of-range or unexpected legacy values are also ignored without failing the file.
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(Prefs::path(dir.path()), br#"{"theme":"dark","undo_send_seconds":600}"#).unwrap();
-        assert_eq!(Prefs::load(dir.path()), Prefs { theme: Theme::Dark, ..Prefs::default() });
+        assert_eq!(Prefs::load(dir.path()), Prefs { theme: Theme::Dark, inbox_tab: InboxTab::All, ..Prefs::default() });
     }
 
     #[test]
@@ -165,5 +248,34 @@ mod tests {
         let loaded = Prefs::load(dir.path());
         assert!(!loaded.conversations);
         assert_eq!(loaded, prefs);
+    }
+
+    #[test]
+    fn a_new_profile_opens_on_the_focused_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!Prefs::saved(dir.path()));
+        let prefs = Prefs::load(dir.path());
+        assert_eq!(prefs.inbox_tab, InboxTab::Focused);
+        assert_eq!(prefs.inbox_tab.focus(), Some(vietmail_model::Focus::Focused));
+        prefs.save(dir.path()).unwrap();
+        assert!(Prefs::saved(dir.path()));
+        assert_eq!(Prefs::load(dir.path()).inbox_tab, InboxTab::Focused, "the first save records the tab");
+    }
+
+    #[test]
+    fn an_existing_profile_keeps_its_tab() {
+        // v0.1.0 with accounts but no preferences file (it was only written once changed).
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(vietmail_host::SERVERS_FILE), b"{}").unwrap();
+        assert_eq!(Prefs::load(dir.path()).inbox_tab, InboxTab::All);
+        // A preferences file from v0.1.0, without the field.
+        std::fs::write(Prefs::path(dir.path()), br#"{"theme":"light","conversations":true}"#).unwrap();
+        assert_eq!(Prefs::load(dir.path()).inbox_tab, InboxTab::All);
+        // A saved choice wins over both.
+        for tab in [InboxTab::Focused, InboxTab::Other, InboxTab::All] {
+            Prefs { inbox_tab: tab, ..Prefs::default() }.save(dir.path()).unwrap();
+            assert_eq!(Prefs::load(dir.path()).inbox_tab, tab);
+            assert_eq!(InboxTab::from_focus(tab.focus()), tab);
+        }
     }
 }

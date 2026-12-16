@@ -33,7 +33,7 @@ use crate::icons::{self, Icon};
 use crate::outbox::{
     self, OutboxNotice, OutboxTracker, UNDO_SEND_SECONDS, UncertainAction, UncertainEffect, UncertainSendState,
 };
-use crate::prefs::{Prefs, Theme};
+use crate::prefs::{InboxTab, Prefs, Theme};
 use crate::reading::{self, MessageSummary, ReadContext, ReadIntent};
 use crate::search::{self, DateRange, FromFilter, SearchFilters};
 use crate::settings::{Settings, SettingsIntent};
@@ -1040,7 +1040,7 @@ impl DesktopApp {
             hits: None,
             sort: ThreadSort::DateDesc,
             pinned_first: true,
-            focus: None,
+            focus: prefs.inbox_tab.focus(),
             quick_steps: Vec::new(),
             pane: prefs.pane,
             density: prefs.density,
@@ -1109,6 +1109,13 @@ impl DesktopApp {
             ai_link: None,
             ai_attempt: 0,
         };
+        if !Prefs::saved(&app.data_dir) {
+            // Record the first run's choices (the inbox tab above all) so that adding an account
+            // later does not make this profile look like an older one.
+            if let Err(e) = prefs.save(&app.data_dir) {
+                app.toast(format!("Không lưu được tùy chọn giao diện vào {}: {e}", app.data_dir.display()), true);
+            }
+        }
         for note in notes {
             app.toast(note, false);
         }
@@ -3857,6 +3864,7 @@ impl DesktopApp {
             pane: self.pane,
             density: self.density,
             conversations: self.conversations,
+            inbox_tab: InboxTab::from_focus(self.focus),
         }
     }
 
@@ -6616,6 +6624,24 @@ mod tests {
         rig.app.on_uncertain_action(UncertainAction::OpenSent { account: rig.account, item });
         assert_eq!(rig.app.mailbox, Some(sent_id), "Mở Đã gửi opens the Sent folder");
         assert_eq!(rig.app.uncertain_sends.items().len(), 1, "prompt stays until the user chooses Gửi lại or Bỏ thư");
+    }
+
+    #[test]
+    fn a_new_profile_opens_the_inbox_on_uu_tien_and_remembers_the_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut rig = Rig::open(dir.path());
+            assert_eq!(rig.app.focus, Some(vietmail_model::Focus::Focused), "decision 8.3: Ưu tiên by default");
+            assert!(Prefs::saved(dir.path()), "the first run records its tab");
+            rig.app.focus = None;
+            rig.app.persist_prefs();
+            let Rig { app, runtime, host, .. } = rig;
+            drop(app);
+            drop(host);
+            Arc::try_unwrap(runtime).expect("the app let go of the runtime").shutdown_timeout(Duration::from_secs(5));
+        }
+        let rig = Rig::open(dir.path());
+        assert_eq!(rig.app.focus, None, "Tất cả, as the user left it");
     }
 
     #[test]

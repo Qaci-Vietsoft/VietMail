@@ -178,7 +178,7 @@ pub const GROUPS: &[EmojiGroup] = &[
     EmojiGroup {
         name: "Trái tim",
         emoji: &[
-            e("❤", "tim đỏ yêu thương red heart love"),
+            e("❤", "tim đỏ trái tim yêu thương red heart love"),
             e("🧡", "tim cam orange heart"),
             e("💛", "tim vàng yellow heart"),
             e("💚", "tim xanh lá green heart"),
@@ -350,7 +350,7 @@ pub const GROUPS: &[EmojiGroup] = &[
             e("🍚", "cơm rice"),
             e("🍱", "cơm hộp bento lunch box"),
             e("🥖", "bánh mì bread baguette"),
-            e("🍕", "pizza"),
+            e("🍕", "pizza bánh food"),
             e("🍔", "bánh kẹp hamburger burger"),
             e("🍰", "bánh ngọt cake"),
             e("🍦", "kem ice cream"),

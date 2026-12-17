@@ -11,18 +11,38 @@ use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
 /// Phrases saying a file is attached, folded (lower case, no diacritics, `đ` → `d`).
+/// `file đính kèm` / `tệp đính kèm` are found through `đính kèm`. A bare `kèm theo` ("along
+/// with") is too common to count on its own: only with what is attached around it.
 const ATTACHMENT_PHRASES: &[&[&str]] = &[
     &["dinh", "kem"],
     &["tep", "kem"],
     &["gui", "kem"],
     &["file", "kem"],
-    &["kem", "theo"],
+    &["tai", "lieu", "kem"],
+    &["kem", "theo", "file"],
+    &["kem", "theo", "tep"],
+    &["kem", "theo", "bai"],
+    &["kem", "theo", "bao", "cao"],
+    &["kem", "theo", "tai", "lieu"],
+    &["kem", "theo", "ho", "so"],
+    &["kem", "theo", "hinh"],
+    &["kem", "theo", "day"],
     &["xem", "file"],
     &["attached"],
     &["attachment"],
     &["attachments"],
     &["attaching"],
     &["enclosed"],
+];
+
+/// Words that, just before an attachment phrase in the same clause, say there is no file
+/// (`không đính kèm`, `không cần gửi kèm`), folded.
+const NEGATIONS_VI: &[&str] = &["khong", "ko", "chang", "cha"];
+/// The same in English (`no attachment`, `isn't attached`), without apostrophes. They count
+/// only as typed in plain ASCII, so `nó đính kèm` ("it is attached") is not `no`.
+const NEGATIONS_EN: &[&str] = &[
+    "no", "not", "without", "never", "nothing", "dont", "doesnt", "didnt", "isnt", "arent", "wasnt", "werent",
+    "havent", "hasnt", "wont", "cant", "cannot",
 ];
 
 const GREETINGS: &[&[&str]] = &[&["kinh", "gui"], &["kinh", "thua"], &["thua"], &["dear"]];
@@ -85,15 +105,30 @@ fn is_history_marker(line: &str) -> bool {
     folded.contains("original message") || folded.contains("forwarded message")
 }
 
-/// The first attachment phrase of the subject, else of the new body text, as written there.
+/// The first attachment phrase of the subject, else of the new body text (without the quoted
+/// history and anything below a `-- ` signature separator), as written there. A phrase
+/// negated just before it (`không đính kèm`, `not attached`) does not count.
 #[must_use]
 pub fn attachment_mention(subject: &str, body: &str) -> Option<String> {
-    let body = unquoted_text(body);
+    let body = without_signature(&unquoted_text(body));
     [subject, body.as_str()].into_iter().find_map(|text| {
         let folded = fold(text);
-        let (start, end) = folded.find_first(ATTACHMENT_PHRASES)?;
+        let (start, end) = folded.find_first_where(ATTACHMENT_PHRASES, |at| !folded.negated_before(at))?;
         Some(text[start..end].to_owned())
     })
+}
+
+/// `text` up to its RFC 3676 signature separator line (`-- `, or `--` as often typed).
+fn without_signature(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        if line.trim_end() == "--" {
+            break;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
 }
 
 /// A part of the standard structure of a formal Vietnamese e-mail.
@@ -160,9 +195,14 @@ fn fold(text: &str) -> Folded {
 impl Folded {
     /// Byte range (in the original) of the earliest whole-word match of any phrase.
     fn find_first(&self, phrases: &[&[&str]]) -> Option<(usize, usize)> {
+        self.find_first_where(phrases, |_| true)
+    }
+
+    /// [`Self::find_first`] among the matches whose start (in folded chars) passes `keep`.
+    fn find_first_where(&self, phrases: &[&[&str]], keep: impl Fn(usize) -> bool) -> Option<(usize, usize)> {
         (0..self.chars.len()).find_map(|start| {
             let after_word = start.checked_sub(1).and_then(|p| self.chars.get(p)).is_some_and(|c| c.is_alphanumeric());
-            if after_word {
+            if after_word || !keep(start) {
                 return None;
             }
             phrases.iter().find_map(|words| {
@@ -170,6 +210,38 @@ impl Folded {
                 Some((self.spans.get(start)?.0, self.spans.get(end.checked_sub(1)?)?.1))
             })
         })
+    }
+
+    /// Whether one of the two words before `pos`, in the same clause (no punctuation between),
+    /// is a negation.
+    fn negated_before(&self, pos: usize) -> bool {
+        let mut words: Vec<(String, bool)> = Vec::new();
+        let (mut word, mut ascii) = (String::new(), true);
+        for i in (0..pos).rev() {
+            let Some(&c) = self.chars.get(i) else { break };
+            if c.is_alphanumeric() {
+                word.insert(0, c);
+                ascii &= self.spans.get(i).is_some_and(|(a, b)| b - a == 1);
+            } else if c == '\'' || c == '\u{2019}' {
+                // `don't`, `isn’t`: the apostrophe stays inside the word and is dropped.
+            } else if c == ' ' {
+                if !word.is_empty() {
+                    words.push((std::mem::take(&mut word), ascii));
+                    ascii = true;
+                    if words.len() == 2 {
+                        break;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        if !word.is_empty() && words.len() < 2 {
+            words.push((word, ascii));
+        }
+        words
+            .iter()
+            .any(|(w, ascii)| NEGATIONS_VI.contains(&w.as_str()) || (*ascii && NEGATIONS_EN.contains(&w.as_str())))
     }
 
     /// The end (exclusive, in folded chars) of `words` starting at `pos`, separated by spaces
@@ -243,7 +315,7 @@ mod tests {
 
     #[test]
     fn whole_words_only() {
-        assert_eq!(attachment_mention("", "Tài liệu kèm theo đây").as_deref(), Some("kèm theo"));
+        assert_eq!(attachment_mention("", "Tài liệu kèm theo đây").as_deref(), Some("Tài liệu kèm"));
         assert_eq!(attachment_mention("", "unattached wording, reattaching"), None);
         assert_eq!(attachment_mention("", "Giải thưởng kèm"), None);
         assert_eq!(attachment_mention("", "kemtheo"), None);
@@ -257,6 +329,72 @@ mod tests {
         assert_eq!(attachment_mention("Fwd: Hợp đồng", fwd), None);
         let outlook = "OK\n-----Original Message-----\nThe contract is attached.";
         assert_eq!(attachment_mention("", outlook), None);
+    }
+
+    #[test]
+    fn every_spelling_is_found_with_and_without_tone_marks() {
+        for (text, found) in [
+            ("Em gửi bài trong tệp đính kèm.", "đính kèm"),
+            ("em gui bai trong tep dinh kem", "dinh kem"),
+            ("Thầy xem file đính kèm ạ", "xem file"),
+            ("File đính kèm là bản cuối.", "đính kèm"),
+            ("file dinh kem la ban cuoi", "dinh kem"),
+            ("Tệp đính kèm gồm 3 trang.", "đính kèm"),
+            ("Em gửi kèm bảng điểm.", "gửi kèm"),
+            ("em gui kem bang diem", "gui kem"),
+            ("Em nộp kèm theo file báo cáo.", "kèm theo file"),
+            ("em nop kem theo tep bao cao", "kem theo tep"),
+            ("Em nộp kèm theo bài tập lớn.", "kèm theo bài"),
+            ("Em nộp kèm theo báo cáo tuần.", "kèm theo báo cáo"),
+            ("em nop kem theo bao cao tuan", "kem theo bao cao"),
+            ("Em gửi thầy kèm theo đây.", "kèm theo đây"),
+            ("The slides are attached.", "attached"),
+            ("See the attachment below.", "attachment"),
+            ("Two attachments follow.", "attachments"),
+            ("Enclosed is my CV.", "Enclosed"),
+        ] {
+            assert_eq!(attachment_mention("", text).as_deref(), Some(found), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_bare_kem_theo_is_not_a_file() {
+        assert_eq!(attachment_mention("", "Giải thưởng kèm theo một chuyến đi."), None);
+        assert_eq!(attachment_mention("", "Em cảm ơn, kèm theo lời chúc sức khỏe."), None);
+        assert_eq!(attachment_mention("", "kem theo loi chuc"), None);
+    }
+
+    #[test]
+    fn a_negated_mention_does_not_count() {
+        assert_eq!(attachment_mention("", "Lần này em không đính kèm gì."), None);
+        assert_eq!(attachment_mention("", "lan nay em khong dinh kem gi"), None);
+        assert_eq!(attachment_mention("", "Thầy không cần gửi kèm tài liệu."), None);
+        assert_eq!(attachment_mention("", "em ko gui kem file"), None);
+        assert_eq!(attachment_mention("", "No attachment this time."), None);
+        assert_eq!(attachment_mention("", "Nothing is attached."), None);
+        assert_eq!(attachment_mention("", "The file isn't attached, it is on the drive."), None);
+        assert_eq!(attachment_mention("", "The file isn’t attached."), None);
+        // `nó` ("it") is not `no`.
+        assert_eq!(attachment_mention("", "Bài của nhóm, nó đính kèm ở dưới.").as_deref(), Some("đính kèm"));
+        // A negation in another clause, or a later real mention, still counts.
+        assert_eq!(attachment_mention("", "Không, em gửi kèm bài ạ.").as_deref(), Some("gửi kèm"));
+        let later = "Lần trước em không đính kèm, nay em gửi kèm bài.";
+        assert_eq!(attachment_mention("", later).as_deref(), Some("gửi kèm"));
+    }
+
+    #[test]
+    fn the_signature_does_not_count() {
+        let body = "Em chào thầy, em hỏi lịch thi ạ.\n\n-- \nNguyễn An\nXem file đính kèm trong mọi thư";
+        assert_eq!(attachment_mention("", body), None);
+        assert_eq!(attachment_mention("", "Chào chị\n--\nattachments are scanned"), None);
+        // Above the separator it still counts.
+        assert_eq!(attachment_mention("", "Em gửi kèm bài.\n-- \nAn").as_deref(), Some("gửi kèm"));
+    }
+
+    #[test]
+    fn quoted_lines_do_not_count_in_any_spelling() {
+        let reply = "Dạ em nhận được rồi ạ.\n\n> em gui kem bai\n> Enclosed is the form\n> kèm theo file\n";
+        assert_eq!(attachment_mention("Re: Bài tập", reply), None);
     }
 
     #[test]

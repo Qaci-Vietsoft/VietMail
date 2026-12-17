@@ -6,6 +6,7 @@
 //! the engine after each change and on every [`DomainEvent`], never patched locally.
 
 mod speech;
+mod sweep;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -202,7 +203,14 @@ pub enum Tag {
         revision: u64,
     },
     FolderMade,
-    Swept,
+    /// What a "Dọn thư" would move, counted before asking.
+    SweepTargets(Box<sweep::SweepAsk>),
+    /// A confirmed "Dọn thư" from `from` into `to`.
+    Swept {
+        account: AccountId,
+        from: MailboxId,
+        to: MailboxId,
+    },
     Invoices(MessageId),
     Matches(MessageId, u64),
     InvoiceReport {
@@ -348,8 +356,13 @@ enum UndoAction {
     Trash { account: AccountId, moves: Vec<FolderMove> },
     /// Messages moved with "Di chuyển": each goes back to the folder it left.
     Move { account: AccountId, moves: Vec<FolderMove> },
+    /// A "Dọn thư": messages back where they were, and the rule it saved for later mail removed.
+    Sweep { account: AccountId, moves: Vec<FolderMove>, rule: Option<vietmail_core_types::RuleId> },
     /// A label put on messages that did not have it: "Hoàn tác" takes it off them again.
     Label { account: AccountId, label: String, messages: Vec<MessageId> },
+    /// A message reported as spam or phishing: back where it was, `$junk` off
+    /// (`Command::UnreportMessage`).
+    Report { account: AccountId, message: MessageId, mailboxes: Vec<MailboxId>, notjunk: bool },
     /// Messages archived: each returns to Hộp thư đến (`Command::UnarchiveMessage`).
     Archive { account: AccountId, messages: Vec<MessageId> },
     /// A discarded draft kept in the engine during the 5-second undo window; `DiscardDraft` is
@@ -367,7 +380,13 @@ impl UndoAction {
     fn expire(self) -> Option<Command> {
         match self {
             Self::DiscardDraft { account, draft, .. } => Some(Command::DiscardDraft { account, draft }),
-            Self::Send(_) | Self::Trash { .. } | Self::Move { .. } | Self::Label { .. } | Self::Archive { .. } => None,
+            Self::Send(_)
+            | Self::Trash { .. }
+            | Self::Move { .. }
+            | Self::Sweep { .. }
+            | Self::Report { .. }
+            | Self::Label { .. }
+            | Self::Archive { .. } => None,
         }
     }
 }
@@ -1047,6 +1066,8 @@ pub struct DesktopApp {
     pending_link: Option<(String, reading::LinkRisk)>,
     /// Messages waiting for the "Xóa vĩnh viễn?" confirmation.
     pending_purge: Option<(AccountId, Vec<MessageId>)>,
+    /// "Dọn thư" counted and waiting for the user's yes ([`Self::sweep_dialog`]).
+    pending_sweep: Option<sweep::SweepAsk>,
     /// "Tạm ẩn › Chọn ngày giờ…" waiting for a time.
     snooze_pick: Option<SnoozePick>,
     /// Subjects of snoozed messages that came back since the last frame, toasted together.
@@ -1134,8 +1155,8 @@ impl DesktopApp {
             fetches: 0,
             record_fetch: HashMap::new(),
             hits: None,
-            sort: ThreadSort::DateDesc,
-            pinned_first: true,
+            sort: prefs.sort,
+            pinned_first: prefs.pinned_first,
             focus: prefs.inbox_tab.focus(),
             quick_steps: Vec::new(),
             pane: prefs.pane,
@@ -1190,6 +1211,7 @@ impl DesktopApp {
             server_search_busy: None,
             pending_link: None,
             pending_purge: None,
+            pending_sweep: None,
             snooze_pick: None,
             woke_up: Vec::new(),
             toasts: Vec::new(),
@@ -2294,7 +2316,7 @@ impl DesktopApp {
                         if on_server {
                             "Đã lưu bộ lọc lên máy chủ (Sieve).".to_owned()
                         } else {
-                            "Đã lưu bộ lọc: chạy trên máy này.".to_owned()
+                            "Đã lưu bộ lọc: chạy trên máy này khi VietMail đang mở, với thư mới.".to_owned()
                         }
                     }
                     Done::Command(CommandResult::SignaturesSaved { pushed }) => {
@@ -2365,9 +2387,11 @@ impl DesktopApp {
                 }
                 self.quick_steps = steps;
             }
-            (Tag::Swept, Done::Command(CommandResult::Swept { moved })) => {
-                self.toast(format!("Đã dọn {moved} thư vào Thùng rác."), false);
-                self.dirty = true;
+            (Tag::SweepTargets(ask), Done::Query(QueryResult::SweepTargets { messages })) => {
+                self.sweep_counted(*ask, &messages);
+            }
+            (Tag::Swept { account, from, to }, Done::Command(CommandResult::Swept { messages, rule, .. })) => {
+                self.swept(account, from, to, &messages, rule);
             }
             (Tag::Snoozed(account), Done::Query(QueryResult::Snoozed { items })) if Some(account) == self.account => {
                 self.snoozed = items;
@@ -3205,26 +3229,12 @@ impl DesktopApp {
                 let ids = self.conversation_of(message);
                 self.delete_messages(account, ids);
             }
-            ReadIntent::ReportSpam => {
-                self.remove_from_reader(message);
-                self.changed(
-                    "Đã báo cáo thư rác.",
-                    None,
-                    Command::ReportMessage { account, message, kind: ReportKind::Spam },
-                );
-            }
+            ReadIntent::ReportSpam => self.report_message(account, message, ReportKind::Spam),
             ReadIntent::NotJunk => {
                 self.remove_from_reader(message);
                 self.changed("Đã chuyển vào Hộp thư đến.", None, Command::MarkNotJunk { account, message });
             }
-            ReadIntent::ReportPhishing => {
-                self.remove_from_reader(message);
-                self.changed(
-                    "Đã báo cáo lừa đảo.",
-                    None,
-                    Command::ReportMessage { account, message, kind: ReportKind::Phishing },
-                );
-            }
+            ReadIntent::ReportPhishing => self.report_message(account, message, ReportKind::Phishing),
             ReadIntent::Print => self.command(Tag::Print, Command::ExportPrint { account, message }),
             ReadIntent::ImmersiveReader => {
                 self.query(Tag::ImmersiveReader(account, message), Query::ImmersiveReader { account, message })
@@ -3314,15 +3324,7 @@ impl DesktopApp {
                     Command::SetWorkflow { account, message, status, assignee },
                 );
             }
-            ReadIntent::Sweep { mode } => {
-                let sender = self.records.get(&message).and_then(|r| r.from.first().cloned());
-                let trash =
-                    self.mailboxes.iter().find(|m| m.record.role == Some(MailboxRole::Trash)).map(|m| m.record.id);
-                if let (Some(sender), Some(to), Some(mailbox)) = (sender, trash, self.mailbox) {
-                    self.close_reader();
-                    self.command(Tag::Swept, Command::Sweep { account, mailbox, sender, mode, to });
-                }
-            }
+            ReadIntent::Sweep { mode } => self.ask_sweep(account, message, mode),
             ReadIntent::FocusSender { focus } => {
                 if let Some(sender) = self.records.get(&message).and_then(|r| r.from.first().cloned()) {
                     let toast = match focus {
@@ -3720,6 +3722,8 @@ impl DesktopApp {
         let Some(account) = self.account else { return };
         let address = self.my_address().unwrap_or_default();
         let mut settings = Settings::new(account, address);
+        settings.rules_on_server =
+            self.accounts.iter().find(|a| a.record.id == account).map(|a| a.record.capabilities.sieve);
         settings.trust = Some(crate::settings::TrustSetup::detect(&self.data_dir));
         settings.own_keys.connect(account, self.bridge.link());
         settings.app_password.connect(account, &settings.address, self.bridge.link());
@@ -4059,6 +4063,8 @@ impl DesktopApp {
             density: self.density,
             conversations: self.conversations,
             inbox_tab: InboxTab::from_focus(self.focus),
+            sort: self.sort,
+            pinned_first: self.pinned_first,
         }
     }
 
@@ -5813,6 +5819,36 @@ impl DesktopApp {
         self.toast("Đã hoàn tác.", false);
     }
 
+    /// "Báo thư rác" / "Báo lừa đảo": into Thư rác with "Hoàn tác", which puts the message back
+    /// in the folders it was in. The report is only that move and the `$junk` flag.
+    fn report_message(&mut self, account: AccountId, message: MessageId, kind: ReportKind) {
+        let notjunk = Keyword::new(Keyword::NOTJUNK).ok();
+        let before = self.records.get(&message).map(|r| {
+            (r.mailboxes.iter().copied().collect::<Vec<_>>(), notjunk.as_ref().is_some_and(|k| r.keywords.contains(k)))
+        });
+        self.remove_from_reader(message);
+        self.changed("", None, Command::ReportMessage { account, message, kind });
+        let text = match kind {
+            ReportKind::Spam => "Đã báo cáo thư rác.",
+            ReportKind::Phishing => "Đã báo cáo lừa đảo.",
+        };
+        match before {
+            Some((mailboxes, notjunk)) if !mailboxes.is_empty() => {
+                self.undo_toast(text.to_owned(), UndoAction::Report { account, message, mailboxes, notjunk });
+            }
+            _ => self.toast(text, false),
+        }
+    }
+
+    /// Takes a report back: the message returns to its folders, `$junk` off.
+    fn undo_report(&mut self, action: &UndoAction) {
+        let UndoAction::Report { account, message, mailboxes, notjunk } = action else { return };
+        self.toasts.retain(|t| t.undo.as_ref() != Some(action));
+        let (account, message, mailboxes, notjunk) = (*account, *message, mailboxes.clone(), *notjunk);
+        self.changed("", None, Command::UnreportMessage { account, message, mailboxes, notjunk });
+        self.toast("Đã hoàn tác.", false);
+    }
+
     /// Marks `ids` as read (`read = true`) or unread (`read = false`) with one combined toast.
     fn set_messages_read(&mut self, account: AccountId, ids: Vec<MessageId>, read: bool) {
         if ids.is_empty() {
@@ -6225,8 +6261,10 @@ impl DesktopApp {
         match undo {
             Some(UndoAction::Send(target)) => self.undo_send(target),
             Some(action @ (UndoAction::Trash { .. } | UndoAction::Move { .. })) => self.undo_trash(&action),
+            Some(action @ UndoAction::Sweep { .. }) => self.undo_sweep(&action),
             Some(action @ UndoAction::Label { .. }) => self.undo_label(&action),
             Some(action @ UndoAction::Archive { .. }) => self.undo_archive(&action),
+            Some(action @ UndoAction::Report { .. }) => self.undo_report(&action),
             Some(action @ UndoAction::DiscardDraft { .. }) => self.undo_discard_draft(&action),
             None => {}
         }
@@ -6588,6 +6626,7 @@ impl DesktopApp {
         self.folder_window(&ctx);
         self.link_dialog(&ctx);
         self.purge_dialog(&ctx);
+        self.sweep_dialog(&ctx);
         self.snooze_pick_dialog(&ctx);
         self.show_speech(&ctx);
         self.toasts(&ctx);
@@ -7039,6 +7078,24 @@ mod tests {
     }
 
     #[test]
+    fn sap_xep_and_thu_ghim_len_dau_survive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut rig = Rig::open(dir.path());
+            assert_eq!((rig.app.sort, rig.app.pinned_first), (ThreadSort::DateDesc, true), "today's defaults");
+            rig.app.sort = ThreadSort::Subject;
+            rig.app.pinned_first = false;
+            rig.app.persist_prefs();
+            let Rig { app, runtime, host, .. } = rig;
+            drop(app);
+            drop(host);
+            Arc::try_unwrap(runtime).expect("the app let go of the runtime").shutdown_timeout(Duration::from_secs(5));
+        }
+        let rig = Rig::open(dir.path());
+        assert_eq!((rig.app.sort, rig.app.pinned_first), (ThreadSort::Subject, false), "as the user left them");
+    }
+
+    #[test]
     fn a_saved_draft_opens_again_from_thu_nhap_after_a_restart() {
         let dir = tempfile::tempdir().unwrap();
         let (draft, message) = {
@@ -7415,6 +7472,114 @@ mod tests {
         rig.app.mailbox = Some(trash);
         rig.app.on_read_intent(target, ReadIntent::Delete);
         assert_eq!(rig.app.pending_purge, Some((account, vec![target])));
+    }
+
+    /// "Dọn thư › Xóa tất cả" counts first and asks; once confirmed, everything from that sender
+    /// in the folder goes to Thùng rác and "Hoàn tác" brings it all back. With no folder open it
+    /// says why instead of doing nothing.
+    #[test]
+    fn sweep_asks_with_a_count_and_undo_brings_the_mail_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let account = rig.account;
+        rig.until(|app| {
+            app.mailbox.is_some()
+                && !app.records.is_empty()
+                && app.mailboxes.iter().any(|m| m.record.role == Some(MailboxRole::Trash))
+        });
+        let open = rig.app.mailbox.unwrap();
+        let trash =
+            rig.app.mailboxes.iter().find(|m| m.record.role == Some(MailboxRole::Trash)).map(|m| m.record.id).unwrap();
+        let target =
+            rig.app.records.values().find(|r| r.mailboxes.contains(&open) && !r.from.is_empty()).cloned().unwrap();
+        let sender = target.from[0].addr.to_ascii_lowercase();
+        let (runtime, host) = (Arc::clone(&rig.runtime), Arc::clone(&rig.host));
+        let theirs_in = move |mailbox: MailboxId| {
+            let q = Query::Messages { account, mailbox, page: vietmail_ports::Page { offset: 0, limit: 1000 } };
+            let QueryResult::Messages { messages } = runtime.block_on(host.engine().query(q)).unwrap() else {
+                panic!()
+            };
+            messages.into_iter().filter(|m| m.from.iter().any(|f| f.addr.eq_ignore_ascii_case(&sender))).count()
+        };
+        let before = theirs_in(open);
+        assert!(before >= 1);
+
+        // No folder (a label view): a plain explanation, nothing asked or moved.
+        rig.app.mailbox = None;
+        rig.app.on_read_intent(target.id, ReadIntent::Sweep { mode: vietmail_model::SweepMode::MoveAll });
+        assert!(rig.app.toasts.iter().any(|t| t.text == sweep::NEEDS_FOLDER));
+        rig.app.mailbox = Some(open);
+
+        rig.app.on_read_intent(target.id, ReadIntent::Sweep { mode: vietmail_model::SweepMode::MoveAll });
+        rig.until(|app| app.pending_sweep.is_some());
+        let ask = rig.app.pending_sweep.take().unwrap();
+        assert_eq!(ask.count, before, "the question says how many move");
+        assert_eq!(theirs_in(open), before, "nothing moves before the yes");
+
+        rig.app.confirm_sweep(ask);
+        rig.until(|app| app.toasts.iter().any(|t| matches!(t.undo, Some(UndoAction::Sweep { .. }))));
+        let undo = rig.app.toasts.iter().find_map(|t| t.undo.clone()).unwrap();
+        let UndoAction::Sweep { moves, rule: None, .. } = &undo else { panic!("{undo:?}") };
+        assert_eq!(moves.len(), before);
+        assert!(moves.iter().all(|m| m.from == open && m.to == trash));
+        assert_eq!(theirs_in(open), 0);
+
+        rig.app.undo_sweep(&undo);
+        assert!(rig.app.toasts.iter().all(|t| t.undo.is_none()));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while theirs_in(open) != before {
+            assert!(Instant::now() < deadline, "the engine did not move the mail back");
+            rig.app.handle(&rig.ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// "Báo thư rác" moves the message into Thư rác and offers "Hoàn tác", which puts it back in
+    /// the folder it left with `$junk` off.
+    #[test]
+    fn report_spam_offers_undo_that_puts_the_message_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let account = rig.account;
+        rig.until(|app| {
+            app.mailbox.is_some()
+                && !app.records.is_empty()
+                && app.mailboxes.iter().any(|m| m.record.role == Some(MailboxRole::Junk))
+        });
+        let open = rig.app.mailbox.unwrap();
+        let junk =
+            rig.app.mailboxes.iter().find(|m| m.record.role == Some(MailboxRole::Junk)).map(|m| m.record.id).unwrap();
+        let target = rig.app.records.values().find(|r| r.mailboxes.contains(&open)).cloned().expect("a message");
+        let (runtime, host, id) = (Arc::clone(&rig.runtime), Arc::clone(&rig.host), target.id);
+        let stored = move || {
+            let q = Query::Message { account, message: id };
+            let QueryResult::Message { message: Some(r) } = runtime.block_on(host.engine().query(q)).unwrap() else {
+                panic!("the message is still stored")
+            };
+            r
+        };
+        let wait = |rig: &mut Rig, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !done() {
+                assert!(Instant::now() < deadline, "the engine did not apply the change");
+                rig.app.handle(&rig.ctx);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let junk_kw = Keyword::new(Keyword::JUNK).unwrap();
+
+        rig.app.on_read_intent(target.id, ReadIntent::ReportSpam);
+        let undo = rig.app.toasts.iter().find_map(|t| t.undo.clone()).expect("Hoàn tác");
+        let UndoAction::Report { mailboxes, .. } = &undo else { panic!("{undo:?}") };
+        assert_eq!(mailboxes, &target.mailboxes.iter().copied().collect::<Vec<_>>());
+        wait(&mut rig, &|| stored().mailboxes.contains(&junk));
+
+        rig.app.undo_report(&undo);
+        assert!(rig.app.toasts.iter().all(|t| t.undo.is_none()));
+        wait(&mut rig, &|| {
+            let r = stored();
+            r.mailboxes.contains(&open) && !r.mailboxes.contains(&junk) && !r.keywords.contains(&junk_kw)
+        });
     }
 
     fn accounts(rig: &Rig) -> Vec<vietmail_engine::AccountView> {

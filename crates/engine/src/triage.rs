@@ -59,8 +59,39 @@ impl FocusContext {
 impl Core {
     // ---- Sweep -------------------------------------------------------------------------
 
+    /// The messages of `sender` in `mailbox` that a Sweep in `mode` moves now. With `to`, also
+    /// checks the move is allowed (a real Sweep); without, only the folder and the request.
+    pub(crate) fn sweep_plan(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+        sender: &EmailAddress,
+        mode: SweepMode,
+        to: Option<MailboxId>,
+    ) -> Result<Vec<MessageId>, ErrorCode> {
+        let rec = self.record(account)?;
+        let addr = sender.addr.trim().to_ascii_lowercase();
+        if !addr.contains('@') || to == Some(mailbox) || matches!(mode, SweepMode::KeepRecent { days: 0 }) {
+            return Err(bad_input());
+        }
+        self.mailbox(account, mailbox)?;
+        if let Some(to) = to {
+            self.mailbox(account, to)?;
+            self.require(&rec, &[mailbox], |r| r.may_remove_items)?;
+            self.require(&rec, &[to], |r| r.may_add_items)?;
+        }
+        let theirs: Vec<(MessageId, vietmail_core_types::UtcTimestamp)> = self
+            .messages_in(account, mailbox)?
+            .into_iter()
+            .filter(|m| m.from.iter().any(|f| f.addr.trim().eq_ignore_ascii_case(&addr)))
+            .map(|m| (m.id, m.received_at))
+            .collect();
+        Ok(sweep_targets(&theirs, mode, self.now()))
+    }
+
     /// Moves `sender`'s mail out of `mailbox` into `to` as `mode` says; `move_all_and_future`
-    /// also saves a rule for the mail still to come.
+    /// also saves a rule for the mail still to come. Answers what moved and that rule, so the
+    /// move can be taken back.
     pub(crate) async fn cmd_sweep(
         &self,
         account: AccountId,
@@ -69,29 +100,17 @@ impl Core {
         mode: SweepMode,
         to: MailboxId,
     ) -> Result<CommandResult, ErrorCode> {
-        let rec = self.record(account)?;
-        let addr = sender.addr.trim().to_ascii_lowercase();
-        if !addr.contains('@') || to == mailbox || matches!(mode, SweepMode::KeepRecent { days: 0 }) {
-            return Err(bad_input());
-        }
-        self.mailbox(account, mailbox)?;
-        self.mailbox(account, to)?;
-        self.require(&rec, &[mailbox], |r| r.may_remove_items)?;
-        self.require(&rec, &[to], |r| r.may_add_items)?;
-        let theirs: Vec<(MessageId, vietmail_core_types::UtcTimestamp)> = self
-            .messages_in(account, mailbox)?
-            .into_iter()
-            .filter(|m| m.from.iter().any(|f| f.addr.trim().eq_ignore_ascii_case(&addr)))
-            .map(|m| (m.id, m.received_at))
-            .collect();
-        let targets = sweep_targets(&theirs, mode, self.now());
+        let targets = self.sweep_plan(account, mailbox, sender, mode, Some(to))?;
         for id in &targets {
             self.cmd_move(account, *id, mailbox, to)?;
         }
+        let mut rule = None;
         if mode == SweepMode::MoveAllAndFuture {
+            let addr = sender.addr.trim().to_ascii_lowercase();
             let mut rules: Vec<Rule> = self.setting(account, RULES)?.unwrap_or_default();
+            let id = RuleId::new();
             rules.push(Rule {
-                id: RuleId::new(),
+                id,
                 name: format!("Dọn thư từ {addr}"),
                 enabled: true,
                 created_at: self.now(),
@@ -100,8 +119,9 @@ impl Core {
                 actions: vec![Action::MoveTo { mailbox: to }],
             });
             self.cmd_save_rules(account, rules).await?;
+            rule = Some(id);
         }
-        Ok(CommandResult::Swept { moved: u32::try_from(targets.len()).unwrap_or(u32::MAX) })
+        Ok(CommandResult::Swept { moved: u32::try_from(targets.len()).unwrap_or(u32::MAX), messages: targets, rule })
     }
 
     // ---- Quick Steps -------------------------------------------------------------------

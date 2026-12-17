@@ -244,6 +244,9 @@ impl Core {
             Command::ArchiveMessage { account, message } => self.cmd_archive(account, message).await,
             Command::UnarchiveMessage { account, message } => self.cmd_unarchive(account, message),
             Command::ReportMessage { account, message, kind } => self.cmd_report(account, message, kind),
+            Command::UnreportMessage { account, message, mailboxes, notjunk } => {
+                self.cmd_unreport(account, message, &mailboxes, notjunk)
+            }
             Command::MarkNotJunk { account, message } => self.cmd_not_junk(account, message),
             Command::Unsubscribe { account, message } => self.cmd_unsubscribe(account, message).await,
             Command::RespondToInvitation { account, message, response } => {
@@ -339,6 +342,9 @@ impl Core {
                 self.query_threads_by_label(account, &label, sort, pinned_first, page)
             }
             Query::QuickSteps { account } => self.query_quick_steps(account),
+            Query::SweepTargets { account, mailbox, sender, mode } => {
+                Ok(QueryResult::SweepTargets { messages: self.sweep_plan(account, mailbox, &sender, mode, None)? })
+            }
             Query::Correspondents { account } => self.query_correspondents(account),
             Query::SecurityPolicy { account } => Ok(QueryResult::SecurityPolicy { policy: self.sender_policy(account)? }),
             Query::StudentTemplates => Ok(Core::query_student_templates()),

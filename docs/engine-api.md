@@ -49,7 +49,7 @@ Thao tác trên thư được ghi cục bộ trước và đưa vào hàng đợ
 |---|---|---|
 | Tài khoản | `sync_now`, `resume_account` (sau khi đăng nhập lại), `remove_account {purge_local_data}`, `refresh_shared_mailboxes` | `synced` / `done` / `shared_mounted` |
 | Thư cũ | `load_older {account, mailbox, page_size}` (IMAP, nhãn Gmail, JMAP) | `older_loaded {loaded, more_on_server}` |
-| Thư | `set_keyword`, `move_message`, `delete_message`, `add_label`, `remove_label`, `set_pinned`, `archive_message`, `unarchive_message` (hoàn tác lưu trữ: về Inbox), `report_message {kind: spam\|phishing}`, `mark_not_junk` (đặt `$notjunk`, bỏ `$junk`, Junk → Inbox; chạy được ngoại tuyến), `unsubscribe`, `set_workflow` (hộp thư dùng chung) | `done` / `conflict` |
+| Thư | `set_keyword`, `move_message`, `delete_message`, `add_label`, `remove_label`, `set_pinned`, `archive_message`, `unarchive_message` (hoàn tác lưu trữ: về Inbox), `report_message {kind: spam\|phishing}`, `unreport_message {mailboxes, notjunk}` (hoàn tác báo cáo: bỏ `$junk`, về lại các thư mục cũ), `mark_not_junk` (đặt `$notjunk`, bỏ `$junk`, Junk → Inbox; chạy được ngoại tuyến), `unsubscribe`, `set_workflow` (hộp thư dùng chung) | `done` / `conflict` |
 | Tải | `load_body`, `open_server_hit` | `body` / `message` |
 | Đọc | `read_message` (giải mã, xác minh chữ ký, hiển thị an toàn EFAIL) | `reading {view: MessageView}` |
 | In | `export_print` (không cần dịch vụ in), `print_message` (qua `PrintService`) | `print {document, html}` |
@@ -58,7 +58,7 @@ Thao tác trên thư được ghi cục bộ trước và đưa vào hàng đợ
 | Thư mục | `create_folder`, `rename_folder`, `move_folder`, `delete_folder` | `mailbox` / `done` |
 | Bộ lọc | `save_rules` (Sieve nếu server hỗ trợ, ngược lại chạy ở client) | `rules_saved {on_server}` |
 | Tạm ẩn | `snooze {message, wake_at}`, `unsnooze {message}` | `done` |
-| Dọn thư | `sweep {mailbox, sender, mode: move_all\|move_all_and_future\|keep_latest\|keep_recent {days}, to}`, `set_focus_override {sender, focus: focused\|other\|null}` | `swept {moved}` / `done` |
+| Dọn thư | `sweep {mailbox, sender, mode: move_all\|move_all_and_future\|keep_latest\|keep_recent {days}, to}`, `set_focus_override {sender, focus: focused\|other\|null}` | `swept {moved, messages, rule}` / `done`; xem trước: truy vấn `sweep_targets {mailbox, sender, mode}` → `{messages}` |
 | Thao tác nhanh | `save_quick_steps {steps}`, `run_quick_step {name, message, mailbox}` | `done` |
 | Xác nhận đã đọc | `send_read_receipt {message}`, `decline_read_receipt {message}` | `outbox` / `done` |
 | Trả lời tự động | `set_auto_reply {reply: AutoReply}` (script Sieve `vacation` riêng `vietmail-vacation`, được `include` cùng bộ lọc) | `done` |

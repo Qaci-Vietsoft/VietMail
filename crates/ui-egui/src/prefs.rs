@@ -10,6 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use vietmail_engine::ThreadSort;
 
 /// The file name inside the data directory.
 pub const FILE_NAME: &str = "ui-prefs.json";
@@ -96,6 +97,10 @@ pub struct Prefs {
     /// The inbox tab last shown. Missing from an older file: "Tất cả", as that profile had.
     #[serde(default = "InboxTab::legacy")]
     pub inbox_tab: InboxTab,
+    /// Hiển thị › Sắp xếp. Missing from an older file: "Mới nhất trước".
+    pub sort: ThreadSort,
+    /// Hiển thị › Thư ghim lên đầu (on by default, also for an older file).
+    pub pinned_first: bool,
 }
 
 impl Default for Prefs {
@@ -106,6 +111,8 @@ impl Default for Prefs {
             density: Density::default(),
             conversations: true,
             inbox_tab: InboxTab::default(),
+            sort: ThreadSort::DateDesc,
+            pinned_first: true,
         }
     }
 }
@@ -234,6 +241,8 @@ mod tests {
             density: Density::Compact,
             conversations: false,
             inbox_tab: InboxTab::Other,
+            sort: ThreadSort::Subject,
+            pinned_first: false,
         };
         prefs.save(dir.path()).unwrap();
         assert_eq!(Prefs::load(dir.path()), prefs);
@@ -281,6 +290,8 @@ mod tests {
                 density: Density::Compact,
                 conversations: true,
                 inbox_tab: InboxTab::All,
+                sort: ThreadSort::DateDesc,
+                pinned_first: true,
             }
         );
 
@@ -288,6 +299,29 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(Prefs::path(dir.path()), br#"{"theme":"dark","undo_send_seconds":600}"#).unwrap();
         assert_eq!(Prefs::load(dir.path()), Prefs { theme: Theme::Dark, inbox_tab: InboxTab::All, ..Prefs::default() });
+    }
+
+    #[test]
+    fn sort_order_and_pinned_first_survive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        for sort in [ThreadSort::DateDesc, ThreadSort::DateAsc, ThreadSort::Sender, ThreadSort::Subject] {
+            for pinned_first in [true, false] {
+                let prefs = Prefs { sort, pinned_first, ..Prefs::default() };
+                prefs.save(dir.path()).unwrap();
+                assert_eq!(Prefs::load(dir.path()), prefs);
+            }
+        }
+    }
+
+    #[test]
+    fn an_older_file_without_sort_or_pinned_first_keeps_todays_defaults() {
+        // Written before Sắp xếp and Thư ghim lên đầu were saved.
+        let dir = tempfile::tempdir().unwrap();
+        let old = br#"{"theme":"dark","pane":"bottom","density":"compact","conversations":false,"inbox_tab":"other"}"#;
+        std::fs::write(Prefs::path(dir.path()), old).unwrap();
+        let prefs = Prefs::load(dir.path());
+        assert_eq!((prefs.sort, prefs.pinned_first), (ThreadSort::DateDesc, true));
+        assert_eq!((prefs.theme, prefs.inbox_tab, prefs.conversations), (Theme::Dark, InboxTab::Other, false));
     }
 
     #[test]

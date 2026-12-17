@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use support::{FakeServer, Flavor, HOUR_MS, Harness, RecordingUnsubscribe, T0, kw};
 use vietmail_core_types::{
-    AccountId, AuthWarning, DisplayBlock, ErrorCode, ImageState, Keyword, MailboxRole, MessageId, PhishingWarning,
-    UnsubscribeBlock, UtcTimestamp,
+    AccountId, AuthWarning, DisplayBlock, ErrorCode, ImageState, Keyword, MailboxId, MailboxRole, MessageId,
+    PhishingWarning, UnsubscribeBlock, UtcTimestamp,
 };
 use vietmail_engine::{
     Command, CommandResult, DomainEvent, MessageView, Query, QueryResult, ReportKind, SecurityPolicy, ThreadSort,
@@ -220,6 +220,43 @@ async fn report_spam_on_gmail_relabels_to_spam() {
     let m = server.msg(key).unwrap();
     assert_eq!(m.boxes, vec![server.mailbox("[Gmail]/Spam")]);
     assert!(m.keywords.contains(&kw(Keyword::JUNK)));
+}
+
+/// Hoàn tác of a report: the message is back where it was (Inbox; on Gmail the Inbox label),
+/// out of Junk, `$junk` off and `$notjunk` back, on the server too.
+#[tokio::test(flavor = "multi_thread")]
+async fn unreport_puts_a_reported_message_back_where_it_was() {
+    for flavor in [Flavor::Jmap, Flavor::Gmail] {
+        let h = Harness::new();
+        let (server, a) = account(&h, flavor).await;
+        let key = server.deliver(
+            raw("Shop <deal@shop.example>", "Khuyen mai", "", "<p>sale</p>"),
+            &[inbox_name(flavor)],
+            at(T0 - HOUR_MS),
+        );
+        server.touch_keywords(key, &["$notjunk"], &[]);
+        h.sync(a).await;
+        let id = inbox_message(&h, a, "Khuyen mai");
+        let before: Vec<MailboxId> = h.message(a, id).unwrap().mailboxes.iter().copied().collect();
+        h.exec(Command::ReportMessage { account: a, message: id, kind: ReportKind::Spam }).await;
+        h.sync(a).await;
+        let junk = h.role(a, MailboxRole::Junk);
+        assert_eq!(h.message(a, id).unwrap().mailboxes.iter().copied().collect::<Vec<_>>(), vec![junk], "{flavor:?}");
+
+        let undo = Command::UnreportMessage { account: a, message: id, mailboxes: before.clone(), notjunk: true };
+        assert_eq!(h.exec(undo.clone()).await, CommandResult::Done);
+        let local = h.message(a, id).unwrap();
+        assert_eq!(local.mailboxes.iter().copied().collect::<Vec<_>>(), before, "{flavor:?}");
+        assert!(!local.keywords.contains(&kw(Keyword::JUNK)) && local.keywords.contains(&kw(Keyword::NOTJUNK)));
+        h.sync(a).await;
+        assert_eq!(h.pending(a), 0, "{flavor:?}");
+        let on_server = server.msg(key).unwrap();
+        assert!(!on_server.keywords.contains(&kw(Keyword::JUNK)), "{flavor:?}");
+        assert!(server.texts_in(inbox_name(flavor)).iter().any(|t| t.contains("sale")), "{flavor:?}");
+        // Again: nothing left to do.
+        assert_eq!(h.exec(undo).await, CommandResult::Done);
+        assert_eq!(h.pending(a), 0);
+    }
 }
 
 /// Hoàn tác of Lưu trữ: the message is back in Inbox, out of Archive (Gmail: Inbox label back).

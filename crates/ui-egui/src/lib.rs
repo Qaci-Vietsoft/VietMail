@@ -15,6 +15,7 @@ pub mod compose;
 pub mod emoji;
 pub mod icons;
 pub mod integrations;
+pub mod look;
 pub mod outbox;
 pub mod own_keys;
 pub mod prefs;

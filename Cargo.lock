@@ -6126,6 +6126,7 @@ dependencies = [
  "base64 0.22.1",
  "eframe",
  "image",
+ "mailcraft-html",
  "rfd",
  "serde",
  "serde_json",

@@ -30,22 +30,46 @@ fn valid_image(mime: &str, body: &[u8]) -> bool {
     mime.split(';').next().is_some_and(|v| v.trim().eq_ignore_ascii_case(expected))
 }
 
-/// Fetch a single reading-pane image without credentials, cookies or redirects.
-/// Failure leaves the caller's alternative text in place.
+/// Fetch a single reading-pane image without credentials, cookies, referrer or redirects, and
+/// only from a public address: a literal private or local IP is refused, and a name is resolved
+/// to its public addresses only ([`crate::public_ip`]). No proxy, so that check is the one that
+/// counts. Failure leaves the caller's alternative text in place.
 pub async fn remote_image(url: &str) -> Option<Vec<u8>> {
     let timeout = Duration::from_secs(10);
     let url = url::Url::parse(url).ok()?;
-    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+    if !remote_image_url_allowed(&url) {
         return None;
     }
-    let client = HttpClient::new(&TrustAnchors::Platform, timeout).ok()?;
-    let response = client.inner.get(url).timeout(timeout).send().await.ok()?;
+    let config = tls::client_config(&TrustAnchors::Platform, &[b"h2", b"http/1.1"]).ok()?;
+    let client = reqwest::Client::builder()
+        .tls_backend_preconfigured((*config).clone())
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .referer(false)
+        .no_proxy()
+        .dns_resolver(crate::public_ip::PublicOnly)
+        .connect_timeout(timeout)
+        .read_timeout(timeout)
+        .build()
+        .ok()?;
+    let response = client.get(url).timeout(timeout).send().await.ok()?;
     if !response.status().is_success() {
         return None;
     }
     let mime = response.headers().get(CONTENT_TYPE)?.clone();
     let body = HttpClient::read(response, MAX_REMOTE_IMAGE).await.ok()?.body;
     valid_image(mime.to_str().ok()?, &body).then_some(body)
+}
+
+/// `https://`, no user name or password, and not a literal private or local address.
+fn remote_image_url_allowed(url: &url::Url) -> bool {
+    let public = match url.host() {
+        Some(url::Host::Ipv4(ip)) => crate::public_ip::is_public(ip.into()),
+        Some(url::Host::Ipv6(ip)) => crate::public_ip::is_public(ip.into()),
+        Some(url::Host::Domain(_)) => true,
+        None => false,
+    };
+    url.scheme() == "https" && url.username().is_empty() && url.password().is_none() && public
 }
 
 /// A response.
@@ -265,6 +289,25 @@ mod image_tests {
     async fn rejects_oversize_even_without_content_length() {
         let response = reqwest::Response::from(http::Response::new(vec![0u8; MAX_REMOTE_IMAGE + 1]));
         assert!(matches!(HttpClient::read(response, MAX_REMOTE_IMAGE).await, Err(ErrorCode::LimitExceeded { .. })));
+    }
+
+    #[test]
+    fn image_urls_must_be_public_https_without_credentials() {
+        let ok = |u: &str| remote_image_url_allowed(&url::Url::parse(u).unwrap());
+        assert!(ok("https://cdn.shop.example/a.png"));
+        assert!(ok("https://8.8.8.8/a.png"));
+        for bad in [
+            "http://cdn.shop.example/a.png",
+            "https://user:pw@cdn.shop.example/a.png",
+            "https://127.0.0.1/a.png",
+            "https://192.168.1.1/a.png",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[::1]/a.png",
+            "https://[::ffff:10.0.0.1]/a.png",
+            "file:///C:/a.png",
+        ] {
+            assert!(!ok(bad), "{bad}");
+        }
     }
 
     #[test]

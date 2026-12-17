@@ -328,6 +328,15 @@ async fn decrypted_mail_never_loads_remote_images_and_each_part_renders_alone_ev
     let w = world().await;
     set_pgp_identity(&w).await;
     w.h.exec(Command::AllowRemoteImages { account: w.alice, sender: "Bob@Example.com".into(), allow: true }).await;
+    // Remote images on for all mail ("Luôn hiện"; the default asks first): only the EFAIL rule
+    // may block them below.
+    let vietmail_engine::QueryResult::SecurityPolicy { policy } =
+        w.h.query(vietmail_engine::Query::SecurityPolicy { account: w.alice }).await
+    else {
+        panic!("security policy")
+    };
+    let policy = vietmail_engine::SecurityPolicy { remote_images: vietmail_engine::RemoteImagesMode::Always, ..policy };
+    w.h.exec(Command::SetSecurityPolicy { account: w.alice, policy }).await;
 
     // The control: a plain message from Bob does load remote images once allowed.
     let plain = format!(

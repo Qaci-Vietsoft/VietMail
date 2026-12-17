@@ -86,7 +86,10 @@ impl Images<'_> {
         let (id, allowed) = match &img.source {
             ImageSource::Remote { url } => (
                 Id::unique((self.message, "remote", url)),
-                img.state == ImageState::RemoteAllowed && !self.view.decrypted,
+                // Held back by the setting or the sender list: loads only once the user shows them.
+                matches!(img.state, ImageState::RemoteAllowed | ImageState::Blocked)
+                    && !self.view.decrypted
+                    && super::reading_remote::loads_now(ui.ctx(), self.message, self.view),
             ),
             ImageSource::InlineCid { content_id } => (
                 Id::unique((self.message, "cid", content_id)),

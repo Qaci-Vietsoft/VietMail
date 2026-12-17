@@ -15,9 +15,6 @@
 
 use std::ops::Range;
 
-/// The emoji offered by the toolbar.
-pub const EMOJI: [&str; 16] = ["😀", "😊", "😂", "👍", "🙏", "🎉", "❤️", "👏", "✅", "❌", "⚠️", "📌", "📎", "📅", "☕", "🇻🇳"];
-
 /// A table skeleton the toolbar inserts.
 pub const TABLE_TEMPLATE: &str = "\n| Cột 1 | Cột 2 | Cột 3 |\n|---|---|---|\n|  |  |  |\n";
 

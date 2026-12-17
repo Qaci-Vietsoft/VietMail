@@ -607,6 +607,8 @@ pub mod compose {
     pub const DICTATE: &str = "Đọc chính tả";
     pub const TABLE: &str = "Chèn bảng";
     pub const EMOJI: &str = "Biểu tượng cảm xúc";
+    pub const EMOJI_SEARCH: &str = "Tìm: cười, tim, ok…";
+    pub const EMOJI_NONE: &str = "Không có biểu tượng nào khớp.";
     pub const TEMPLATES: &str = "Mẫu thư";
     pub const SAVE_TEMPLATE: &str = "Lưu thư này làm mẫu";
     pub const USE_TEMPLATE: &str = "Dùng mẫu (thay tiêu đề, nội dung, tệp)";

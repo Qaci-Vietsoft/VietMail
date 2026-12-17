@@ -31,7 +31,7 @@ use crate::icons::{self, Icon};
 use crate::recipients::{self, Chip, RecipientField};
 use crate::theme::{self, Palette, Tone};
 use crate::widgets::{self, Kind};
-use crate::{rich, send_later, texts};
+use crate::{emoji, rich, send_later, texts};
 
 /// Pause after the last edit before autosaving locally.
 pub const AUTOSAVE_IDLE: Duration = Duration::from_secs(2);
@@ -393,6 +393,10 @@ pub struct Compose {
     selection: Option<(usize, usize)>,
     caret: Option<(DictationTarget, usize)>,
     link_url: String,
+    /// The emoji picker's search text, and the egui pass it was last drawn in (it was just
+    /// opened when that is not the pass before: the search box then takes the focus).
+    emoji_query: String,
+    emoji_pass: Option<u64>,
     pub security: SecurityOptions,
     /// "Trả lời trực tiếp tới" (`Reply-To`), comma separated.
     pub reply_to: String,
@@ -491,6 +495,8 @@ impl Compose {
             selection: None,
             caret: None,
             link_url: "https://".into(),
+            emoji_query: String::new(),
+            emoji_pass: None,
             security: c.security,
             mode: WindowMode::Normal,
             inline: None,
@@ -823,6 +829,58 @@ impl Compose {
     }
 
     /// Inserts `insert` at the caret (or the end), rich mode on.
+    /// The emoji picker: a search box (focused when the picker opens) over the emoji, by group
+    /// while the search is blank. Returns the emoji clicked, or the first match on Enter.
+    fn emoji_picker(&mut self, ui: &mut egui::Ui) -> Option<&'static str> {
+        const WIDTH: f32 = 300.0;
+        ui.set_width(WIDTH);
+        let search = ui.add(
+            egui::TextEdit::singleline(&mut self.emoji_query)
+                .hint_text(texts::compose::EMOJI_SEARCH)
+                .desired_width(WIDTH),
+        );
+        let pass = ui.ctx().cumulative_pass_nr();
+        if self.emoji_pass.is_none_or(|last| pass > last.saturating_add(1)) {
+            self.emoji_query.clear();
+            search.request_focus();
+        }
+        self.emoji_pass = Some(pass);
+        let found = emoji::search(&self.emoji_query);
+        if search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            if let Some(first) = found.first() {
+                return Some(first.glyph);
+            }
+            search.request_focus();
+        }
+        let mut picked = None;
+        let mut grid = |ui: &mut egui::Ui, items: &[emoji::Emoji]| {
+            ui.horizontal_wrapped(|ui| {
+                ui.set_max_width(WIDTH);
+                for e in items {
+                    let name = e.keywords.split_whitespace().next().unwrap_or_default();
+                    let button = egui::Button::new(egui::RichText::new(e.glyph).size(20.0)).frame(false);
+                    if ui.add(button).on_hover_text(name).clicked() {
+                        picked = Some(e.glyph);
+                    }
+                }
+            });
+        };
+        egui::ScrollArea::vertical().max_height(280.0).auto_shrink([false, true]).show(ui, |ui| {
+            if self.emoji_query.trim().is_empty() {
+                for group in emoji::GROUPS {
+                    ui.label(egui::RichText::new(group.name).weak());
+                    grid(ui, group.emoji);
+                    ui.add_space(4.0);
+                }
+            } else if found.is_empty() {
+                ui.label(egui::RichText::new(texts::compose::EMOJI_NONE).weak());
+            } else {
+                grid(ui, &found);
+            }
+        });
+        picked
+    }
+
     fn insert(&mut self, ctx: &egui::Context, insert: &str) {
         let at = self.selection.map_or_else(|| self.text.chars().count(), |(_, end)| end);
         self.text = rich::wrap(&self.text, Some((at, at)), insert, "");
@@ -1653,16 +1711,11 @@ impl Compose {
                 ui.close();
             }
             ui.menu_button((icons::atom(Icon::Smile, 16.0), texts::compose::EMOJI), |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.set_max_width(200.0);
-                    for e in rich::EMOJI {
-                        if ui.button(e).clicked() {
-                            self.insert(&ctx, e);
-                            edited = true;
-                            ui.close();
-                        }
-                    }
-                });
+                if let Some(e) = self.emoji_picker(ui) {
+                    self.insert(&ctx, e);
+                    edited = true;
+                    ui.close();
+                }
             });
             ui.menu_button((icons::atom(Icon::Template, 16.0), texts::compose::TEMPLATES), |ui| {
                 if widgets::menu_item(ui, Icon::Plus, texts::compose::SAVE_TEMPLATE).clicked() {

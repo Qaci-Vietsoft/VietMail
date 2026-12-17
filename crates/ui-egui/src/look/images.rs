@@ -143,6 +143,19 @@ impl Parts {
         self.parts.is_empty()
     }
 
+    /// VietMail: what the parts are, in a number: their content ids and sizes. Two `Parts` made
+    /// from the same attachments have the same one, so a layout kept for a message is made again
+    /// only when its pictures changed (`look::view`).
+    pub fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for part in &self.parts {
+            part.content_id.hash(&mut hasher);
+            part.data.len().hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
     /// The part `src` names (`cid:…`, in any letter case, with or without angle brackets,
     /// percent-escaped or not), with its index. Anything that isn't `cid:` is nothing of this
     /// message's.

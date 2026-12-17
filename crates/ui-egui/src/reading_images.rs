@@ -79,6 +79,31 @@ fn background(job: impl Future<Output = ()> + Send + 'static) {
     }
 }
 
+/// Get the web pictures the new reading view noted as wanted (only ever on the owner's say-so:
+/// the view notes nothing while remote pictures are hidden), through the same filtered download
+/// as before (HTTPS, public addresses only, no redirects, size cap), and hand them in.
+pub(super) fn fetch_wanted(ctx: &egui::Context) {
+    let pictures = crate::look::images::Pictures::of(ctx);
+    let wanted = pictures.lock().map(|mut p| p.take_wanted_remote()).unwrap_or_default();
+    for url in wanted {
+        let ctx = ctx.clone();
+        let pictures = pictures.clone();
+        background(async move {
+            static LIMIT: Semaphore = Semaphore::const_new(4);
+            let Ok(_permit) = LIMIT.acquire().await else { return };
+            let got = vietmail_net::http::remote_image(&url).await;
+            let frame = crate::look::images::frame(&ctx);
+            if let Ok(mut p) = pictures.lock() {
+                match got {
+                    Some(bytes) => p.remote_arrived(&url, bytes, frame),
+                    None => p.remote_failed(&url, "máy chủ không trả về ảnh hợp lệ", frame),
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+}
+
 impl Images<'_> {
     pub(super) fn draw(&self, ui: &mut Ui, img: &ImageBlock) -> bool {
         let frame = ui.ctx().cumulative_frame_nr();

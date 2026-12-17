@@ -694,13 +694,21 @@ pub fn message(
                     .text_styles
                     .insert(egui::TextStyle::Body, egui::FontId::proportional(theme::SIZE_READING));
                 ui.spacing_mut().item_spacing.y = 10.0;
-                let images = Images { message: summary.id, view, junk: summary.junk || context.in_junk };
-                for block in &view.blocks {
-                    if let Some(href) = draw_block(ui, block, &images) {
-                        ask(ReadIntent::OpenLink { href });
+                if view.bodies.is_empty() {
+                    // Decrypted mail keeps its text out of the UI copy: the engine's blocks only.
+                    let images = Images { message: summary.id, view, junk: summary.junk || context.in_junk };
+                    for block in &view.blocks {
+                        if let Some(href) = draw_block(ui, block, &images) {
+                            ask(ReadIntent::OpenLink { href });
+                        }
+                    }
+                } else {
+                    let shown = new_view(ui, summary.id, view, summary.junk || context.in_junk);
+                    if let Some(href) = shown.clicked_link {
+                        ask(ReadIntent::OpenLink { href: href.to_string() });
                     }
                 }
-                if view.blocks.is_empty() {
+                if view.blocks.is_empty() && view.bodies.is_empty() {
                     ui.label(RichText::new("(Thư không có nội dung.)").color(p.muted_fg));
                 }
                 if let Some(files) = files.filter(|f| !f.is_empty()) {
@@ -741,6 +749,34 @@ pub fn message(
         }
     }
     intent
+}
+
+/// The message's bodies through the native reader ported from MailCraft: layout tables without
+/// grids, centred columns, the sender's colours and backgrounds, pictures sized to the pane.
+/// Pictures from the web stay placeholders unless the remote-image decision allows them (never
+/// in Junk); links come back to be checked, never opened here.
+fn new_view(ui: &mut Ui, message: MessageId, view: &MessageView, junk: bool) -> crate::look::view::Shown {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    message.hash(&mut hasher);
+    let bodies: Vec<crate::look::view::Body> = view
+        .bodies
+        .iter()
+        .map(|b| {
+            if b.html {
+                crate::look::view::Body::html(b.text.clone(), None)
+            } else {
+                crate::look::view::Body::plain(b.text.clone())
+            }
+        })
+        .collect();
+    let parts = crate::look::images::Parts::new(&view.inline_images);
+    let remote = !junk && reading_remote::loads_now(ui.ctx(), message, view);
+    let shown = crate::look::view::show(ui, hasher.finish(), &bodies, &parts, remote);
+    if remote {
+        reading_images::fetch_wanted(ui.ctx());
+    }
+    shown
 }
 
 /// Compact reply strip under the selected message when no inline reply editor is open yet.

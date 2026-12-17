@@ -385,6 +385,8 @@ pub struct Compose {
     /// Why Gửi did nothing (no recipient, a wrong address, files too large).
     pub blocked: Option<String>,
     pub hint: Option<String>,
+    /// Spelling mistakes underlined in the message ("Kiểm tra chính tả").
+    pub spelling: crate::spelling::Spelling,
     pub busy: bool,
     pub by_agent: bool,
     /// Rich mode: the text is markup and an HTML body goes out.
@@ -489,6 +491,7 @@ impl Compose {
             pending_send: None,
             blocked: None,
             hint: None,
+            spelling: crate::spelling::Spelling::default(),
             busy: false,
             by_agent: draft.created_by_agent,
             rich: c.html.is_some(),
@@ -1483,6 +1486,46 @@ impl Compose {
         });
     }
 
+    /// A spelling mistake in the body: its suggestion on hover; on a right-click, a menu of the
+    /// suggestions (one replaces the word) and "Bỏ qua".
+    fn spelling_menu(&mut self, output: &egui::text_edit::TextEditOutput, edited: &mut bool) {
+        let response: &egui::Response = &output.response;
+        let at = |pos: egui::Pos2| {
+            let chars = output.galley.cursor_from_pos(pos - output.galley_pos).index.0;
+            self.text.char_indices().nth(chars).map_or(self.text.len(), |(b, _)| b)
+        };
+        if response.secondary_clicked() {
+            self.spelling.menu = response.interact_pointer_pos().and_then(|p| self.spelling.at(at(p)));
+        } else if let Some(i) = response.hover_pos().and_then(|p| self.spelling.at(at(p)))
+            && let Some(m) = self.spelling.mistakes().get(i)
+        {
+            response.clone().on_hover_text_at_pointer(texts::compose::spelling_tip(m.suggestions.first()));
+        }
+        let Some(i) = self.spelling.menu else { return };
+        let Some(m) = self.spelling.mistakes().get(i).cloned() else {
+            self.spelling.menu = None;
+            return;
+        };
+        response.context_menu(|ui| {
+            if m.suggestions.is_empty() {
+                ui.label(egui::RichText::new(texts::compose::SPELLING_NO_SUGGESTION).weak());
+            }
+            for suggestion in m.suggestions.iter().take(6) {
+                if ui.button(egui::RichText::new(suggestion).strong()).clicked() {
+                    self.spelling.replace(&mut self.text, i, suggestion);
+                    self.selection = None;
+                    *edited = true;
+                    ui.close();
+                }
+            }
+            ui.separator();
+            if ui.button(texts::compose::SPELLING_IGNORE).clicked() {
+                self.spelling.ignore(i);
+                ui.close();
+            }
+        });
+    }
+
     /// The body, the signature under it, the quoted history behind "•••", and the files.
     fn body(&mut self, ui: &mut egui::Ui, env: &ComposeEnv<'_>, edited: &mut bool) {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -1497,8 +1540,15 @@ impl Compose {
         let id = self.body_id();
         let mut preview = env.dictation.filter(|s| s.target == DictationTarget::Body).and_then(|s| s.preview.clone());
         let rich_view = self.rich && preview.is_none();
+        if preview.is_none() {
+            self.spelling.sync(&self.text);
+        }
+        let marked = preview.is_none() && !self.spelling.mistakes().is_empty();
+        let rich = self.rich;
+        let spelling = &self.spelling;
         let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
-            let job = rich_job(ui, buf.as_str(), wrap_width);
+            let text = buf.as_str();
+            let job = body_job(ui, text, wrap_width, rich, &spelling.ranges_for(text));
             ui.fonts_mut(|f| f.layout_job(job))
         };
         let mut edit = TextEdit::multiline(preview.as_mut().unwrap_or(&mut self.text))
@@ -1508,10 +1558,13 @@ impl Compose {
             .desired_width(f32::INFINITY)
             .desired_rows(rows)
             .lock_focus(true);
-        if rich_view {
+        if rich_view || marked {
             edit = edit.layouter(&mut layouter);
         }
         let output = edit.show(ui);
+        if marked {
+            self.spelling_menu(&output, edited);
+        }
         if env.dictation.is_none() {
             *edited |= output.response.changed();
             if output.response.has_focus()
@@ -1913,15 +1966,24 @@ fn drop_overlay(ui: &egui::Ui, rect: Rect) {
     );
 }
 
-/// The body's text with the markup shown live: bold, italic, underline, links in the link
-/// colour, the `**` `*` `__` markers hidden.
-fn rich_job(ui: &egui::Ui, text: &str, wrap_width: f32) -> egui::text::LayoutJob {
+/// The body's text: in rich mode with the markup shown live (bold, italic, underline, links in
+/// the link colour, the `**` `*` `__` markers hidden); the spelling `mistakes` (byte ranges)
+/// underlined in red.
+fn body_job(
+    ui: &egui::Ui,
+    text: &str,
+    wrap_width: f32,
+    rich: bool,
+    mistakes: &[std::ops::Range<usize>],
+) -> egui::text::LayoutJob {
     use egui::text::{LayoutJob, TextFormat};
     let body = egui::TextStyle::Body.resolve(ui.style());
     let color = ui.visuals().text_color();
-    let link = Palette::get(ui).link;
+    let palette = Palette::get(ui);
+    let link = palette.link;
     let mut job = LayoutJob::default();
-    for (range, style) in rich::runs(text) {
+    let runs = if rich { rich::runs(text) } else { vec![(0..text.len(), rich::Style::default())] };
+    for (range, style, mistake) in crate::spelling::split(&runs, mistakes) {
         let mut format = TextFormat::simple(body.clone(), color);
         if style.marker {
             format.font_id = egui::FontId::new(1.0, body.family.clone());
@@ -1936,6 +1998,9 @@ fn rich_job(ui: &egui::Ui, text: &str, wrap_width: f32) -> egui::text::LayoutJob
             }
             if style.underline || style.link {
                 format.underline = egui::Stroke::new(1.0, format.color);
+            }
+            if mistake {
+                format.underline = egui::Stroke::new(1.5, palette.danger);
             }
         }
         job.append(text.get(range).unwrap_or_default(), 0.0, format);

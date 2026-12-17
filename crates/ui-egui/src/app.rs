@@ -355,6 +355,9 @@ enum UndoAction {
     Sweep { account: AccountId, moves: Vec<FolderMove>, rule: Option<vietmail_core_types::RuleId> },
     /// A label put on messages that did not have it: "Hoàn tác" takes it off them again.
     Label { account: AccountId, label: String, messages: Vec<MessageId> },
+    /// A message reported as spam or phishing: back where it was, `$junk` off
+    /// (`Command::UnreportMessage`).
+    Report { account: AccountId, message: MessageId, mailboxes: Vec<MailboxId>, notjunk: bool },
     /// Messages archived: each returns to Hộp thư đến (`Command::UnarchiveMessage`).
     Archive { account: AccountId, messages: Vec<MessageId> },
     /// A discarded draft kept in the engine during the 5-second undo window; `DiscardDraft` is
@@ -376,6 +379,7 @@ impl UndoAction {
             | Self::Trash { .. }
             | Self::Move { .. }
             | Self::Sweep { .. }
+            | Self::Report { .. }
             | Self::Label { .. }
             | Self::Archive { .. } => None,
         }
@@ -3208,26 +3212,12 @@ impl DesktopApp {
                 let ids = self.conversation_of(message);
                 self.delete_messages(account, ids);
             }
-            ReadIntent::ReportSpam => {
-                self.remove_from_reader(message);
-                self.changed(
-                    "Đã báo cáo thư rác.",
-                    None,
-                    Command::ReportMessage { account, message, kind: ReportKind::Spam },
-                );
-            }
+            ReadIntent::ReportSpam => self.report_message(account, message, ReportKind::Spam),
             ReadIntent::NotJunk => {
                 self.remove_from_reader(message);
                 self.changed("Đã chuyển vào Hộp thư đến.", None, Command::MarkNotJunk { account, message });
             }
-            ReadIntent::ReportPhishing => {
-                self.remove_from_reader(message);
-                self.changed(
-                    "Đã báo cáo lừa đảo.",
-                    None,
-                    Command::ReportMessage { account, message, kind: ReportKind::Phishing },
-                );
-            }
+            ReadIntent::ReportPhishing => self.report_message(account, message, ReportKind::Phishing),
             ReadIntent::Print => self.command(Tag::Print, Command::ExportPrint { account, message }),
             ReadIntent::ImmersiveReader => {
                 self.query(Tag::ImmersiveReader(account, message), Query::ImmersiveReader { account, message })
@@ -5771,6 +5761,36 @@ impl DesktopApp {
         self.toast("Đã hoàn tác.", false);
     }
 
+    /// "Báo thư rác" / "Báo lừa đảo": into Thư rác with "Hoàn tác", which puts the message back
+    /// in the folders it was in. The report is only that move and the `$junk` flag.
+    fn report_message(&mut self, account: AccountId, message: MessageId, kind: ReportKind) {
+        let notjunk = Keyword::new(Keyword::NOTJUNK).ok();
+        let before = self.records.get(&message).map(|r| {
+            (r.mailboxes.iter().copied().collect::<Vec<_>>(), notjunk.as_ref().is_some_and(|k| r.keywords.contains(k)))
+        });
+        self.remove_from_reader(message);
+        self.changed("", None, Command::ReportMessage { account, message, kind });
+        let text = match kind {
+            ReportKind::Spam => "Đã báo cáo thư rác.",
+            ReportKind::Phishing => "Đã báo cáo lừa đảo.",
+        };
+        match before {
+            Some((mailboxes, notjunk)) if !mailboxes.is_empty() => {
+                self.undo_toast(text.to_owned(), UndoAction::Report { account, message, mailboxes, notjunk });
+            }
+            _ => self.toast(text, false),
+        }
+    }
+
+    /// Takes a report back: the message returns to its folders, `$junk` off.
+    fn undo_report(&mut self, action: &UndoAction) {
+        let UndoAction::Report { account, message, mailboxes, notjunk } = action else { return };
+        self.toasts.retain(|t| t.undo.as_ref() != Some(action));
+        let (account, message, mailboxes, notjunk) = (*account, *message, mailboxes.clone(), *notjunk);
+        self.changed("", None, Command::UnreportMessage { account, message, mailboxes, notjunk });
+        self.toast("Đã hoàn tác.", false);
+    }
+
     /// Marks `ids` as read (`read = true`) or unread (`read = false`) with one combined toast.
     fn set_messages_read(&mut self, account: AccountId, ids: Vec<MessageId>, read: bool) {
         if ids.is_empty() {
@@ -6186,6 +6206,7 @@ impl DesktopApp {
             Some(action @ UndoAction::Sweep { .. }) => self.undo_sweep(&action),
             Some(action @ UndoAction::Label { .. }) => self.undo_label(&action),
             Some(action @ UndoAction::Archive { .. }) => self.undo_archive(&action),
+            Some(action @ UndoAction::Report { .. }) => self.undo_report(&action),
             Some(action @ UndoAction::DiscardDraft { .. }) => self.undo_discard_draft(&action),
             None => {}
         }
@@ -7435,6 +7456,54 @@ mod tests {
             rig.app.handle(&rig.ctx);
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// "Báo thư rác" moves the message into Thư rác and offers "Hoàn tác", which puts it back in
+    /// the folder it left with `$junk` off.
+    #[test]
+    fn report_spam_offers_undo_that_puts_the_message_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let account = rig.account;
+        rig.until(|app| {
+            app.mailbox.is_some()
+                && !app.records.is_empty()
+                && app.mailboxes.iter().any(|m| m.record.role == Some(MailboxRole::Junk))
+        });
+        let open = rig.app.mailbox.unwrap();
+        let junk =
+            rig.app.mailboxes.iter().find(|m| m.record.role == Some(MailboxRole::Junk)).map(|m| m.record.id).unwrap();
+        let target = rig.app.records.values().find(|r| r.mailboxes.contains(&open)).cloned().expect("a message");
+        let (runtime, host, id) = (Arc::clone(&rig.runtime), Arc::clone(&rig.host), target.id);
+        let stored = move || {
+            let q = Query::Message { account, message: id };
+            let QueryResult::Message { message: Some(r) } = runtime.block_on(host.engine().query(q)).unwrap() else {
+                panic!("the message is still stored")
+            };
+            r
+        };
+        let wait = |rig: &mut Rig, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !done() {
+                assert!(Instant::now() < deadline, "the engine did not apply the change");
+                rig.app.handle(&rig.ctx);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let junk_kw = Keyword::new(Keyword::JUNK).unwrap();
+
+        rig.app.on_read_intent(target.id, ReadIntent::ReportSpam);
+        let undo = rig.app.toasts.iter().find_map(|t| t.undo.clone()).expect("Hoàn tác");
+        let UndoAction::Report { mailboxes, .. } = &undo else { panic!("{undo:?}") };
+        assert_eq!(mailboxes, &target.mailboxes.iter().copied().collect::<Vec<_>>());
+        wait(&mut rig, &|| stored().mailboxes.contains(&junk));
+
+        rig.app.undo_report(&undo);
+        assert!(rig.app.toasts.iter().all(|t| t.undo.is_none()));
+        wait(&mut rig, &|| {
+            let r = stored();
+            r.mailboxes.contains(&open) && !r.mailboxes.contains(&junk) && !r.keywords.contains(&junk_kw)
+        });
     }
 
     fn accounts(rig: &Rig) -> Vec<vietmail_engine::AccountView> {

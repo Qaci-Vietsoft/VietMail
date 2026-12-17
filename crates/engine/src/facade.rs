@@ -244,6 +244,9 @@ impl Core {
             Command::ArchiveMessage { account, message } => self.cmd_archive(account, message).await,
             Command::UnarchiveMessage { account, message } => self.cmd_unarchive(account, message),
             Command::ReportMessage { account, message, kind } => self.cmd_report(account, message, kind),
+            Command::UnreportMessage { account, message, mailboxes, notjunk } => {
+                self.cmd_unreport(account, message, &mailboxes, notjunk)
+            }
             Command::MarkNotJunk { account, message } => self.cmd_not_junk(account, message),
             Command::Unsubscribe { account, message } => self.cmd_unsubscribe(account, message).await,
             Command::RespondToInvitation { account, message, response } => {

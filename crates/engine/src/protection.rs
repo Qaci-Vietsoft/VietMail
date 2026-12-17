@@ -113,6 +113,48 @@ impl Core {
         Ok(CommandResult::Done)
     }
 
+    /// Undo of [`Self::cmd_report`]: `$junk` off, `$notjunk` back when the message had it, and
+    /// the message back in `mailboxes` and out of `Junk` (unless it was there before).
+    pub(crate) fn cmd_unreport(
+        &self,
+        account: AccountId,
+        message: MessageId,
+        mailboxes: &[MailboxId],
+        notjunk: bool,
+    ) -> Result<CommandResult, ErrorCode> {
+        let rec = self.record(account)?;
+        let msg = self.message(account, message)?;
+        if mailboxes.is_empty() {
+            return Err(ErrorCode::InvalidInput { field: InputField::Mailbox });
+        }
+        for &mailbox in mailboxes {
+            self.mailbox(account, mailbox)?;
+        }
+        let junk = self.mailbox_by_role(account, MailboxRole::Junk)?;
+        let current: Vec<MailboxId> = msg.mailboxes.iter().copied().collect();
+        self.require(&rec, &current, |r| r.may_set_keywords)?;
+        let (junk_kw, notjunk_kw) = (keyword(Keyword::JUNK)?, keyword(Keyword::NOTJUNK)?);
+        let mut ops = Vec::new();
+        if msg.keywords.contains(&junk_kw) {
+            ops.push(PendingOpKind::UnsetKeyword { message, keyword: junk_kw });
+        }
+        if notjunk && !msg.keywords.contains(&notjunk_kw) {
+            ops.push(PendingOpKind::SetKeyword { message, keyword: notjunk_kw });
+        }
+        let add: Vec<MailboxId> = mailboxes.iter().copied().filter(|m| !msg.mailboxes.contains(m)).collect();
+        let remove: Vec<MailboxId> =
+            Some(junk.id).filter(|j| msg.mailboxes.contains(j) && !mailboxes.contains(j)).into_iter().collect();
+        if !add.is_empty() || !remove.is_empty() {
+            self.require(&rec, &add, |r| r.may_add_items)?;
+            self.require(&rec, &remove, |r| r.may_remove_items)?;
+            ops.push(PendingOpKind::PatchMailboxes { message, add, remove });
+        }
+        if !ops.is_empty() {
+            self.queue(account, msg, ops)?;
+        }
+        Ok(CommandResult::Done)
+    }
+
     /// The opposite of [`Self::cmd_report`] for spam: the message is good mail, back in Inbox.
     pub(crate) fn cmd_not_junk(&self, account: AccountId, message: MessageId) -> Result<CommandResult, ErrorCode> {
         let rec = self.record(account)?;

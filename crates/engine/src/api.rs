@@ -64,6 +64,10 @@ pub enum Command {
     /// One-button report: `$junk` set (`$notjunk` removed), moved to `Junk` through
     /// `pending-ops`, its images blocked at once, and [`DomainEvent::MessageReported`] emitted.
     ReportMessage { account: AccountId, message: MessageId, kind: ReportKind },
+    /// Undo of [`Command::ReportMessage`]: `$junk` removed, `$notjunk` back when `notjunk`, and
+    /// the message back in `mailboxes` (where it was before) and out of `Junk`, through
+    /// `pending-ops`. The report sends nothing else, so nothing else needs taking back.
+    UnreportMessage { account: AccountId, message: MessageId, mailboxes: Vec<MailboxId>, notjunk: bool },
     /// "Không phải thư rác": `$notjunk` set (`$junk` removed) and, when the message is in
     /// `Junk`, moved from there into `Inbox`, all through `pending-ops` (works offline).
     MarkNotJunk { account: AccountId, message: MessageId },

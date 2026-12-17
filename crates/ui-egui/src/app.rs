@@ -2501,25 +2501,22 @@ impl DesktopApp {
             }
             (Tag::Spelling, Done::Query(QueryResult::SpellCheck { subject, body })) => {
                 if let Some(c) = &mut self.compose {
+                    let checked = c.saving.as_ref().map(|content| (content.subject.clone(), content.text.clone()));
                     c.stored();
-                    let text = c.body_text();
-                    let found: Vec<String> = [(&c.subject, &subject), (&text, &body)]
-                        .into_iter()
-                        .flat_map(|(text, list)| {
-                            list.iter().map(move |d| {
-                                let word = text.get(d.span.start..d.span.end).unwrap_or_default();
-                                match d.suggestions.first() {
-                                    Some(best) => format!("«{word}» → {best}"),
-                                    None => format!("«{word}»"),
-                                }
+                    let (checked_subject, checked_body) =
+                        checked.unwrap_or_else(|| (c.subject.clone(), c.body_text()));
+                    let shown = c.spelling.set(&checked_body, &body, &c.body_text(), c.text.len());
+                    let in_subject: Vec<String> = subject
+                        .iter()
+                        .filter_map(|d| {
+                            let word = checked_subject.get(d.span.start..d.span.end)?;
+                            Some(match d.suggestions.first() {
+                                Some(best) => format!("«{word}» → {best}"),
+                                None => format!("«{word}»"),
                             })
                         })
                         .collect();
-                    c.hint = Some(if found.is_empty() {
-                        "Không thấy lỗi chính tả.".into()
-                    } else {
-                        format!("Chính tả ({}): {}", found.len(), found.join("; "))
-                    });
+                    c.hint = Some(texts::compose::spelling_found(shown, &in_subject));
                 }
                 self.compose_settled();
             }

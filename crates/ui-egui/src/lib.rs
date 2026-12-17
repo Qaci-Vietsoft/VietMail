@@ -25,6 +25,7 @@ pub mod sample;
 pub mod search;
 pub mod send_later;
 pub mod settings;
+pub mod spelling;
 pub mod sign_in;
 pub mod startup;
 pub mod template_fill;

@@ -624,6 +624,32 @@ pub mod compose {
     pub const ATTACH: &str = "Đính kèm tệp";
     pub const ATTACH_IMAGE: &str = "Đính kèm ảnh";
     pub const SPELLING: &str = "Kiểm tra chính tả";
+    pub const SPELLING_IGNORE: &str = "Bỏ qua";
+    pub const SPELLING_NO_SUGGESTION: &str = "Không có gợi ý";
+    pub const SPELLING_NONE: &str = "Không thấy lỗi chính tả.";
+
+    /// The tooltip of a word underlined in red.
+    #[must_use]
+    pub fn spelling_tip(best: Option<&String>) -> String {
+        match best {
+            Some(best) => format!("Có thể là «{best}». Bấm chuột phải để sửa hoặc bỏ qua."),
+            None => "Từ này có thể sai chính tả. Bấm chuột phải để bỏ qua.".into(),
+        }
+    }
+
+    /// What "Kiểm tra chính tả" found: `body` words underlined in the message, the subject's
+    /// findings (`«word» → best`) listed.
+    #[must_use]
+    pub fn spelling_found(body: usize, subject: &[String]) -> String {
+        let mut parts = Vec::new();
+        if body > 0 {
+            parts.push(format!("{body} từ gạch đỏ trong thư (bấm chuột phải vào từ để xem gợi ý)"));
+        }
+        if !subject.is_empty() {
+            parts.push(format!("tiêu đề: {}", subject.join("; ")));
+        }
+        if parts.is_empty() { SPELLING_NONE.into() } else { format!("Chính tả: {}.", parts.join("; ")) }
+    }
     pub const SALUTATION: &str = "Kiểm tra lời chào";
     pub const DICTATE: &str = "Đọc chính tả";
     pub const TABLE: &str = "Chèn bảng";

@@ -23,7 +23,7 @@ vietmail-proto-jmap = { path = "crates/proto-jmap" }        # L2
 vietmail-smime = { path = "crates/smime" }                  # L2
 vietmail-openpgp = { path = "crates/openpgp" }              # L2
 vietmail-html-blocks = { path = "crates/html-blocks" }      # L1
-# Vendored from MailCraft (MIT OR Apache-2.0), see NOTICE.
+# Vendored from MailCraft (MIT OR Apache-2.0), see THIRD-PARTY-NOTICES.md.
 mailcraft-names = { path = "crates/mailcraft-names" }       # L0
 mailcraft-link = { path = "crates/mailcraft-link" }         # L0
 mailcraft-html = { path = "crates/mailcraft-html" }         # L1

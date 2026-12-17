@@ -2300,7 +2300,7 @@ impl DesktopApp {
                         if on_server {
                             "Đã lưu bộ lọc lên máy chủ (Sieve).".to_owned()
                         } else {
-                            "Đã lưu bộ lọc: chạy trên máy này.".to_owned()
+                            "Đã lưu bộ lọc: chạy trên máy này khi VietMail đang mở, với thư mới.".to_owned()
                         }
                     }
                     Done::Command(CommandResult::SignaturesSaved { pushed }) => {
@@ -3705,6 +3705,8 @@ impl DesktopApp {
         let Some(account) = self.account else { return };
         let address = self.my_address().unwrap_or_default();
         let mut settings = Settings::new(account, address);
+        settings.rules_on_server =
+            self.accounts.iter().find(|a| a.record.id == account).map(|a| a.record.capabilities.sieve);
         settings.trust = Some(crate::settings::TrustSetup::detect(&self.data_dir));
         settings.own_keys.connect(account, self.bridge.link());
         settings.app_password.connect(account, &settings.address, self.bridge.link());

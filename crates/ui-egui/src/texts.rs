@@ -32,6 +32,27 @@ pub fn rsvp_queued(calendar: &CalendarSync) -> (String, bool) {
 pub const SPELL_NO_DICTIONARY: &str = "Máy chưa có từ điển tiếng Việt để soát chính tả. Vào Cài đặt Windows › Thời gian \
      và ngôn ngữ › Ngôn ngữ và vùng › Thêm ngôn ngữ › Tiếng Việt, rồi thử lại.";
 
+/// Where the filters of Cài đặt › Bộ lọc run (`on_server`: the account's server has Sieve;
+/// `None`: not known). Without Sieve they run in VietMail, so only while it is open and only on
+/// mail that arrives then.
+#[must_use]
+pub fn rules_where(on_server: Option<bool>, address: &str) -> String {
+    match on_server {
+        Some(true) => "Bộ lọc được lưu lên máy chủ (Sieve) và chạy cả khi VietMail đang đóng.".into(),
+        Some(false) => {
+            let who = crate::settings::web_auto_reply(address)
+                .map_or_else(|| "Với tài khoản này".to_owned(), |(provider, ..)| format!("Với {provider}"));
+            format!(
+                "{who}, bộ lọc chỉ chạy khi VietMail đang mở và chỉ với thư mới đến Hộp thư đến; \
+                 thư đã có không được lọc lại."
+            )
+        }
+        None => "Bộ lọc chạy trên máy chủ khi máy chủ hỗ trợ Sieve; nếu không, chạy trên máy này khi VietMail đang \
+                 mở, chỉ với thư mới đến Hộp thư đến."
+            .into(),
+    }
+}
+
 /// A service or server feature by the name users know it by.
 #[must_use]
 pub fn capability(c: &RequiredCapability) -> String {
@@ -979,6 +1000,21 @@ fn code<V: serde::Serialize>(v: &V) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filters_without_sieve_say_they_need_vietmail_open_and_only_touch_new_mail() {
+        let gmail = rules_where(Some(false), "An@Gmail.com");
+        assert!(gmail.starts_with("Với Gmail, bộ lọc chỉ chạy khi VietMail đang mở"), "{gmail}");
+        assert!(gmail.contains("chỉ với thư mới"), "{gmail}");
+        let outlook = rules_where(Some(false), "an@hotmail.com");
+        assert!(outlook.starts_with("Với Outlook,") && outlook.contains("đang mở"), "{outlook}");
+        let other = rules_where(Some(false), "an@company.edu.vn");
+        assert!(other.starts_with("Với tài khoản này,") && other.contains("đang mở"), "{other}");
+        // A Sieve (e.g. JMAP) account: the server runs them, so no "keep VietMail open".
+        let sieve = rules_where(Some(true), "an@vietsoft.vn");
+        assert!(sieve.contains("máy chủ") && !sieve.contains("đang mở") && !sieve.contains("chỉ"), "{sieve}");
+        assert!(rules_where(None, "an@gmail.com").contains("Sieve"));
+    }
 
     #[test]
     fn missing_dictation_says_windows_has_no_vietnamese_recognizer_and_points_to_voice_typing() {

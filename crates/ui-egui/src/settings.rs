@@ -70,6 +70,8 @@ pub struct Settings {
     pub tab: Tab,
     /// `None` until the engine answered.
     pub rules: Option<Vec<Rule>>,
+    /// The account's server runs filters itself (Sieve); `None`: not known.
+    pub rules_on_server: Option<bool>,
     pub auto_reply: Option<AutoReplyForm>,
     pub quick_steps: Option<Vec<QuickStep>>,
     pub signatures: Option<(String, String)>,
@@ -156,6 +158,7 @@ impl Settings {
             address,
             tab: Tab::General,
             rules: None,
+            rules_on_server: None,
             auto_reply: None,
             quick_steps: None,
             signatures: None,
@@ -274,10 +277,7 @@ impl Settings {
             return None;
         };
         let mut intent = None;
-        ui.label(
-            RichText::new("Bộ lọc chạy trên máy chủ khi máy chủ hỗ trợ Sieve; nếu không, chạy trên máy này với thư mới đến Hộp thư đến.")
-                .weak(),
-        );
+        ui.label(RichText::new(crate::texts::rules_where(self.rules_on_server, &self.address)).weak());
         let mut remove = None;
         for (i, rule) in rules.iter_mut().enumerate() {
             egui::Frame::group(ui.style()).show(ui, |ui| {

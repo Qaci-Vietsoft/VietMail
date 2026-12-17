@@ -48,7 +48,7 @@ mod threads;
 pub use api::{
     AccountStatus, AiApiKey, AccountView, AttachmentView, CalendarReply, CalendarSync, CloudLink, Command, CommandResult, Conflict,
     DomainEvent, Draft, DraftAttachment, DraftContent, DraftKind, DraftOrigin, EInvoiceCertificateCheck, EInvoiceCertificateChecks, EInvoiceCertificateStatus, EInvoiceView, EngineError, InvitationApproval,
-    InvitationView, MailboxView, MessageView, SnoozedView, OriginAction, Pkcs12Password, Query, QueryResult, ReadReceiptReport,
+    BodyPart, InvitationView, MailboxView, MessageView, SnoozedView, OriginAction, Pkcs12Password, Query, QueryResult, ReadReceiptReport,
     ReadReceiptRequest, ReportFormat, ReportKind,
     ReviewResolution, SecureProtocol, SecurityOptions, SecurityPolicy, SendSchedule, SignatureBlock, SignatureView, SmimeCandidate,
     Signatures, SyncReport, TemplateFieldInfo, TemplateInfo, ThreadSort, ThreadView, UnsubscribeOption,

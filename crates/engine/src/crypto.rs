@@ -21,6 +21,7 @@ use vietmail_smime::{ContentCipher, Signer};
 use zeroize::Zeroizing;
 
 use crate::api::{
+    BodyPart,
     CommandResult, Draft, MessageView, Pkcs12Password, QueryResult, SecureProtocol, SecurityOptions, SignatureView,
     SmimeCandidate,
 };
@@ -409,8 +410,14 @@ impl Core {
         if learn_keys {
             self.commit(account, txn)?;
         }
+        let bodies = if decrypted {
+            Vec::new()
+        } else {
+            parts.iter().map(|p| BodyPart { html: p.html, text: p.text.as_str().into() }).collect()
+        };
         Ok(MessageView {
             blocks,
+            bodies,
             inline_images,
             attachments,
             signatures,

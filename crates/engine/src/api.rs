@@ -529,11 +529,25 @@ pub struct SignatureView {
     pub signer: Option<String>,
 }
 
+/// One body part of a message, as received (see [`MessageView::bodies`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BodyPart {
+    /// `text/html` (else plain text).
+    pub html: bool,
+    pub text: std::sync::Arc<str>,
+}
+
 /// A message as displayed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageView {
     /// Every displayable part, converted in isolation (`PartBoundary` between parts).
     pub blocks: Vec<DisplayBlock>,
+    /// The message's body parts as received, in order, for the local reader's own HTML layout
+    /// (`mailcraft-html` reads them into display blocks: nothing in them runs or is fetched).
+    /// Empty when any part was decrypted, so decrypted text is never copied out of its
+    /// zeroized buffer: the reader then shows [`Self::blocks`]. Never in JSON.
+    #[serde(skip)]
+    pub bodies: Vec<BodyPart>,
     /// Validated MIME images for the local reader only. Never include part bytes in JSON.
     #[serde(skip)]
     pub inline_images: std::collections::BTreeMap<String, std::sync::Arc<[u8]>>,

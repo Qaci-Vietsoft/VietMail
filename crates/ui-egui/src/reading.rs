@@ -1480,6 +1480,7 @@ mod tests {
     fn view() -> MessageView {
         MessageView {
             blocks: Vec::new(),
+            bodies: Vec::new(),
             inline_images: Default::default(),
             attachments: Vec::new(),
             signatures: Vec::new(),

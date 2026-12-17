@@ -3053,6 +3053,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "mailcraft-html"
+version = "0.1.0"
+dependencies = [
+ "mailcraft-link",
+ "mailcraft-names",
+ "proptest",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "mailcraft-link"
+version = "0.1.0"
+dependencies = [
+ "mailcraft-names",
+ "proptest",
+]
+
+[[package]]
+name = "mailcraft-names"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "markup5ever"
 version = "0.40.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -59,6 +59,11 @@ const SERVER_SEARCH_PAGE: Page = Page { offset: 0, limit: 500 };
 const REFRESH_DEBOUNCE: Duration = Duration::from_millis(250);
 /// Wait briefly while typing before running a live local search.
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(180);
+/// Pause after a local search before the same search also runs on the server, so a server
+/// search starts only once typing settles.
+const SERVER_SEARCH_DEBOUNCE: Duration = Duration::from_millis(600);
+/// A server search with no answer after this long no longer holds back the next one.
+const SERVER_SEARCH_STUCK: Duration = Duration::from_secs(120);
 /// Interval between progressive list reloads during an account's first sync.
 const PROGRESSIVE_REFRESH: Duration = Duration::from_millis(1500);
 /// Cooldown before automatically retrying a transient older-mail failure.
@@ -1033,6 +1038,11 @@ pub struct DesktopApp {
     user_templates: Vec<MessageRecord>,
     server_search: ServerSearchState,
     server_search_request: u64,
+    /// When the active search also runs on the server (search as you type).
+    server_search_due: Option<Instant>,
+    /// The server search still running. One at a time: the account's connection answers them
+    /// in turn, so a newer one waits rather than queueing behind searches nobody reads.
+    server_search_busy: Option<(u64, Instant)>,
     /// A suspicious link waiting for the user's word ([`reading::link_risk`]).
     pending_link: Option<(String, reading::LinkRisk)>,
     /// Messages waiting for the "Xóa vĩnh viễn?" confirmation.
@@ -1176,6 +1186,8 @@ impl DesktopApp {
             user_templates: Vec::new(),
             server_search: ServerSearchState::Idle,
             server_search_request: 0,
+            server_search_due: None,
+            server_search_busy: None,
             pending_link: None,
             pending_purge: None,
             snooze_pick: None,
@@ -1895,6 +1907,9 @@ impl DesktopApp {
                 ctx.request_repaint_after(due.saturating_duration_since(now));
             }
         }
+        if let Some(wait) = self.tick_server_search(now) {
+            ctx.request_repaint_after(wait);
+        }
         if self.is_first_syncing() {
             if progressive_due(self.last_progressive, now) {
                 self.last_progressive = now;
@@ -1984,6 +1999,7 @@ impl DesktopApp {
 
     #[allow(clippy::too_many_lines)] // one arm per kind of answer
     fn on_done(&mut self, tag: Tag, done: Done) {
+        self.server_search_settled(&tag);
         if matches!(tag, Tag::OpenDraft { .. }) {
             self.opening_draft = false;
             self.pending_inline = None;
@@ -2581,6 +2597,7 @@ impl DesktopApp {
     }
 
     fn on_error(&mut self, tag: Tag, e: &ErrorCode) {
+        self.server_search_settled(&tag);
         if matches!(tag, Tag::OpenDraft { .. }) {
             self.opening_draft = false;
             self.pending_inline = None;
@@ -4335,6 +4352,7 @@ impl DesktopApp {
         self.submitted_search.clear();
         self.search_notices.clear();
         self.search_pending_at = None;
+        self.server_search_due = None;
         self.hits = None;
         self.server_search = ServerSearchState::Idle;
         self.matched_files.clear();
@@ -4364,13 +4382,46 @@ impl DesktopApp {
             self.search_account = Some(account);
             self.submitted_search.clone_from(&query);
             if self.is_account_offline(account) {
+                // Offline: say so once, and never try the server behind the user's back.
                 self.server_search = ServerSearchState::Offline { reason: None };
+            } else {
+                self.server_search_due = Some(Instant::now() + SERVER_SEARCH_DEBOUNCE);
+                self.server_search = ServerSearchState::Loading;
             }
             self.ask_search(account, query);
         }
     }
 
+    /// A server search answered (whatever the answer, current or stale): the next may start.
+    fn server_search_settled(&mut self, tag: &Tag) {
+        if let Tag::ServerHits { request, .. } = tag
+            && self.server_search_busy.is_some_and(|(busy, _)| busy == *request)
+        {
+            self.server_search_busy = None;
+        }
+    }
+
+    /// Starts the scheduled server search once it is due and no older one still runs; returns
+    /// how long to wait before looking again.
+    fn tick_server_search(&mut self, now: Instant) -> Option<Duration> {
+        let due = self.server_search_due?;
+        // An answer that never came (the job died) must not block every later search.
+        let busy = self
+            .server_search_busy
+            .is_some_and(|(_, since)| now.saturating_duration_since(since) < SERVER_SEARCH_STUCK);
+        if now < due {
+            Some(due.saturating_duration_since(now))
+        } else if busy {
+            // The older search still holds the connection: look again shortly.
+            Some(Duration::from_millis(100))
+        } else {
+            self.run_server_search();
+            None
+        }
+    }
+
     fn run_server_search(&mut self) {
+        self.server_search_due = None;
         let Some(account) = self.account else { return };
         if self.submitted_search.is_empty() {
             return;
@@ -4381,6 +4432,7 @@ impl DesktopApp {
         }
         let request = self.next_fetch();
         self.server_search_request = request;
+        self.server_search_busy = Some((request, Instant::now()));
         self.server_search = ServerSearchState::Loading;
         let query = self.submitted_search.clone();
         self.query(
@@ -4922,6 +4974,8 @@ impl DesktopApp {
             if self.search.trim().is_empty() && self.search_filters.is_empty() {
                 self.clear_search_results();
             } else {
+                // Still typing: the server waits for the search this keystroke leads to.
+                self.server_search_due = None;
                 let due = Instant::now() + SEARCH_DEBOUNCE;
                 self.search_pending_at = Some(due);
                 ui.ctx().request_repaint_after(SEARCH_DEBOUNCE);
@@ -9446,5 +9500,66 @@ mod tests {
         assert!(
             matches!(&rig.app.server_search, ServerSearchState::Offline { reason: Some(r) } if r.contains("chưa tìm trên máy chủ"))
         );
+    }
+
+    #[test]
+    fn server_search_runs_as_you_type_one_at_a_time_and_never_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let online = AccountId::new();
+        rig.app.accounts.push(stub_account_view(
+            online,
+            "online@gmail.com",
+            vietmail_core_types::ProviderKind::Gmail,
+            AccountStatus::Active,
+        ));
+        rig.app.account = Some(online);
+        let start = Instant::now();
+
+        // Typing settles: the local search runs now, the server one only after the pause.
+        rig.app.search = "hop".into();
+        rig.app.run_search();
+        let before = rig.app.server_search_request;
+        assert!(matches!(rig.app.server_search, ServerSearchState::Loading));
+        assert!(rig.app.tick_server_search(start).is_some(), "waits for the pause");
+        assert_eq!(rig.app.server_search_request, before, "nothing sent while typing may go on");
+        let later = start + SERVER_SEARCH_DEBOUNCE + Duration::from_millis(50);
+        assert_eq!(rig.app.tick_server_search(later), None);
+        let first = rig.app.server_search_request;
+        assert_ne!(first, before, "sent once the pause is over");
+        assert_eq!(rig.app.tick_server_search(later), None, "sent once only");
+        assert_eq!(rig.app.server_search_request, first);
+
+        // A newer search replaces the older one: it waits while the older still runs, and an
+        // answer to the older is never shown for the newer.
+        rig.app.search = "hop dong".into();
+        rig.app.run_search();
+        let newer_rev = rig.app.search_revision;
+        let much_later = Instant::now() + SERVER_SEARCH_DEBOUNCE + Duration::from_millis(50);
+        assert_eq!(rig.app.tick_server_search(much_later), Some(Duration::from_millis(100)));
+        assert_eq!(rig.app.server_search_request, first);
+        rig.app.on_done(
+            Tag::ServerHits { account: online, revision: newer_rev - 1, request: first },
+            Done::Query(QueryResult::ServerHits { hits: Vec::new(), total: Some(0) }),
+        );
+        assert!(matches!(rig.app.server_search, ServerSearchState::Loading), "stale answer dropped");
+        assert_eq!(rig.app.tick_server_search(much_later), None);
+        assert_ne!(rig.app.server_search_request, first, "the newer search starts once the older answered");
+
+        // Clearing the box cancels a search still waiting for its pause.
+        rig.app.search = "bao gia".into();
+        rig.app.run_search();
+        rig.app.reset_search();
+        let sent = rig.app.server_search_request;
+        assert_eq!(rig.app.tick_server_search(Instant::now() + Duration::from_secs(5)), None);
+        assert_eq!(rig.app.server_search_request, sent);
+
+        // Offline: local results only, the server is never tried and no error appears.
+        rig.app.accounts.iter_mut().find(|a| a.record.id == online).unwrap().status = AccountStatus::Offline;
+        rig.app.search = "hop".into();
+        rig.app.run_search();
+        assert!(matches!(rig.app.server_search, ServerSearchState::Offline { reason: None }));
+        assert_eq!(rig.app.tick_server_search(Instant::now() + Duration::from_secs(5)), None);
+        assert_eq!(rig.app.server_search_request, sent);
     }
 }

@@ -1145,8 +1145,8 @@ impl DesktopApp {
             fetches: 0,
             record_fetch: HashMap::new(),
             hits: None,
-            sort: ThreadSort::DateDesc,
-            pinned_first: true,
+            sort: prefs.sort,
+            pinned_first: prefs.pinned_first,
             focus: prefs.inbox_tab.focus(),
             quick_steps: Vec::new(),
             pane: prefs.pane,
@@ -4044,6 +4044,8 @@ impl DesktopApp {
             density: self.density,
             conversations: self.conversations,
             inbox_tab: InboxTab::from_focus(self.focus),
+            sort: self.sort,
+            pinned_first: self.pinned_first,
         }
     }
 
@@ -7017,6 +7019,24 @@ mod tests {
         }
         let rig = Rig::open(dir.path());
         assert_eq!(rig.app.focus, None, "Tất cả, as the user left it");
+    }
+
+    #[test]
+    fn sap_xep_and_thu_ghim_len_dau_survive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut rig = Rig::open(dir.path());
+            assert_eq!((rig.app.sort, rig.app.pinned_first), (ThreadSort::DateDesc, true), "today's defaults");
+            rig.app.sort = ThreadSort::Subject;
+            rig.app.pinned_first = false;
+            rig.app.persist_prefs();
+            let Rig { app, runtime, host, .. } = rig;
+            drop(app);
+            drop(host);
+            Arc::try_unwrap(runtime).expect("the app let go of the runtime").shutdown_timeout(Duration::from_secs(5));
+        }
+        let rig = Rig::open(dir.path());
+        assert_eq!((rig.app.sort, rig.app.pinned_first), (ThreadSort::Subject, false), "as the user left them");
     }
 
     #[test]

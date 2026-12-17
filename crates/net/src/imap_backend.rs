@@ -17,8 +17,8 @@ use vietmail_ports::{
     SearchPage, ServerSearch, SieveScriptText, SubmitError, SubmitOutcome, SubmitPhase, SubmitRequest, SyncCursor, SyncScope,
 };
 use vietmail_proto_imap_smtp::imap::{
-    Code, Fetch, ListEntry, MailboxSyncPlan, Section, StoreOp, UidSet, Untagged, flag_to_keyword, keyword_to_flag,
-    Namespaces, plan_mailbox_sync, rights_from_acl,
+    Code, Fetch, ListEntry, MailboxSyncPlan, Namespaces, Section, StoreOp, UidSet, Untagged, flag_to_keyword,
+    gmail_raw, keyword_to_flag, plan_mailbox_sync, rights_from_acl,
 };
 use vietmail_proto_imap_smtp::smtp::plan_hold;
 
@@ -402,6 +402,14 @@ impl ImapSmtpBackend {
 
     async fn search_uids(s: &mut Session, criteria: &[SearchCriterion]) -> Result<Vec<u32>, ErrorCode> {
         let cmd = s.client.encoder().uid_search(criteria);
+        let out = s.client.ok(cmd).await?;
+        let mut ids = search_ids(&out.untagged);
+        ids.sort_unstable();
+        Ok(ids)
+    }
+
+    async fn search_gmail_raw(s: &mut Session, raw: &str) -> Result<Vec<u32>, ErrorCode> {
+        let cmd = s.client.encoder().uid_search_gmail_raw(raw);
         let out = s.client.ok(cmd).await?;
         let mut ids = search_ids(&out.untagged);
         ids.sort_unstable();
@@ -839,7 +847,11 @@ impl MailBackend for ImapSmtpBackend {
                 let id = me.cfg.mailboxes.id_of(&name).ok_or(ErrorCode::NotFound { entity: EntityKind::Mailbox })?;
                 let info = s.client.select(&name).await?;
                 let uidvalidity = info.uidvalidity.ok_or(ErrorCode::ProtocolViolation { protocol: P })?;
-                let mut uids = Self::search_uids(s, &query.criteria).await?;
+                // Gmail: its own search syntax, so hits match Gmail's web search (accents, stems).
+                let mut uids = match gmail_raw(&query.criteria).filter(|_| gmail) {
+                    Some(raw) => Self::search_gmail_raw(s, &raw).await?,
+                    None => Self::search_uids(s, &query.criteria).await?,
+                };
                 uids.reverse(); // newest first
                 let total = uids.len() as u64;
                 let slice: Vec<u32> = uids.into_iter().skip(page.offset).take(page.limit).collect();

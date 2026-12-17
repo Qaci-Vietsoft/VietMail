@@ -12,7 +12,7 @@ pub mod uid_set;
 pub mod utf7;
 
 pub use acl::rights_from_acl;
-pub use command::{Encoded, Encoder, StoreOp, flag_to_keyword, keyword_to_flag};
+pub use command::{Encoded, Encoder, StoreOp, flag_to_keyword, gmail_raw, keyword_to_flag};
 pub use framing::FrameReader;
 pub use response::{Code, Fetch, ListEntry, NamespacePrefix, Namespaces, Response, Section, Status, Untagged};
 pub use sync::{Capabilities, MailboxSyncPlan, SelectInfo, plan_mailbox_sync};

@@ -619,6 +619,111 @@ async fn gmail_server_search_runs_in_all_mail_and_places_archived_hits_there() {
     assert_eq!(hit.mailboxes, [ServerMailboxRef::Imap { name: ALL_MAIL.into(), delimiter: Some('/') }]);
 }
 
+/// Gmail: the server search speaks Gmail's own syntax over `X-GM-RAW` (Vietnamese as a UTF-8
+/// literal, negation and starred as Gmail writes them), so hits match Gmail's web search.
+#[tokio::test]
+async fn gmail_server_search_sends_the_query_as_x_gm_raw() {
+    struct GmailBoxes {
+        inbox: MailboxId,
+        all: MailboxId,
+    }
+    impl MailboxDirectory for GmailBoxes {
+        fn name_of(&self, id: MailboxId) -> Option<String> {
+            (id == self.inbox).then(|| "INBOX".to_owned()).or_else(|| (id == self.all).then(|| ALL_MAIL.to_owned()))
+        }
+        fn id_of(&self, name: &str) -> Option<MailboxId> {
+            if name.eq_ignore_ascii_case("INBOX") { Some(self.inbox) } else { (name == ALL_MAIL).then_some(self.all) }
+        }
+    }
+    const ALL_MAIL: &str = "[Gmail]/All Mail";
+    let pki = Pki::new();
+    let acceptor = pki.acceptor(&[]);
+    let (listener, port) = listen().await;
+    let commands = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log = commands.clone();
+    tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        let t = Transcript::default();
+        write(&mut tls, "* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN X-GM-EXT-1] ready\r\n").await;
+        let header = "Subject: Hop dong\r\nFrom: a@b.example\r\n\r\n";
+        while let Some(line) = read_line(&mut tls, &t).await {
+            let Some((tag, cmd)) = line.split_once(' ') else { continue };
+            let mut cmd = cmd.to_owned();
+            // A synchronising literal: say go on, then take its bytes and the rest of the line.
+            if cmd.ends_with('}') {
+                write(&mut tls, "+ go on\r\n").await;
+                let rest = read_line(&mut tls, &t).await.unwrap();
+                cmd = format!("{cmd}\r\n{rest}");
+            }
+            log.lock().unwrap().push(cmd.clone());
+            let upper = cmd.to_ascii_uppercase();
+            let (untagged, tagged) = if upper.starts_with("CAPABILITY") {
+                ("* CAPABILITY IMAP4rev1 AUTH=PLAIN UIDPLUS X-GM-EXT-1\r\n".to_owned(), "OK done")
+            } else if upper.starts_with("AUTHENTICATE") {
+                (String::new(), "OK signed in")
+            } else if upper.starts_with("LIST") {
+                (
+                    "* LIST (\\HasNoChildren) \"/\" INBOX\r\n* LIST (\\HasNoChildren \\All) \"/\" \"[Gmail]/All Mail\"\r\n"
+                        .to_owned(),
+                    "OK listed",
+                )
+            } else if upper.starts_with("SELECT") {
+                (
+                    "* 4 EXISTS\r\n* OK [UIDVALIDITY 3] v\r\n* OK [UIDNEXT 5] n\r\n".to_owned(),
+                    "OK [READ-WRITE] selected",
+                )
+            } else if upper.starts_with("UID SEARCH") {
+                ("* SEARCH 4\r\n".to_owned(), "OK searched")
+            } else if upper.starts_with("UID FETCH") {
+                (
+                    format!(
+                        "* 4 FETCH (UID 4 X-GM-MSGID 1700 X-GM-THRID 1700 X-GM-LABELS () FLAGS (\\Seen) RFC822.SIZE 100 \
+                         INTERNALDATE \"01-Mar-2024 09:00:00 +0700\" BODY[HEADER] {{{}}}\r\n{header})\r\n",
+                        header.len()
+                    ),
+                    "OK fetched",
+                )
+            } else if upper.starts_with("LOGOUT") {
+                ("* BYE\r\n".to_owned(), "OK bye")
+            } else {
+                (String::new(), "OK done")
+            };
+            write(&mut tls, &format!("{untagged}{tag} {tagged}\r\n")).await;
+            if upper.starts_with("LOGOUT") {
+                return;
+            }
+        }
+    });
+    let b = ImapSmtpBackend::new(ImapConfig {
+        account: AccountId::new(),
+        provider: ProviderKind::Gmail,
+        address: EmailAddress { name: None, addr: "me@gmail.com".into() },
+        imap: ep(port, Security::ImplicitTls),
+        smtp: ep(1, Security::ImplicitTls),
+        managesieve: None,
+        credentials: password(),
+        tls: client_config(&pki.trust(), &[]).unwrap(),
+        timeout: T,
+        mailboxes: Arc::new(GmailBoxes { inbox: MailboxId::new(), all: MailboxId::new() }),
+        clock: Arc::new(SystemClock::new()),
+        shared_root: None,
+    });
+    use vietmail_ports::SearchCriterion as C;
+    let search = vietmail_ports::ServerSearch {
+        criteria: vec![C::Text("hợp đồng".into()), C::Not(Box::new(C::Text("quảng".into()))), C::Flagged],
+        mailbox: None,
+    };
+    let page = b.search(&search, vietmail_ports::Page { offset: 0, limit: 10 }).await.unwrap();
+    assert_eq!(page.total, Some(1));
+
+    let sent = commands.lock().unwrap().clone();
+    let raw = "\"hợp đồng\" -quảng is:starred";
+    let searches: Vec<&String> = sent.iter().filter(|c| c.to_ascii_uppercase().starts_with("UID SEARCH")).collect();
+    assert_eq!(searches, [&format!("UID SEARCH CHARSET UTF-8 X-GM-RAW {{{}}}\r\n{raw}", raw.len())], "{sent:?}");
+    assert!(sent.iter().any(|c| c.starts_with("SELECT \"[Gmail]/All Mail\"")), "searched in All Mail: {sent:?}");
+}
+
 /// Owned-string variant of [`rule`] for generated responses.
 struct ImapRuleOwned;
 

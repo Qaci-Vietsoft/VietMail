@@ -354,6 +354,17 @@ impl Encoder {
         self.uid_search(&[SearchCriterion::After(since)])
     }
 
+    /// Gmail: `UID SEARCH [CHARSET UTF-8] X-GM-RAW <query>` with a query from [`gmail_raw`]
+    /// (Gmail's own search syntax; non-ASCII goes as a literal, never raw).
+    pub fn uid_search_gmail_raw(&mut self, raw: &str) -> Encoded {
+        let mut b = self.begin("UID SEARCH");
+        if !raw.is_ascii() {
+            b.atom("CHARSET UTF-8");
+        }
+        b.atom("X-GM-RAW").astring(raw.as_bytes());
+        b.finish()
+    }
+
     /// Gmail: find a message in the selected mailbox by `X-GM-MSGID`.
     pub fn uid_search_gmail_msgid(&mut self, msgid: u64) -> Encoded {
         let mut b = self.begin("UID SEARCH");
@@ -405,6 +416,49 @@ fn search_key(b: &mut Builder, c: &SearchCriterion) {
             b
         }
     };
+}
+
+/// Longest Gmail query sent; a longer one falls back to the standard `SEARCH` keys.
+const GMAIL_RAW_MAX: usize = 1000;
+
+/// The criteria as a Gmail search query (the syntax of the Gmail search box) for `X-GM-RAW`,
+/// so Gmail matches the way its web search does (accents, word stems, attachments). `None`
+/// when there is nothing to send or the query would be too long: use [`Encoder::uid_search`].
+#[must_use]
+pub fn gmail_raw(criteria: &[SearchCriterion]) -> Option<String> {
+    let parts: Vec<String> = criteria.iter().map(|c| gmail_term(c, false)).collect::<Option<_>>()?;
+    let raw = parts.join(" ");
+    (!raw.is_empty() && raw.len() <= GMAIL_RAW_MAX).then_some(raw)
+}
+
+fn gmail_term(c: &SearchCriterion, negated: bool) -> Option<String> {
+    let sign = if negated { "-" } else { "" };
+    let term = match c {
+        SearchCriterion::Text(s) => gmail_value(s)?,
+        SearchCriterion::From(s) => format!("from:{}", gmail_value(s)?),
+        SearchCriterion::To(s) => format!("to:{}", gmail_value(s)?),
+        SearchCriterion::Subject(s) => format!("subject:{}", gmail_value(s)?),
+        SearchCriterion::HasAttachment => "has:attachment".to_owned(),
+        SearchCriterion::Unread => "is:unread".to_owned(),
+        SearchCriterion::Flagged => "is:starred".to_owned(),
+        SearchCriterion::After(t) => format!("after:{}", t.as_unix_seconds()),
+        SearchCriterion::Before(t) => format!("before:{}", t.as_unix_seconds()),
+        SearchCriterion::Not(inner) => return gmail_term(inner, !negated),
+    };
+    Some(format!("{sign}{term}"))
+}
+
+/// A word stays bare; anything else (spaces, `:`, brackets, Gmail's `OR`/`AND`/`AROUND`) is
+/// quoted, so typed text never becomes an operator. Quotes and control characters are dropped.
+fn gmail_value(s: &str) -> Option<String> {
+    let clean: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).filter(|&c| c != '"').collect();
+    let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.is_empty() {
+        return None;
+    }
+    let operator = ["OR", "AND", "AROUND"].contains(&clean.as_str());
+    let bare = !operator && clean.chars().all(|c| c.is_alphanumeric() || ".@_'+".contains(c));
+    Some(if bare { clean } else { format!("\"{clean}\"") })
 }
 
 /// The keyword for an IMAP flag (`\Recent` and unknown system flags are dropped).
@@ -491,6 +545,53 @@ mod tests {
                 "V4 UID SEARCH CHARSET UTF-8 NOT FROM {{{}+}}\r\nquảng cáo FLAGGED NOT UNSEEN\r\n",
                 "quảng cáo".len()
             )
+        );
+    }
+
+    #[test]
+    fn gmail_raw_speaks_gmail_search_syntax() {
+        use SearchCriterion as C;
+        let after = UtcTimestamp::parse_rfc3339("2026-11-01T00:00:00Z").unwrap();
+        let raw = gmail_raw(&[
+            C::Text("hợp".into()),
+            C::Text("báo cáo".into()),
+            C::From("Lan Anh".into()),
+            C::Subject("q4".into()),
+            C::Not(Box::new(C::Text("quảng".into()))),
+            C::Not(Box::new(C::Unread)),
+            C::Flagged,
+            C::HasAttachment,
+            C::After(after),
+            C::Before(UtcTimestamp::from_unix_seconds(1_800_000_000)),
+        ]);
+        assert_eq!(
+            raw.as_deref(),
+            Some(
+                "hợp \"báo cáo\" from:\"Lan Anh\" subject:q4 -quảng -is:unread is:starred has:attachment after:1793491200 before:1800000000"
+            )
+        );
+        // Typed text never becomes an operator or breaks out of its quotes.
+        assert_eq!(
+            gmail_raw(&[C::Text("OR".into()), C::Text("in:trash".into())]).as_deref(),
+            Some("\"OR\" \"in:trash\"")
+        );
+        assert_eq!(gmail_raw(&[C::Text("a\"b\r\nc".into())]).as_deref(), Some("\"ab c\""));
+        assert_eq!(gmail_raw(&[C::Not(Box::new(C::Not(Box::new(C::Flagged))))]).as_deref(), Some("is:starred"));
+        // Nothing to send, empty text or too long: the standard keys are used instead.
+        assert_eq!(gmail_raw(&[]), None);
+        assert_eq!(gmail_raw(&[C::Text("\"\"".into())]), None);
+        assert_eq!(gmail_raw(&[C::Text("x".repeat(GMAIL_RAW_MAX + 1))]), None);
+
+        let mut enc = Encoder::new();
+        enc.set_literal_plus(true);
+        assert_eq!(
+            wire(&enc.uid_search_gmail_raw("has:attachment q4")),
+            "V1 UID SEARCH X-GM-RAW \"has:attachment q4\"\r\n"
+        );
+        let vn = "hợp -quảng";
+        assert_eq!(
+            wire(&enc.uid_search_gmail_raw(vn)),
+            format!("V2 UID SEARCH CHARSET UTF-8 X-GM-RAW {{{}+}}\r\n{vn}\r\n", vn.len())
         );
     }
 

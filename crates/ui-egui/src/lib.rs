@@ -12,6 +12,7 @@ pub mod app;
 pub mod app_password;
 pub mod bridge;
 pub mod compose;
+pub mod emoji;
 pub mod icons;
 pub mod integrations;
 pub mod outbox;

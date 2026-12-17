@@ -6,6 +6,7 @@
 //! the engine after each change and on every [`DomainEvent`], never patched locally.
 
 mod speech;
+mod sweep;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -197,7 +198,14 @@ pub enum Tag {
         revision: u64,
     },
     FolderMade,
-    Swept,
+    /// What a "Dọn thư" would move, counted before asking.
+    SweepTargets(Box<sweep::SweepAsk>),
+    /// A confirmed "Dọn thư" from `from` into `to`.
+    Swept {
+        account: AccountId,
+        from: MailboxId,
+        to: MailboxId,
+    },
     Invoices(MessageId),
     Matches(MessageId, u64),
     InvoiceReport {
@@ -343,6 +351,8 @@ enum UndoAction {
     Trash { account: AccountId, moves: Vec<FolderMove> },
     /// Messages moved with "Di chuyển": each goes back to the folder it left.
     Move { account: AccountId, moves: Vec<FolderMove> },
+    /// A "Dọn thư": messages back where they were, and the rule it saved for later mail removed.
+    Sweep { account: AccountId, moves: Vec<FolderMove>, rule: Option<vietmail_core_types::RuleId> },
     /// A label put on messages that did not have it: "Hoàn tác" takes it off them again.
     Label { account: AccountId, label: String, messages: Vec<MessageId> },
     /// Messages archived: each returns to Hộp thư đến (`Command::UnarchiveMessage`).
@@ -362,7 +372,12 @@ impl UndoAction {
     fn expire(self) -> Option<Command> {
         match self {
             Self::DiscardDraft { account, draft, .. } => Some(Command::DiscardDraft { account, draft }),
-            Self::Send(_) | Self::Trash { .. } | Self::Move { .. } | Self::Label { .. } | Self::Archive { .. } => None,
+            Self::Send(_)
+            | Self::Trash { .. }
+            | Self::Move { .. }
+            | Self::Sweep { .. }
+            | Self::Label { .. }
+            | Self::Archive { .. } => None,
         }
     }
 }
@@ -1037,6 +1052,8 @@ pub struct DesktopApp {
     pending_link: Option<(String, reading::LinkRisk)>,
     /// Messages waiting for the "Xóa vĩnh viễn?" confirmation.
     pending_purge: Option<(AccountId, Vec<MessageId>)>,
+    /// "Dọn thư" counted and waiting for the user's yes ([`Self::sweep_dialog`]).
+    pending_sweep: Option<sweep::SweepAsk>,
     /// "Tạm ẩn › Chọn ngày giờ…" waiting for a time.
     snooze_pick: Option<SnoozePick>,
     /// Subjects of snoozed messages that came back since the last frame, toasted together.
@@ -1178,6 +1195,7 @@ impl DesktopApp {
             server_search_request: 0,
             pending_link: None,
             pending_purge: None,
+            pending_sweep: None,
             snooze_pick: None,
             woke_up: Vec::new(),
             toasts: Vec::new(),
@@ -2349,9 +2367,11 @@ impl DesktopApp {
                 }
                 self.quick_steps = steps;
             }
-            (Tag::Swept, Done::Command(CommandResult::Swept { moved })) => {
-                self.toast(format!("Đã dọn {moved} thư vào Thùng rác."), false);
-                self.dirty = true;
+            (Tag::SweepTargets(ask), Done::Query(QueryResult::SweepTargets { messages })) => {
+                self.sweep_counted(*ask, &messages);
+            }
+            (Tag::Swept { account, from, to }, Done::Command(CommandResult::Swept { messages, rule, .. })) => {
+                self.swept(account, from, to, &messages, rule);
             }
             (Tag::Snoozed(account), Done::Query(QueryResult::Snoozed { items })) if Some(account) == self.account => {
                 self.snoozed = items;
@@ -3297,15 +3317,7 @@ impl DesktopApp {
                     Command::SetWorkflow { account, message, status, assignee },
                 );
             }
-            ReadIntent::Sweep { mode } => {
-                let sender = self.records.get(&message).and_then(|r| r.from.first().cloned());
-                let trash =
-                    self.mailboxes.iter().find(|m| m.record.role == Some(MailboxRole::Trash)).map(|m| m.record.id);
-                if let (Some(sender), Some(to), Some(mailbox)) = (sender, trash, self.mailbox) {
-                    self.close_reader();
-                    self.command(Tag::Swept, Command::Sweep { account, mailbox, sender, mode, to });
-                }
-            }
+            ReadIntent::Sweep { mode } => self.ask_sweep(account, message, mode),
             ReadIntent::FocusSender { focus } => {
                 if let Some(sender) = self.records.get(&message).and_then(|r| r.from.first().cloned()) {
                     let toast = match focus {
@@ -6171,6 +6183,7 @@ impl DesktopApp {
         match undo {
             Some(UndoAction::Send(target)) => self.undo_send(target),
             Some(action @ (UndoAction::Trash { .. } | UndoAction::Move { .. })) => self.undo_trash(&action),
+            Some(action @ UndoAction::Sweep { .. }) => self.undo_sweep(&action),
             Some(action @ UndoAction::Label { .. }) => self.undo_label(&action),
             Some(action @ UndoAction::Archive { .. }) => self.undo_archive(&action),
             Some(action @ UndoAction::DiscardDraft { .. }) => self.undo_discard_draft(&action),
@@ -6534,6 +6547,7 @@ impl DesktopApp {
         self.folder_window(&ctx);
         self.link_dialog(&ctx);
         self.purge_dialog(&ctx);
+        self.sweep_dialog(&ctx);
         self.snooze_pick_dialog(&ctx);
         self.show_speech(&ctx);
         self.toasts(&ctx);
@@ -7361,6 +7375,66 @@ mod tests {
         rig.app.mailbox = Some(trash);
         rig.app.on_read_intent(target, ReadIntent::Delete);
         assert_eq!(rig.app.pending_purge, Some((account, vec![target])));
+    }
+
+    /// "Dọn thư › Xóa tất cả" counts first and asks; once confirmed, everything from that sender
+    /// in the folder goes to Thùng rác and "Hoàn tác" brings it all back. With no folder open it
+    /// says why instead of doing nothing.
+    #[test]
+    fn sweep_asks_with_a_count_and_undo_brings_the_mail_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let account = rig.account;
+        rig.until(|app| {
+            app.mailbox.is_some()
+                && !app.records.is_empty()
+                && app.mailboxes.iter().any(|m| m.record.role == Some(MailboxRole::Trash))
+        });
+        let open = rig.app.mailbox.unwrap();
+        let trash =
+            rig.app.mailboxes.iter().find(|m| m.record.role == Some(MailboxRole::Trash)).map(|m| m.record.id).unwrap();
+        let target =
+            rig.app.records.values().find(|r| r.mailboxes.contains(&open) && !r.from.is_empty()).cloned().unwrap();
+        let sender = target.from[0].addr.to_ascii_lowercase();
+        let (runtime, host) = (Arc::clone(&rig.runtime), Arc::clone(&rig.host));
+        let theirs_in = move |mailbox: MailboxId| {
+            let q = Query::Messages { account, mailbox, page: vietmail_ports::Page { offset: 0, limit: 1000 } };
+            let QueryResult::Messages { messages } = runtime.block_on(host.engine().query(q)).unwrap() else {
+                panic!()
+            };
+            messages.into_iter().filter(|m| m.from.iter().any(|f| f.addr.eq_ignore_ascii_case(&sender))).count()
+        };
+        let before = theirs_in(open);
+        assert!(before >= 1);
+
+        // No folder (a label view): a plain explanation, nothing asked or moved.
+        rig.app.mailbox = None;
+        rig.app.on_read_intent(target.id, ReadIntent::Sweep { mode: vietmail_model::SweepMode::MoveAll });
+        assert!(rig.app.toasts.iter().any(|t| t.text == sweep::NEEDS_FOLDER));
+        rig.app.mailbox = Some(open);
+
+        rig.app.on_read_intent(target.id, ReadIntent::Sweep { mode: vietmail_model::SweepMode::MoveAll });
+        rig.until(|app| app.pending_sweep.is_some());
+        let ask = rig.app.pending_sweep.take().unwrap();
+        assert_eq!(ask.count, before, "the question says how many move");
+        assert_eq!(theirs_in(open), before, "nothing moves before the yes");
+
+        rig.app.confirm_sweep(ask);
+        rig.until(|app| app.toasts.iter().any(|t| matches!(t.undo, Some(UndoAction::Sweep { .. }))));
+        let undo = rig.app.toasts.iter().find_map(|t| t.undo.clone()).unwrap();
+        let UndoAction::Sweep { moves, rule: None, .. } = &undo else { panic!("{undo:?}") };
+        assert_eq!(moves.len(), before);
+        assert!(moves.iter().all(|m| m.from == open && m.to == trash));
+        assert_eq!(theirs_in(open), 0);
+
+        rig.app.undo_sweep(&undo);
+        assert!(rig.app.toasts.iter().all(|t| t.undo.is_none()));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while theirs_in(open) != before {
+            assert!(Instant::now() < deadline, "the engine did not move the mail back");
+            rig.app.handle(&rig.ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn accounts(rig: &Rig) -> Vec<vietmail_engine::AccountView> {

@@ -34,7 +34,24 @@ async fn sweep_keeps_the_latest_and_moves_the_rest_to_trash_through_pending_ops(
     let (inbox, trash) = (h.role(a, MailboxRole::Inbox), h.role(a, MailboxRole::Trash));
     let mode = SweepMode::KeepLatest;
     let sender = EmailAddress::new("Promo@Shop.example");
-    assert_eq!(h.exec(Command::Sweep { account: a, mailbox: inbox, sender, mode, to: trash }).await, CommandResult::Swept { moved: 4 });
+    // Counted first (the question "Chuyển 4 thư…?"), nothing moved yet.
+    let QueryResult::SweepTargets { messages: planned } =
+        h.query(Query::SweepTargets { account: a, mailbox: inbox, sender: sender.clone(), mode }).await
+    else {
+        panic!()
+    };
+    assert_eq!(planned.len(), 4);
+    assert_eq!(h.messages(a, inbox).len(), 6, "a count moves nothing");
+    let CommandResult::Swept { moved: 4, messages, rule: None } =
+        h.exec(Command::Sweep { account: a, mailbox: inbox, sender, mode, to: trash }).await
+    else {
+        panic!()
+    };
+    let mut sorted = messages.clone();
+    sorted.sort();
+    let mut expected = planned.clone();
+    expected.sort();
+    assert_eq!(sorted, expected, "the moved ones are the counted ones, for Hoàn tác");
 
     let left: Vec<String> = h.messages(a, inbox).into_iter().map(|m| m.subject).collect();
     assert!(left.contains(&"Khuyến mãi 4".to_owned()) && left.contains(&"Họp".to_owned()) && left.len() == 2, "{left:?}");
@@ -52,13 +69,50 @@ async fn sweep_now_and_in_the_future_saves_a_rule() {
     h.sync(a).await;
     let (inbox, trash) = (h.role(a, MailboxRole::Inbox), h.role(a, MailboxRole::Trash));
     let sender = EmailAddress::new("news@shop.example");
-    h.exec(Command::Sweep { account: a, mailbox: inbox, sender, mode: SweepMode::MoveAllAndFuture, to: trash }).await;
+    let CommandResult::Swept { rule: Some(rule), .. } =
+        h.exec(Command::Sweep { account: a, mailbox: inbox, sender, mode: SweepMode::MoveAllAndFuture, to: trash }).await
+    else {
+        panic!()
+    };
     let QueryResult::Rules { rules } = h.query(Query::Rules { account: a }).await else { panic!() };
     assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].id, rule, "the rule Hoàn tác removes");
     assert_eq!(rules[0].actions, [vietmail_model::Action::MoveTo { mailbox: trash }]);
     // Sweeping into the same folder, or with no address, is refused.
     let same = Command::Sweep { account: a, mailbox: inbox, sender: EmailAddress::new("x@y.example"), mode: SweepMode::MoveAll, to: inbox };
     assert!(h.try_exec(same).await.is_err());
+}
+
+/// Hoàn tác of "Dọn thư": each swept message goes back from Thùng rác to the folder it left,
+/// on the server too.
+#[tokio::test(flavor = "multi_thread")]
+async fn swept_messages_go_back_with_plain_moves() {
+    let (h, server, a) = setup().await;
+    for i in 0..3 {
+        server.deliver(
+            mail("promo@shop.example", ME, &format!("Ưu đãi {i}"), &format!("u{i}@shop"), "x"),
+            &["Inbox"],
+            at(T0 - (3 - i) * DAY_MS),
+        );
+    }
+    h.sync(a).await;
+    let (inbox, trash) = (h.role(a, MailboxRole::Inbox), h.role(a, MailboxRole::Trash));
+    let sender = EmailAddress::new("promo@shop.example");
+    let CommandResult::Swept { messages, .. } =
+        h.exec(Command::Sweep { account: a, mailbox: inbox, sender, mode: SweepMode::MoveAll, to: trash }).await
+    else {
+        panic!()
+    };
+    assert_eq!(messages.len(), 3);
+    h.sync(a).await;
+    assert_eq!(server.msgs_in("Trash").len(), 3);
+    for message in messages {
+        h.exec(Command::MoveMessage { account: a, message, from: trash, to: inbox }).await;
+    }
+    assert_eq!(h.messages(a, inbox).len(), 3);
+    h.sync(a).await;
+    assert_eq!(server.msgs_in("Trash").len(), 0);
+    assert_eq!(h.pending(a), 0);
 }
 
 /// Chạy chuỗi thao tác một nút bằng Quick Steps.

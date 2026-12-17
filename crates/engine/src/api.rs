@@ -13,7 +13,7 @@ use vietmail_core_types::{
     EmailAddress,
     EInvoiceSummary, ErrorCode, ForwardingAlert, ForwardingSource, ItipMethod, Keyword, MailboxId, MessageId, OutboxItemId, OutboxState, PartStat, PendingOpId,
     ImmersiveReaderDocument, PhishingWarning, PrintDocument, ReadAloudStatus, RsvpResponse, SafeFileName, SignatureReport,
-    SpeechLocale, SpeechRate, SuiteApp, ThreadId, UtcTimestamp,
+    RuleId, SpeechLocale, SpeechRate, SuiteApp, ThreadId, UtcTimestamp,
 };
 use vietmail_model::{AutoReply, Focus, QuickStep, Rule, SalutationPart, SweepMode};
 use vietmail_ports::{
@@ -82,7 +82,8 @@ pub enum Command {
     /// Hides the message from `Inbox` until `wake_at` (later than now), when it comes back
     /// unread at the top and [`DomainEvent::SnoozeWokeUp`] is emitted. Works offline.
     Snooze { account: AccountId, message: MessageId, wake_at: UtcTimestamp },
-    /// Clears `sender`'s mail out of `mailbox` into `to` ([`SweepMode`]).
+    /// Clears `sender`'s mail out of `mailbox` into `to` ([`SweepMode`]); see
+    /// [`Query::SweepTargets`] for what it would move.
     Sweep { account: AccountId, mailbox: MailboxId, sender: EmailAddress, mode: SweepMode, to: MailboxId },
     /// Replaces the account's Quick Steps (checked as a whole).
     SaveQuickSteps { account: AccountId, steps: Vec<QuickStep> },
@@ -404,8 +405,15 @@ pub enum CommandResult {
     SignaturesSaved { pushed: bool },
     /// Rules were installed on the server (`true`) or will run on this client.
     RulesSaved { on_server: bool },
-    /// How many messages a Sweep moved.
-    Swept { moved: u32 },
+    /// How many messages a Sweep moved, which ones, and the rule it saved for the mail still
+    /// to come (`move_all_and_future`).
+    Swept {
+        moved: u32,
+        #[serde(default)]
+        messages: Vec<MessageId>,
+        #[serde(default)]
+        rule: Option<RuleId>,
+    },
     /// Someone else changed the message first; nothing was overwritten.
     Conflict { conflict: Conflict },
     /// A message ready to read.
@@ -585,6 +593,8 @@ pub enum Query {
     /// Account-wide conversations containing a message with this label, outside Junk and Trash.
     ThreadsByLabel { account: AccountId, label: String, sort: ThreadSort, pinned_first: bool, page: Page },
     QuickSteps { account: AccountId },
+    /// The messages [`Command::Sweep`] would move now, without moving them.
+    SweepTargets { account: AccountId, mailbox: MailboxId, sender: EmailAddress, mode: SweepMode },
     /// The people the user wrote to (`To`/`Cc` of `Sent`, senders of answered `Inbox` mail),
     /// for recipient suggestions in the compose window: most frequent first, then most recent.
     Correspondents { account: AccountId },
@@ -773,6 +783,7 @@ pub enum QueryResult {
     /// One page of conversations and how many the mailbox holds in all.
     Threads { threads: Vec<ThreadView>, total: u64 },
     QuickSteps { steps: Vec<QuickStep> },
+    SweepTargets { messages: Vec<MessageId> },
     SecurityPolicy { policy: SecurityPolicy },
     StudentTemplates { templates: Vec<TemplateInfo> },
     /// Spans are byte ranges of the draft's `subject` and `text` respectively.

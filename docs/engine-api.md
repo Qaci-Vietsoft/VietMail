@@ -58,7 +58,7 @@ Thao tác trên thư được ghi cục bộ trước và đưa vào hàng đợ
 | Thư mục | `create_folder`, `rename_folder`, `move_folder`, `delete_folder` | `mailbox` / `done` |
 | Bộ lọc | `save_rules` (Sieve nếu server hỗ trợ, ngược lại chạy ở client) | `rules_saved {on_server}` |
 | Tạm ẩn | `snooze {message, wake_at}`, `unsnooze {message}` | `done` |
-| Dọn thư | `sweep {mailbox, sender, mode: move_all\|move_all_and_future\|keep_latest\|keep_recent {days}, to}`, `set_focus_override {sender, focus: focused\|other\|null}` | `swept {moved}` / `done` |
+| Dọn thư | `sweep {mailbox, sender, mode: move_all\|move_all_and_future\|keep_latest\|keep_recent {days}, to}`, `set_focus_override {sender, focus: focused\|other\|null}` | `swept {moved, messages, rule}` / `done`; xem trước: truy vấn `sweep_targets {mailbox, sender, mode}` → `{messages}` |
 | Thao tác nhanh | `save_quick_steps {steps}`, `run_quick_step {name, message, mailbox}` | `done` |
 | Xác nhận đã đọc | `send_read_receipt {message}`, `decline_read_receipt {message}` | `outbox` / `done` |
 | Trả lời tự động | `set_auto_reply {reply: AutoReply}` (script Sieve `vacation` riêng `vietmail-vacation`, được `include` cùng bộ lọc) | `done` |

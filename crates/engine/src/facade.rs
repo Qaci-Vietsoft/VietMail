@@ -339,6 +339,9 @@ impl Core {
                 self.query_threads_by_label(account, &label, sort, pinned_first, page)
             }
             Query::QuickSteps { account } => self.query_quick_steps(account),
+            Query::SweepTargets { account, mailbox, sender, mode } => {
+                Ok(QueryResult::SweepTargets { messages: self.sweep_plan(account, mailbox, &sender, mode, None)? })
+            }
             Query::Correspondents { account } => self.query_correspondents(account),
             Query::SecurityPolicy { account } => Ok(QueryResult::SecurityPolicy { policy: self.sender_policy(account)? }),
             Query::StudentTemplates => Ok(Core::query_student_templates()),

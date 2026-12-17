@@ -99,11 +99,12 @@ async fn the_sample_mailbox_exercises_conversations_search_and_every_warning() {
     let internal = read(&host, account, by_subject("Báo cáo tài chính")).await;
     assert!(internal.warnings.is_empty(), "{:?}", internal.warnings);
 
-    // Ordinary newsletter: remote images allowed, unsubscribe offered.
+    // Ordinary newsletter: remote images wait for the user (the default asks first),
+    // unsubscribe offered.
     let news = read(&host, account, by_subject("Bản tin")).await;
     assert!(news.unsubscribe.is_some());
     let blocks = serde_json::to_string(&news.blocks).unwrap();
-    assert!(blocks.contains("\"state\":\"remote_allowed\""), "{blocks}");
+    assert!(blocks.contains("\"state\":\"blocked\"") && !blocks.contains("remote_allowed"), "{blocks}");
 
     // Junk: no unsubscribe button or remote image permission.
     let junk = folder(MailboxRole::Junk);

@@ -62,22 +62,22 @@ async fn mode(h: &Harness, a: AccountId) -> RemoteImagesMode {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn shown_by_default_and_ask_blocks_once_set() {
+async fn hidden_by_default_and_always_shows_once_set() {
     let (h, server, a) = setup().await;
     let id = deliver(&h, &server, a, "Sale", "").await;
-    assert_eq!(mode(&h, a).await, RemoteImagesMode::Always, "default");
-    let view = read(&h, a, id).await;
-    assert_eq!(view.remote_images.status, RemoteImagesStatus::Shown);
-    assert_eq!(states(&view.blocks), [ImageState::RemoteAllowed]);
-
-    set_mode(&h, a, RemoteImagesMode::Ask).await;
-    assert_eq!(mode(&h, a).await, RemoteImagesMode::Ask, "setting persisted");
+    assert_eq!(mode(&h, a).await, RemoteImagesMode::Ask, "default");
     let view = read(&h, a, id).await;
     assert_eq!(view.remote_images.status, RemoteImagesStatus::Ask);
     assert_eq!(states(&view.blocks), [ImageState::Blocked]);
 
     set_mode(&h, a, RemoteImagesMode::Always).await;
-    assert_eq!(read(&h, a, id).await.remote_images.status, RemoteImagesStatus::Shown);
+    assert_eq!(mode(&h, a).await, RemoteImagesMode::Always, "setting persisted");
+    let view = read(&h, a, id).await;
+    assert_eq!(view.remote_images.status, RemoteImagesStatus::Shown);
+    assert_eq!(states(&view.blocks), [ImageState::RemoteAllowed]);
+
+    set_mode(&h, a, RemoteImagesMode::Ask).await;
+    assert_eq!(read(&h, a, id).await.remote_images.status, RemoteImagesStatus::Ask);
 }
 
 #[tokio::test(flavor = "multi_thread")]

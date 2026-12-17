@@ -177,6 +177,12 @@ async fn report_phishing_marks_junk_moves_through_pending_ops_and_blocks_images_
     server.touch_keywords(key, &["$notjunk"], &[]);
     h.sync(a).await;
     let id = inbox_message(&h, a, "Xac minh tai khoan");
+    // "Luôn hiện" (the default asks first), so that the report is what blocks the images.
+    let QueryResult::SecurityPolicy { policy } = h.query(Query::SecurityPolicy { account: a }).await else {
+        panic!("security policy")
+    };
+    let policy = SecurityPolicy { remote_images: vietmail_engine::RemoteImagesMode::Always, ..policy };
+    h.exec(Command::SetSecurityPolicy { account: a, policy }).await;
     assert_eq!(image_states(&read(&h, a, id).await.blocks), vec![ImageState::RemoteAllowed]);
     // Even explicitly allowing the sender cannot override Junk.
     h.exec(Command::AllowRemoteImages { account: a, sender: "it@company-edu.example".into(), allow: true }).await;

@@ -325,10 +325,12 @@ pub struct SecurityPolicy {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RemoteImagesMode {
-    /// Luôn hiện: like other mail apps.
-    #[default]
+    /// Luôn hiện: every message's remote images load when it is opened.
     Always,
-    /// Hỏi trước khi hiện: blocked until the user shows them.
+    /// Hỏi trước khi hiện (the default, decided 17/12): placeholders until the user shows them
+    /// for the message, always for the sender, or switches to [`Self::Always`]. A remote image
+    /// tells its server the message was opened.
+    #[default]
     Ask,
 }
 

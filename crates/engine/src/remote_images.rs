@@ -111,8 +111,9 @@ mod tests {
     use RemoteImagesStatus::{Never, SenderBlocked, Shown};
 
     #[test]
-    fn default_shows_and_ask_waits() {
-        assert_eq!(decide(RemoteImagesMode::default(), false, None, false), Shown);
+    fn default_asks_and_always_shows() {
+        assert_eq!(decide(RemoteImagesMode::default(), false, None, false), RemoteImagesStatus::Ask);
+        assert_eq!(decide(Always, false, None, false), Shown);
         assert_eq!(decide(Ask, false, None, true), RemoteImagesStatus::Ask);
     }
 

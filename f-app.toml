@@ -1,10 +1,10 @@
 id = "vietmail"
 name = "VietMail"
-version = "0.1.0"
+version = "0.2.0"
 license = "Proprietary"
 privacy_policy = "https://vietsoft.vn/privacy/vietmail"
 summary = "Ứng dụng email Windows thuần Rust, hỗ trợ Gmail qua mật khẩu ứng dụng (IMAP/SMTP), đọc ngoại tuyến và chống lừa đảo"
-description = "VietMail 0.1.0 là ứng dụng email desktop thuần Rust cho Windows, cho phép thêm tài khoản Gmail thủ công bằng mật khẩu ứng dụng (IMAP/SMTP, bật xác minh 2 bước tại myaccount.google.com/apppasswords) và tài khoản IMAP/SMTP khác; nút Đăng nhập với Google một chạm chỉ hiện khi bản dựng có kèm OAuth client. Ứng dụng hỗ trợ đồng bộ hai chiều, đọc và soạn ngoại tuyến, tự lưu nháp, hoàn tác gửi 5 giây, tìm kiếm tiếng Việt không dấu cùng lớp bảo vệ chống lừa đảo và tệp đính kèm nguy hiểm. Các kết nối Stalwart JMAP, trợ lý AI tùy chọn, hóa đơn điện tử XML, S/MIME/OpenPGP và cầu nối VietCalendar/VietSoft có sẵn trong lõi nhưng phụ thuộc cấu hình hoặc môi trường đi kèm."
+description = "VietMail 0.2.0 là ứng dụng email desktop thuần Rust cho Windows, cho phép thêm tài khoản Gmail thủ công bằng mật khẩu ứng dụng (IMAP/SMTP, bật xác minh 2 bước tại myaccount.google.com/apppasswords) và tài khoản IMAP/SMTP khác; nút Đăng nhập với Google một chạm chỉ hiện khi bản dựng có kèm OAuth client. Ứng dụng hỗ trợ đồng bộ hai chiều, đọc và soạn ngoại tuyến, tự lưu nháp, hoàn tác gửi 5 giây, tìm kiếm tiếng Việt không dấu cùng lớp bảo vệ chống lừa đảo và tệp đính kèm nguy hiểm. Trợ lý AI tùy chọn chạy qua Claude Code trên máy hoặc khóa API. Các kết nối Stalwart JMAP, hóa đơn điện tử XML, S/MIME/OpenPGP và cầu nối VietCalendar/VietSoft có sẵn trong lõi nhưng phụ thuộc cấu hình hoặc môi trường đi kèm."
 category = "productivity"
 terminal = false
 website = "https://vietsoft.vn"
@@ -15,11 +15,11 @@ features = [
   "Tìm kiếm tiếng Việt không dấu cục bộ, gồm nội dung tệp đính kèm TXT, PDF, DOCX và XLSX",
   "Cảnh báo giả mạo tên miền, liên kết đáng ngờ, chặn tệp macro/nén mật khẩu và gắn Mark-of-the-Web",
   "Tích hợp đăng nhập V-Launcher (F-Eco) và tự động chạy độc lập khi không có phiên launcher",
-  "Trợ lý AI tùy chọn (OpenAI, Claude, DeepSeek, Gemini) chỉ gửi văn bản sạch sau khi người dùng xác nhận",
+  "Trợ lý AI tùy chọn qua Claude Code trên máy hoặc khóa API; Ctrl+J để viết thư cùng AI, thư mã hóa không gửi tới AI",
   "Xem tóm tắt hóa đơn điện tử XML (TT78/NĐ123) và kiểm tra chuỗi chứng thư nhúng (chưa xác minh XMLDSig)",
   "Kèm công cụ dòng lệnh vietmail-cli và cổng vietmail-mcp chỉ đọc/tạo nháp, không tự gửi thư",
 ]
-release_notes = "Phiên bản 0.1.0 (Windows x64): bản phát hành không nhúng Google OAuth client; người dùng thêm Gmail thủ công bằng mật khẩu ứng dụng qua IMAP/SMTP (bật xác minh 2 bước và tạo mật khẩu tại myaccount.google.com/apppasswords), nút Đăng nhập với Google chỉ hiện khi bản dựng có kèm OAuth client. Hỗ trợ đồng bộ hai chiều, đọc và soạn ngoại tuyến, tự lưu nháp, hoàn tác gửi 5 giây, tìm kiếm tiếng Việt không dấu, chống lừa đảo, chặn tệp nguy hiểm, tích hợp V-Launcher (F-Eco), kèm vietmail-cli và vietmail-mcp. Các phần phụ thuộc môi trường ngoài (Stalwart JMAP, Outlook/Microsoft 365, CA Việt Nam/USB Token, Gpg4win, cầu nối VietCalendar/VietSoft, vs-proof-vi và liên kết Gemini OAuth) chưa nghiệm thu đầy đủ trên hạ tầng thật."
+release_notes = "Phiên bản 0.2.0 (Windows x64): sửa lỗi và ca bất ngờ từ bản 0.1.0. Trợ lý AI kết nối qua Claude Code trên máy (dùng tài khoản Claude của bạn) hoặc khóa API; Ctrl+J để viết thư cùng AI, tóm tắt và dịch chạy ngay không cần xác nhận. Cài đặt có menu bên trái, chữ trong ứng dụng ngắn gọn hơn. Soạn thư: gạch đỏ lỗi chính tả tiếng Việt (bộ kiểm tra chính tả của Windows), bảng emoji có tìm kiếm, nhắc khi quên đính kèm, chọn thời gian hoàn tác gửi 5–30 giây. Tìm kiếm: tìm trên máy chủ ngay khi gõ, tìm trong Tất cả thư của Gmail, thêm cú pháp loại trừ, cụm từ và is:starred. Hộp thư: hoàn tác sau Báo thư rác/Báo lừa đảo và Dọn thư, chọn nhiều thư để chuyển hoặc gắn nhãn, tạm ẩn thư tới chiều nay/cuối tuần, nhớ cách sắp xếp sau khi mở lại, bấm thông báo để mở đúng thư. Tài khoản: nhập lại mật khẩu ứng dụng cho tài khoản đã có. Bản phát hành vẫn không nhúng Google OAuth client; Gmail thêm bằng mật khẩu ứng dụng như bản 0.1.0."
 
 [[platforms]]
 os = "windows"

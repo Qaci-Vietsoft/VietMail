@@ -109,8 +109,7 @@ pub fn error_text(e: &ErrorCode, expected: Option<&str>) -> String {
     match e {
         ErrorCode::InvalidInput { field: InputField::Account } => match expected {
             Some(address) => format!(
-                "Bạn vừa chọn một tài khoản Google khác. Hãy đăng nhập lại đúng {address}; tài khoản này \
-                 và thư nháp của nó không bị thay đổi."
+                "Bạn đã chọn tài khoản khác. Hãy đăng nhập đúng {address}; dữ liệu không bị thay đổi."
             ),
             None => "Tài khoản này không còn trong VietMail.".to_owned(),
         },

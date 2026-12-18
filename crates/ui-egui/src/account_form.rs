@@ -90,15 +90,13 @@ impl Preset {
 }
 
 /// Outlook with a password: what works today, said plainly (no Microsoft app is registered yet).
-pub const OUTLOOK_PASSWORD_NOTE: &str = "Outlook.com, Hotmail và phần lớn tài khoản Microsoft 365 không còn cho ứng dụng \
-     thư đăng nhập bằng mật khẩu, nên bản VietMail này chưa kết nối được. Tài khoản cơ quan đã được quản trị viên CNTT \
-     bật IMAP và SMTP AUTH thì vẫn dùng mật khẩu được.";
+pub const OUTLOOK_PASSWORD_NOTE: &str = "Outlook.com và Hotmail chưa đăng nhập bằng mật khẩu được. \
+     Tài khoản cơ quan có bật IMAP vẫn dùng được.";
 
 /// Outlook with OAuth: the Client ID is for IT administrators; everyone else is told why it is
 /// not there yet instead of being left with an empty field.
-pub const OUTLOOK_OAUTH_NOTE: &str = "Đăng nhập Microsoft cần Client ID của ứng dụng do quản trị viên CNTT đăng ký trên \
-     Microsoft Entra. Nếu bạn không có, bản VietMail này chưa đăng nhập Outlook được: VietMail sẽ có sẵn đăng nhập \
-     Microsoft trong bản sau.";
+pub const OUTLOOK_OAUTH_NOTE: &str = "Cần Client ID do quản trị viên CNTT cấp. Đăng nhập Microsoft \
+     sẽ có ở bản sau.";
 
 /// What the dialog asks the window to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -612,8 +610,7 @@ impl AccountForm {
                 Some("Nhập địa chỉ cấp quyền, lấy token và phạm vi do quản trị máy chủ thư cung cấp.")
             }
             (AuthMethod::OAuth, _) => Some(
-                "Đăng ký ứng dụng loại máy tính (Desktop / Public client) với chuyển hướng http://127.0.0.1. \
-                 VietMail mở trang đăng nhập trên trình duyệt; mật khẩu không đi qua VietMail.",
+                "Đăng nhập sẽ mở trong trình duyệt.",
             ),
             _ => None,
         };

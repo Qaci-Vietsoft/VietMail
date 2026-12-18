@@ -12,16 +12,16 @@ use vietmail_engine::CalendarSync;
 pub const ICT_OFFSET_MINUTES: i64 = 7 * 60;
 
 /// The toast after "In ngay": Windows opened the print page; the user picks the printer there.
-pub const PRINT_HANDED_OVER: &str = "Đã mở bản in bằng Windows: chọn máy in và bấm In trong cửa sổ vừa mở.";
+pub const PRINT_HANDED_OVER: &str = "Đã mở hộp thoại In.";
 
 /// The toast after answering a meeting invitation. The iMIP reply waits in Hộp thư đi until
 /// the outbox sends it, so it is "queued", never "sent", at this point.
 #[must_use]
 pub fn rsvp_queued(calendar: &CalendarSync) -> (String, bool) {
-    const QUEUED: &str = "Đã xếp hàng phản hồi trong Hộp thư đi (sẽ gửi khi có kết nối)";
+    const QUEUED: &str = "Đã xếp hàng phản hồi, sẽ gửi khi có mạng";
     match calendar {
         CalendarSync::Synced => (format!("{QUEUED}; đã cập nhật VietCalendar."), false),
-        CalendarSync::Missing => (format!("{QUEUED}. Máy chưa có VietCalendar nên lịch chưa được cập nhật."), false),
+        CalendarSync::Missing => (format!("{QUEUED}. Máy chưa có VietCalendar nên chưa thêm vào lịch."), false),
         CalendarSync::Failed { error } => {
             (format!("{QUEUED}, nhưng VietCalendar báo lỗi: {}", self::error(error)), true)
         }
@@ -227,9 +227,8 @@ pub fn event_span(start: &CalendarTime, end: Option<&CalendarTime>) -> String {
 /// Đọc chính tả found no recognizer. VietMail dictates in Vietnamese (`vi-VN`) through the
 /// Windows desktop speech recognizer (SAPI), which Windows does not offer in Vietnamese; Windows 11
 /// voice typing (Windows + H) lists Vietnamese among its languages.
-pub const DICTATION_NO_VIETNAMESE: &str = "Đọc chính tả của VietMail dùng bộ nhận dạng giọng nói cổ điển của Windows, \
-     và Windows không cung cấp tiếng Việt cho bộ này. Để nói thay vì gõ bằng tiếng Việt, hãy bấm vào ô nội dung thư \
-     rồi nhấn phím Windows + H (Gõ bằng giọng nói của Windows 11).";
+pub const DICTATION_NO_VIETNAMESE: &str = "Windows không cung cấp tiếng Việt cho Đọc chính tả. \
+     Hãy bấm vào ô nội dung thư rồi nhấn Windows + H.";
 
 /// The tooltip of the disabled "Đọc chính tả" once Windows said it has no Vietnamese recognizer.
 pub const DICTATION_UNAVAILABLE: &str =
@@ -251,13 +250,13 @@ pub fn error(e: &ErrorCode) -> String {
         ErrorCode::OAuthFailed { reason } => oauth_failure(*reason).into(),
         ErrorCode::NetworkUnavailable =>"Không kết nối được mạng hoặc máy chủ.".into(),
         ErrorCode::TlsHandshakeFailed { .. } => "Kết nối bảo mật TLS thất bại.".into(),
-        ErrorCode::StarttlsRefused => "Máy chủ không hỗ trợ STARTTLS: VietMail không gửi mật khẩu qua kết nối thường.".into(),
+        ErrorCode::StarttlsRefused => "Máy chủ không hỗ trợ kết nối bảo mật.".into(),
         ErrorCode::SmtpAuthDisabledByTenant => "Tổ chức đã tắt đăng nhập SMTP cho tài khoản này.".into(),
         ErrorCode::CapabilityMissing { capability: vietmail_core_types::RequiredCapability::SpellChecker } => {
             SPELL_NO_DICTIONARY.into()
         }
         ErrorCode::CapabilityMissing { capability: vietmail_core_types::RequiredCapability::SuiteApp { app } } => {
-            format!("Máy chưa cài {}: VietMail không mở tệp bằng ứng dụng khác.", app.name())
+            format!("Cần cài {} để mở tệp này.", app.name())
         }
         ErrorCode::CapabilityMissing { capability: vietmail_core_types::RequiredCapability::CalendarBridge } => {
             "Máy chưa có VietCalendar.".into()
@@ -281,7 +280,7 @@ pub fn error(e: &ErrorCode) -> String {
                 .into()
         }
         ErrorCode::CryptoDecryptionFailed => {
-            "Không giải mã được thư: dữ liệu hỏng hoặc không khớp khóa. VietMail không hiện nội dung chưa được kiểm tra toàn vẹn.".into()
+            "Không giải mã được thư (dữ liệu hỏng hoặc sai khóa).".into()
         }
         ErrorCode::CryptoRecipientKey { address, problem: RecipientKeyProblem::Missing } => {
             format!("Chưa có chứng thư / khóa công khai của {address} nên chưa mã hóa được: xin người nhận gửi một thư đã ký trước.")
@@ -296,10 +295,10 @@ pub fn error(e: &ErrorCode) -> String {
                 CryptoAlgorithm::RsaKeyTooShort => "khóa RSA dưới 2048 bit",
                 CryptoAlgorithm::LegacyCipher => "thuật toán mã hóa cũ (3DES, RC2, DES…)",
             };
-            format!("Thư dùng {what}, không còn đủ an toàn: VietMail không coi kết quả này là tin cậy.")
+            format!("Thư dùng {what}, không còn an toàn.")
         }
         ErrorCode::CryptoMissingMdc => {
-            "Thư OpenPGP thiếu mã kiểm tra toàn vẹn (MDC): VietMail từ chối giải mã để tránh nội dung bị sửa.".into()
+            "Thư OpenPGP không kiểm tra được toàn vẹn nên không mở.".into()
         }
         ErrorCode::CryptoUnsupported { .. } => "Thư dùng thuật toán hoặc định dạng mã hóa mà VietMail chưa hỗ trợ.".into(),
         ErrorCode::CryptoMalformed => "Chứng thư, chữ ký hoặc khối mã hóa bị hỏng, không đọc được.".into(),
@@ -308,11 +307,12 @@ pub fn error(e: &ErrorCode) -> String {
             "Windows không cho VietMail ghi vào thư mục dữ liệu: kiểm tra quyền thư mục.".into()
         }
         ErrorCode::StorageIo { .. } => "Đọc / ghi dữ liệu trên máy này thất bại: thử lại.".into(),
-        ErrorCode::StorageCorrupted => "Dữ liệu trên máy bị hỏng ở một mục: VietMail bỏ qua mục đó để bảo vệ phần còn lại.".into(),
+        ErrorCode::StorageCorrupted => "Một mục dữ liệu trên máy bị hỏng và đã được bỏ qua.".into(),
         ErrorCode::CapabilityMissing { capability } => format!("Máy này chưa có {}.", self::capability(capability)),
         ErrorCode::EncryptedContentBlockedForCloudAi => {
-            "Thư (hoặc hội thoại) đã mã hóa S/MIME / OpenPGP: VietMail không gửi nội dung này tới AI.".into()
+            "Thư đã mã hóa nên không dùng được AI.".into()
         }
+        ErrorCode::AiToolFailed { tool, error } => ai_cli::error(*tool, error),
         // Only the official endpoints: an old profile's local model or other address is refused.
         ErrorCode::InvalidInput { field: vietmail_core_types::InputField::AiEndpoint } => ai::OFFICIAL_ONLY.into(),
         ErrorCode::InvalidInput { field: vietmail_core_types::InputField::AiApiKey } => ai::KEY_REJECTED.into(),
@@ -337,6 +337,9 @@ pub fn error(e: &ErrorCode) -> String {
         ErrorCode::UnsubscribeUnavailable { .. } => "Không thể hủy đăng ký cho thư này.".into(),
         ErrorCode::PossibleMissingAttachment { matched_phrase } => {
             format!("Thư nhắc tới tệp đính kèm (\"{matched_phrase}\") nhưng chưa có tệp nào.")
+        }
+        ErrorCode::InvalidInput { field: vietmail_core_types::InputField::AiRequest } => {
+            "Yêu cầu cho AI trống hoặc quá dài, hoặc phần đã chọn không còn trong thư.".into()
         }
         ErrorCode::InvalidInput { field: vietmail_core_types::InputField::Draft } => {
             "Thư cần ít nhất một người nhận hợp lệ.".into()
@@ -417,19 +420,19 @@ pub fn platform_failure(service: PlatformService) -> String {
             "Windows không mở được bản in: thử lại, hoặc dùng \"Xuất bản in (HTML)\" rồi in từ trình duyệt."
         }
         PlatformService::CredentialStore => {
-            "Không đọc / ghi được Windows Credential Manager: mật khẩu chưa được lưu. Thử lại hoặc khởi động lại máy."
+            "Không lưu được mật khẩu vào Windows. Hãy thử lại."
         }
         PlatformService::Browser => "Windows không mở được trình duyệt mặc định.",
         PlatformService::Notifications => "Windows không hiện được thông báo: kiểm tra Cài đặt › Thông báo của Windows.",
         PlatformService::MarkOfTheWeb => {
-            "Không gắn được nhãn \"tải từ Internet\" (Mark-of-the-Web) cho tệp: VietMail chưa lưu tệp để đảm bảo an toàn."
+            "Không lưu được tệp an toàn. Hãy thử lại."
         }
         PlatformService::RandomNumbers => "Windows không cung cấp được số ngẫu nhiên an toàn: thao tác đã dừng.",
         PlatformService::SuiteApp => "Không khởi động được ứng dụng VietSoft Suite: thử mở ứng dụng trước rồi thử lại.",
         PlatformService::SpeechRecognition => "Nhận dạng giọng nói của Windows gặp lỗi: thử lại sau.",
         PlatformService::TextToSpeech => "Giọng đọc của Windows gặp lỗi: thử lại sau.",
         PlatformService::SpellChecker => {
-            "Bộ kiểm tra chính tả gặp lỗi. Nếu dùng vs-proof-vi, kiểm tra spell-checker.json (xem Cài đặt › Tích hợp) rồi thử lại."
+            "Kiểm tra chính tả gặp lỗi. Hãy thử lại sau."
         }
     }
     .into()
@@ -486,8 +489,8 @@ pub fn phishing(w: &PhishingWarning) -> String {
 #[must_use]
 pub fn auth(w: &AuthWarning) -> String {
     match w {
-        AuthWarning::DmarcFail => "Thư không vượt qua kiểm tra DMARC của máy chủ.".into(),
-        AuthWarning::SpfFail => "Thư không vượt qua kiểm tra SPF của máy chủ.".into(),
+        AuthWarning::DmarcFail => "Không xác minh được người gửi (DMARC).".into(),
+        AuthWarning::SpfFail => "Không xác minh được người gửi (SPF).".into(),
         other => code(other),
     }
 }
@@ -502,7 +505,7 @@ pub const fn oauth_failure(reason: vietmail_core_types::OAuthFailure) -> &'stati
         }
         OAuthFailure::AccessDenied => "Bạn hoặc nhà cung cấp đã từ chối cấp quyền truy cập hộp thư.",
         OAuthFailure::InvalidResponse => {
-            "Nhà cung cấp trả lời đăng nhập không hợp lệ: kiểm tra Client ID, địa chỉ cấp quyền và phạm vi (scope)."
+            "Nhà cung cấp trả lời đăng nhập không hợp lệ. Hãy thử lại."
         }
         OAuthFailure::TimedOut => "Hết thời gian chờ đăng nhập trên trình duyệt (5 phút): hãy thử lại.",
     }
@@ -511,29 +514,31 @@ pub const fn oauth_failure(reason: vietmail_core_types::OAuthFailure) -> &'stati
 /// The AI assistant: one provider per mail account (Gemini linked first, an official API key as
 /// the fallback), and nothing sent until the user confirms.
 pub mod ai {
-    pub const NOT_SET_UP: &str = "Tài khoản này chưa có Trợ lý AI: mở Cài đặt › Trợ lý AI để liên kết Google Gemini \
-         hoặc nhập API key.";
-    pub const OFF: &str = "Chưa có nhà cung cấp AI cho tài khoản này. VietMail không gửi nội dung thư tới AI nào \
-         cho tới khi bạn thiết lập, và mỗi lần chỉ gửi sau khi bạn xác nhận.";
-    pub const ONE_PER_ACCOUNT: &str =
-        "Mỗi tài khoản thư dùng một nhà cung cấp AI: thiết lập mới sẽ thay thế thiết lập đang dùng.";
+    pub const NOT_SET_UP: &str = "Chưa bật Trợ lý AI. Bật trong Cài đặt › Trợ lý AI.";
+    pub const OFF: &str = "Chưa bật Trợ lý AI cho tài khoản này. Chọn một cách kết nối bên dưới.";
+    pub const ONE_PER_ACCOUNT: &str = "Mỗi tài khoản thư dùng một nhà cung cấp AI: AI CLI trên máy, hoặc API key \
+         (hay liên kết Google). Khi dùng một cách, cách kia được giữ nguyên nhưng không khả dụng; chuyển lại bất cứ \
+         lúc nào mà không phải nhập lại khóa.";
     pub const LEGACY: &str = "Cấu hình AI từ phiên bản cũ (mô hình chạy trên máy hoặc địa chỉ khác địa chỉ chính thức) \
          không được dùng. Xóa nó rồi liên kết Gemini hoặc nhập API key.";
     pub const CLEAR_LEGACY: &str = "Xóa cấu hình cũ";
     pub const INCOMPLETE: &str = "đã được chọn nhưng chưa dùng được (đang tắt hoặc thiếu thông tin đăng nhập): liên kết lại hoặc nhập khóa bên dưới.";
     pub const READ_FAILED: &str = "Không đọc được cài đặt AI: các thao tác AI đang ẩn.";
-    pub const LINK_TITLE: &str = "Liên kết Google Gemini (khuyến nghị)";
     pub const LINK: &str = "Google sẽ hỏi quyền Google Cloud (cloud-platform) và generative-language.retriever. \
          Quyền Google Cloud rộng hơn quyền gọi Gemini. VietMail chỉ dùng các quyền này cho Gemini và không xin quyền Gmail. \
          Lượt kiểm tra mô hình không chứa thư và có thể tính phí vào dự án Google Cloud. \
          Hạn mức gói Gemini cá nhân không áp dụng. Gỡ liên kết sẽ xóa thông tin đăng nhập AI trên máy.";
     pub const LINK_BUTTON: &str = "Liên kết với Google";
+    pub const LINK_SHORT: &str = "Mở trình duyệt để đăng nhập Google. Không cần khóa API.";
+    pub const LINK_ROUTE: &str = "Liên kết Google";
+    pub const KEY_LABEL: &str = "Khóa API";
+    pub const KEY_WHERE: &str = "Lưu trong Windows Credential Manager.";
+    pub const SERVICE: &str = "Dịch vụ AI";
     pub const LINK_NOT_PACKAGED: &str = "Bản VietMail này chưa kèm cấu hình liên kết Gemini (OAuth): dùng API key bên \
          dưới, hoặc cài bản phát hành có liên kết Gemini.";
     pub const LINK_WAITING: &str = "Đang chờ bạn đăng nhập Google trong trình duyệt…";
     pub const LINK_FINISHING: &str = "Google đã trả lời: đang lưu liên kết…";
     pub const LINKED: &str = "Đã liên kết Google Gemini cho tài khoản này.";
-    pub const KEY_TITLE: &str = "Dùng API key (dự phòng)";
     pub const KEY_NOTE: &str = "Chỉ dùng địa chỉ chính thức của nhà cung cấp, không dùng máy chủ khác hay mô hình chạy \
          trên máy. Khóa được lưu trong Windows Credential Manager và không bao giờ hiện lại.";
     pub const GEMINI_KEY: &str = "API key lấy từ Google AI Studio; phí và hạn mức tính theo dự án Google của bạn.";
@@ -541,7 +546,6 @@ pub mod ai {
          nên chỉ dùng được API key của OpenAI Platform (tính phí theo tài khoản API, không dùng gói ChatGPT).";
     pub const CLAUDE_LIMIT: &str = "Liên kết tài khoản Claude cần máy chủ thanh toán liên kết (Linked billing) mà \
          VietMail chưa có, nên chỉ dùng được API key từ Claude Console (tính phí API, không dùng gói Claude Pro/Max).";
-    pub const KEY_STORED: &str = "API key: •••••••• (đã lưu trong Windows Credential Manager)";
     pub const KEY_HINT: &str = "Dán API key";
     pub const KEY_KEEP_HINT: &str = "Để trống để giữ khóa đã lưu";
     pub const KEY_MISSING: &str = "Nhập API key của nhà cung cấp đã chọn.";
@@ -549,20 +553,241 @@ pub mod ai {
     pub const SAVE_KEY: &str = "Lưu khóa";
     pub const SAVED: &str = "Đã lưu nhà cung cấp AI cho tài khoản này.";
     pub const DISCONNECT: &str = "Ngắt kết nối";
-    pub const DISCONNECT_CONFIRM: &str =
-        "Bấm lần nữa để ngắt: VietMail xóa cấu hình và khóa (hoặc liên kết) AI của tài khoản này.";
+    pub const DISCONNECT_CONFIRM: &str = "Bấm lần nữa để ngắt: VietMail xóa cấu hình AI của tài khoản này, cả khóa \
+         (hoặc liên kết) và lựa chọn AI CLI đang được giữ.";
     pub const CLEARED: &str = "Đã ngắt Trợ lý AI của tài khoản này.";
     pub const OFFICIAL_ONLY: &str = "Trợ lý AI chỉ dùng địa chỉ chính thức của Gemini, OpenAI, Claude hoặc DeepSeek: cấu hình cũ \
          (máy chủ khác, mô hình trên máy) không được dùng.";
     pub const KEY_REJECTED: &str = "API key bị thiếu hoặc không hợp lệ: nhập lại khóa trong Cài đặt › Trợ lý AI.";
     pub const MODEL_INVALID: &str = "Tên mô hình không hợp lệ (chỉ chữ, số và . _ - : /).";
-    pub const CONFIRM_TITLE: &str = "Gửi nội dung thư tới AI?";
-    pub const CONFIRM_NOTE: &str = "Chỉ gửi khi bạn bấm \"Gửi\". Thư mã hóa S/MIME / OpenPGP không bao giờ được gửi. \
-         Kết quả chỉ hiện ở đây; VietMail không tự gửi thư nào.";
-    pub const STALE: &str = "Tài khoản hoặc nhà cung cấp AI vừa thay đổi: kết quả cũ bị bỏ, hãy chọn lại thao tác.";
+    pub const STALE: &str = "Cài đặt AI vừa thay đổi. Hãy thử lại.";
     pub const ANSWER_INVALID: &str = "Nhà cung cấp AI trả lời không hợp lệ.";
     pub const NO_SUGGESTION: &str = "AI không đưa ra gợi ý nào cho thư này.";
-    pub const CHECK: &str = "Do AI tạo: kiểm tra lại trước khi dùng. VietMail không tự gửi gì.";
+    pub const CHECK: &str = "Nội dung do AI tạo, hãy kiểm tra lại.";
+}
+
+/// Cài đặt › Trợ lý AI › an AI command-line tool the user already signed in to on this machine
+/// (Codex CLI, Claude Code, Gemini CLI). VietMail runs it; it never installs one nor signs in.
+pub mod ai_cli {
+    use vietmail_core_types::AiCliTool;
+    use vietmail_host::ai_cli::{AiCliAnswer, AiCliError, SignIn, ToolStatus};
+
+    pub const NOTE: &str = "VietMail chạy Codex CLI, Claude Code hoặc Gemini CLI mà bạn đã đăng nhập trên máy này, \
+         bằng chính tài khoản đó: phí và hạn mức tính vào gói ChatGPT, Claude hoặc Google của bạn. VietMail không đọc, \
+         không lưu mật khẩu hay token của các công cụ này, không tự cài và không tự đăng nhập. Công cụ chạy ở chế độ chỉ \
+         đọc, trong một thư mục tạm trống.";
+    pub const ACTIONS_LATER: &str = "Codex CLI và Gemini CLI chỉ dùng được để \"Kiểm tra\": chúng vẫn nạp tệp hướng \
+         dẫn và máy chủ MCP riêng của bạn, nên các thao tác AI trên thư (tóm tắt, dịch, gợi ý trả lời, viết lại) chỉ \
+         chạy bằng Claude Code.";
+    pub const ACTIONS_CLAUDE: &str = "Các thao tác AI trên thư (tóm tắt, dịch, gợi ý trả lời, viết lại) chạy bằng \
+         Claude Code trên máy, sau khi bạn xác nhận từng lần. Claude Code chạy không có công cụ nào, bỏ qua \
+         CLAUDE.md, hook và máy chủ MCP của bạn.";
+    pub const ROUTE_TITLE: &str = "Cách kết nối";
+    pub const ROUTE_CLI: &str = "AI trên máy (CLI)";
+    pub const ROUTE_CLI_NOTE: &str = "Claude Code, Codex hoặc Gemini CLI bạn đã đăng nhập. Không cần khóa.";
+    pub const ROUTE_KEY: &str = "Khóa API";
+    pub const ROUTE_KEY_NOTE: &str = "Gemini, OpenAI, Claude hoặc DeepSeek.";
+    pub const TOOLS_TITLE: &str = "Công cụ trên máy này";
+    pub const DETAILS: &str = "Chi tiết về quyền riêng tư và chi phí";
+    pub const USE_AGAIN: &str = "Dùng lại";
+    pub const WARM: &str = "tiến trình chờ sẵn";
+    pub const CHECK_AGAIN: &str = "Kiểm tra lại";
+    pub const CHECKING: &str = "Đang kiểm tra các công cụ trên máy…";
+    pub const CHECK_FAILED: &str = "Không kiểm tra được các công cụ trên máy. Bấm \"Kiểm tra lại\".";
+    pub const AUTO: &str = "Thiết lập tự động";
+    pub const USE_SELECTED: &str = "Dùng công cụ đã chọn";
+    pub const AUTO_NONE: &str = "Chưa có công cụ nào đã cài và đã đăng nhập. Cài một công cụ, đăng nhập trong \
+         terminal theo lệnh bên dưới, rồi bấm \"Kiểm tra lại\".";
+    pub const NOTHING_SELECTED: &str = "Chọn một công cụ đã cài.";
+    pub const MODEL_DEFAULT: &str = "mặc định của công cụ";
+    pub const MODEL_FAST: &str = "mô hình nhanh do VietMail chọn";
+    pub const SAVED: &str = "Đã chọn AI CLI trên máy cho tài khoản này.";
+    pub const COPY: &str = "Sao chép";
+    pub const COPIED: &str = "Đã sao chép lệnh.";
+    pub const TEST_DEFAULT: &str = "Trả lời đúng một từ: ok";
+    pub const TEST_SEND: &str = "Kiểm tra";
+    pub const TEST_STOP: &str = "Dừng";
+    pub const TEST_STOPPED: &str = "Đã dừng kiểm tra.";
+
+    /// The choice kept on the side not in use.
+    #[must_use]
+    pub fn standby(name: &str, model: &str) -> String {
+        let model = if model.is_empty() { MODEL_FAST } else { model };
+        format!("Đã lưu sẵn: {name} · mô hình {model}.")
+    }
+
+    /// "Kiểm tra" got an answer.
+    #[must_use]
+    pub fn test_ok(tool: AiCliTool, seconds: f32) -> String {
+        format!("{} hoạt động tốt ({seconds:.1} giây).", tool.label())
+    }
+
+    /// What "Kiểm tra" sends, and to whom.
+    #[must_use]
+    pub fn test_scope(tool: AiCliTool) -> String {
+        format!("Gửi một câu hỏi thử ngắn tới {} bằng tài khoản {} của bạn.", tool.label(), vendor(tool))
+    }
+
+    /// Whose account the tool uses.
+    #[must_use]
+    pub const fn vendor(tool: AiCliTool) -> &'static str {
+        match tool {
+            AiCliTool::Codex => "ChatGPT (OpenAI)",
+            AiCliTool::Claude => "Claude (Anthropic)",
+            AiCliTool::Gemini => "Google",
+        }
+    }
+
+    /// One line under a tool's name: how fast it is and what it can do in VietMail.
+    #[must_use]
+    pub const fn tool_hint(tool: AiCliTool) -> &'static str {
+        match tool {
+            AiCliTool::Claude => "Nhanh nhất, ít token. Dùng được cho mọi thao tác AI trên thư.",
+            AiCliTool::Gemini => "Nhanh, ít token. Hiện chỉ dùng để kiểm tra.",
+            AiCliTool::Codex => "Chậm và tốn token hơn. Hiện chỉ dùng để kiểm tra.",
+        }
+    }
+
+    /// A tool's state as a short pill, and a longer line under the row when the pill is not enough.
+    #[must_use]
+    pub fn short_status(s: &ToolStatus) -> (&'static str, Option<String>) {
+        if s.program.is_none() {
+            return ("Chưa cài", None);
+        }
+        if s.outdated {
+            return ("Cần cập nhật", Some(status(s)));
+        }
+        match s.sign_in {
+            SignIn::SignedIn => ("Đã đăng nhập", None),
+            SignIn::SignedOut => ("Chưa đăng nhập", None),
+            SignIn::ApiKey => ("Dùng API key", Some(status(s))),
+            SignIn::Unknown => ("Chưa rõ", Some(status(s))),
+        }
+    }
+
+    pub const CLI_TEST_ONLY: &str = "Công cụ này hiện chỉ dùng để kiểm tra; thao tác AI trên thư cần Claude Code.";
+
+    /// The provider's name as shown elsewhere in the app.
+    #[must_use]
+    pub const fn provider_name(tool: AiCliTool) -> &'static str {
+        match tool {
+            AiCliTool::Codex => "Codex CLI, tài khoản ChatGPT của bạn",
+            AiCliTool::Claude => "Claude Code, tài khoản Claude của bạn",
+            AiCliTool::Gemini => "Gemini CLI, tài khoản Google của bạn",
+        }
+    }
+
+    /// How to sign in, for the user to do in a terminal.
+    #[must_use]
+    pub fn login_hint(tool: AiCliTool) -> String {
+        match tool {
+            AiCliTool::Gemini => "mở terminal, chạy gemini rồi chọn Login with Google".to_owned(),
+            other => format!("mở terminal và chạy {}", other.login_command()),
+        }
+    }
+
+    /// How fast and how costly a question is with each tool (measured with VietMail's fast models).
+    #[must_use]
+    pub const fn speed_note(tool: AiCliTool) -> &'static str {
+        match tool {
+            AiCliTool::Claude => "Nhanh nhất: khoảng 2–3 giây, chưa tới 1 nghìn token mỗi câu hỏi (mô hình haiku).",
+            AiCliTool::Gemini => "Nhanh, ít token (mô hình flash). Cần Gemini CLI bản mới có chế độ chỉ đọc.",
+            AiCliTool::Codex => {
+                "Chậm và tốn hơn: khoảng 10–20 giây, mỗi câu hỏi khoảng 30 nghìn token vì Codex luôn \
+                 gửi kèm lời nhắc dài của nó. Chỉ nên dùng khi không có công cụ khác."
+            }
+        }
+    }
+
+    /// One tool's state, shown beside its name.
+    #[must_use]
+    pub fn status(s: &ToolStatus) -> String {
+        if s.program.is_none() {
+            return "Chưa cài".to_owned();
+        }
+        if s.outdated {
+            let version = s.version.as_deref().map(|v| format!(" (bản {v})")).unwrap_or_default();
+            return format!(
+                "{} quá cũ{version}: chưa có chế độ chỉ đọc mà VietMail cần, nên VietMail không chạy nó. Cập nhật:",
+                s.tool.label()
+            );
+        }
+        match s.sign_in {
+            SignIn::SignedIn => "Đã đăng nhập",
+            SignIn::SignedOut => "Chưa đăng nhập",
+            SignIn::ApiKey => "Dùng GEMINI_API_KEY: tính phí theo API key đó, không theo tài khoản Google",
+            SignIn::Unknown => "Chưa rõ đã đăng nhập chưa: bấm \"Kiểm tra\" để biết",
+        }
+        .to_owned()
+    }
+
+    /// The line above an answer: tool, model, time, tokens (and Claude's API-price estimate).
+    #[must_use]
+    pub fn answer_line(tool: AiCliTool, a: &AiCliAnswer) -> String {
+        let mut model = if a.model.is_empty() { MODEL_DEFAULT.to_owned() } else { a.model.clone() };
+        if let Some(served) = a.usage.served_by.as_deref().filter(|s| *s != a.model) {
+            model = format!("{model} ({served})");
+        }
+        let mut parts = vec![tool.label().to_owned(), format!("mô hình {model}")];
+        if let Some(first) = a.first_token {
+            parts.push(format!("chữ đầu tiên sau {:.1} giây", first.as_secs_f32()));
+        }
+        parts.push(format!("tổng {:.1} giây", a.elapsed.as_secs_f32()));
+        if a.warm {
+            parts.push(WARM.to_owned());
+        }
+        match (a.usage.input_tokens, a.usage.output_tokens) {
+            (Some(i), Some(o)) => parts.push(format!("{i} token vào, {o} token ra")),
+            (Some(i), None) => parts.push(format!("{i} token vào")),
+            (None, Some(o)) => parts.push(format!("{o} token ra")),
+            (None, None) => parts.push("công cụ không báo số token".to_owned()),
+        }
+        if let Some(cost) = a.usage.cost_usd {
+            parts.push(format!("≈ {cost:.5} USD theo giá API (tính vào gói của bạn)"));
+        }
+        parts.join(" · ")
+    }
+
+    /// Why the tool gave no answer, and what to do.
+    #[must_use]
+    pub fn error(tool: AiCliTool, e: &AiCliError) -> String {
+        let name = tool.label();
+        let detail = |d: &str| if d.trim().is_empty() { String::new() } else { format!(" Chi tiết: {d}") };
+        match e {
+            AiCliError::NotInstalled => format!(
+                "{name} chưa được cài trên máy này. Cài bằng lệnh {} (cần Node.js), đăng nhập, rồi bấm \"{CHECK_AGAIN}\".",
+                tool.install_command()
+            ),
+            AiCliError::InvalidRequest => "Câu hỏi trống hoặc quá dài, hoặc tên mô hình không hợp lệ (chỉ chữ, số và \
+                 . _ - : /, không bắt đầu bằng dấu -)."
+                .to_owned(),
+            AiCliError::NotSignedIn { detail: d } => {
+                format!(
+                    "{name} chưa đăng nhập: {}, đăng nhập trong trình duyệt rồi thử lại.{}",
+                    login_hint(tool),
+                    detail(d)
+                )
+            }
+            AiCliError::ModelRefused { detail: d } => format!(
+                "Tài khoản của bạn không dùng được mô hình đã chọn trong {name} (kể cả các mô hình thay thế đã thử). \
+                 Để trống ô Mô hình để dùng mô hình mặc định.{}",
+                detail(d)
+            ),
+            AiCliError::Outdated { detail: d } => format!(
+                "Phiên bản {name} trên máy quá cũ, chưa có chế độ chỉ đọc mà VietMail cần. Cập nhật bằng lệnh {}.{}",
+                tool.install_command(),
+                detail(d)
+            ),
+            AiCliError::TimedOut => {
+                format!("{name} không trả lời trong 180 giây: VietMail đã dừng công cụ. Hãy thử lại sau.")
+            }
+            AiCliError::TooLarge => format!("{name} trả về quá nhiều dữ liệu (hơn 1 MB): VietMail đã dừng công cụ."),
+            AiCliError::Failed { detail: d } if d.trim().is_empty() => {
+                format!("{name} không đưa ra câu trả lời. Kiểm tra đã đăng nhập chưa ({}).", login_hint(tool))
+            }
+            AiCliError::Failed { detail: d } => format!("{name} báo lỗi: {d}"),
+        }
+    }
 }
 
 /// The compose window: keeping the user's edits while a draft is saved, sent or replaced.
@@ -573,8 +798,8 @@ pub mod compose {
     pub const DISCARD: &str = "Hủy thư nháp";
     pub const DISCARDED: &str = "Đã hủy thư nháp";
     pub const SAVING_BEFORE_CLOSE: &str = "Đang lưu bản nháp trước khi đóng…";
-    pub const WAIT: &str = "Thư đang soạn đang được lưu hoặc gửi: chờ xong rồi mở thư khác.";
-    pub const NOT_FOUND: &str = "Không tìm thấy bản nháp này trên máy (có thể đã soạn trên thiết bị khác).";
+    pub const WAIT: &str = "Đang lưu thư, vui lòng chờ.";
+    pub const NOT_FOUND: &str = "Không tìm thấy bản nháp này.";
     pub const IN_OUTBOX: &str = "Thư này đang trong Hộp thư đi: bấm Hoàn tác ở đó để sửa tiếp.";
     pub const EDIT: &str = "Sửa bản nháp";
     pub const DRAFT_NOTE: &str = "Đây là bản nháp chưa gửi.";
@@ -588,7 +813,7 @@ pub mod compose {
     pub const INLINE_REPLY: &str = "Trả lời";
     pub const INLINE_REPLY_ALL: &str = "Trả lời tất cả";
     pub const EXPAND: &str = "Mở rộng";
-    pub const EXPAND_TIP: &str = "Mở rộng sang cửa sổ soạn đầy đủ (giữ nguyên bản nháp)";
+    pub const EXPAND_TIP: &str = "Mở trong cửa sổ lớn";
     pub const OPENING_INLINE: &str = "Đang mở khung trả lời…";
     pub const DROP_FILES: &str = "Thả tệp vào đây để đính kèm";
     pub const BY_AGENT: &str = "Bản nháp do trợ lý AI tạo: hãy đọc kỹ trước khi gửi.";
@@ -599,11 +824,12 @@ pub mod compose {
     pub const SUBJECT: &str = "Tiêu đề";
     pub const RECIPIENTS_HINT: &str = "Người nhận";
     pub const CC_BCC: &str = "Cc Bcc";
-    pub const CC_BCC_HINT: &str = "Thêm người nhận Cc (đồng gửi) và Bcc (gửi ẩn danh)";
+    pub const CC_BCC_HINT: &str = "Thêm Cc/Bcc";
     pub const REMOVE_RECIPIENT: &str = "Bỏ người nhận này";
     pub const BODY_HINT: &str = "Nội dung thư";
-    pub const SIGNATURE_HINT: &str = "Chữ ký (đặt sẵn trong Cài đặt › Chữ ký)";
-    pub const SIGNATURE_TIP: &str = "Chữ ký của thư này: sửa ở đây không đổi chữ ký đã lưu.";
+    pub const BODY_HINT_AI: &str = "Nội dung thư · Ctrl+J để viết cùng AI";
+    pub const SIGNATURE_HINT: &str = "Chữ ký";
+    pub const SIGNATURE_TIP: &str = "Chỉ áp dụng cho thư này.";
     pub const SHOW_HISTORY: &str = "Hiện nội dung đã trích dẫn";
     pub const HIDE_HISTORY: &str = "Ẩn nội dung đã trích dẫn";
     pub const REMOVE_FILE: &str = "Bỏ tệp này";
@@ -643,7 +869,7 @@ pub mod compose {
     pub fn spelling_found(body: usize, subject: &[String]) -> String {
         let mut parts = Vec::new();
         if body > 0 {
-            parts.push(format!("{body} từ gạch đỏ trong thư (bấm chuột phải vào từ để xem gợi ý)"));
+            parts.push(format!("{body} từ gạch đỏ (chuột phải để sửa)"));
         }
         if !subject.is_empty() {
             parts.push(format!("tiêu đề: {}", subject.join("; ")));
@@ -662,7 +888,7 @@ pub mod compose {
     pub const SECURITY: &str = "Bảo mật";
     pub const OPTIONS: &str = "Tuỳ chọn";
     pub const PLAIN_TEXT: &str = "Văn bản thuần (không định dạng)";
-    pub const PLAIN_TEXT_TIP: &str = "Gửi không kèm bản HTML: đậm, nghiêng, gạch chân, danh sách và liên kết không áp dụng.";
+    pub const PLAIN_TEXT_TIP: &str = "Gửi không định dạng (bỏ đậm, nghiêng, liên kết…).";
 
     // Before sending.
     pub const NO_RECIPIENT: &str = "Thêm ít nhất một người nhận.";
@@ -690,7 +916,7 @@ pub mod compose {
     pub fn too_large(over: &crate::compose::Oversize, links: bool) -> String {
         use crate::compose::{ATTACHMENT_LIMIT, size_label};
         let mut text = format!(
-            "{TOO_LARGE} khoảng {} khi gửi, tối đa {} MB (tệp đính kèm nặng thêm khoảng 1/3 khi mã hóa).",
+            "{TOO_LARGE} khoảng {} khi gửi, tối đa {} MB.",
             size_label(over.encoded),
             ATTACHMENT_LIMIT / (1024 * 1024)
         );
@@ -726,23 +952,19 @@ pub mod google {
     use vietmail_core_types::{ErrorCode, InputField};
 
     pub const SIGN_IN: &str = "Đăng nhập với Google";
-    pub const READY: &str = "Mở trang đăng nhập của Google trên trình duyệt. VietMail tự nhận địa chỉ Gmail và \
-         cấu hình IMAP/SMTP (XOAUTH2); mật khẩu không đi qua VietMail.";
+    pub const READY: &str = "Đăng nhập trên trang của Google.";
     pub const RETRY: &str = "Thử lại";
-    pub const WELCOME: &str = "Đăng nhập Gmail để đọc và gửi thư ngay. Bạn chọn tài khoản và cấp quyền trên \
-         trang của Google; VietMail không hỏi mật khẩu.";
+    pub const WELCOME: &str = "Đăng nhập Gmail để bắt đầu.";
     pub const WAITING: &str = "Đang chờ bạn đăng nhập trên trình duyệt…";
     /// Google answered; the host is storing the grant and attaching the account.
-    pub const FINISHING: &str = "Google đã xác nhận. VietMail đang hoàn tất đăng nhập…";
+    pub const FINISHING: &str = "Đang hoàn tất đăng nhập…";
     /// "Hủy" or a new try while the sign-in is being committed.
-    pub const FINISHING_WAIT: &str = "Đăng nhập đang được hoàn tất nên không hủy được lúc này. Vui lòng chờ \
-         trong giây lát.";
+    pub const FINISHING_WAIT: &str = "Sắp xong, vui lòng chờ.";
     pub const DEMO: &str = "Xem thử hộp thư mẫu";
-    pub const DEMO_HINT: &str = "Hộp thư ngoại tuyến có sẵn thư mẫu; không kết nối máy chủ nào.";
+    pub const DEMO_HINT: &str = "Thư mẫu, không cần mạng.";
     pub const OTHER_ACCOUNT: &str = "Tài khoản khác…";
     pub const RECONNECT: &str = "Đăng nhập lại với Google";
-    pub const RECONNECT_HINT: &str = "Google cần bạn đăng nhập lại để tiếp tục đồng bộ. Thư và thư nháp vẫn giữ \
-         nguyên.";
+    pub const RECONNECT_HINT: &str = "Đăng nhập lại để tiếp tục đồng bộ.";
     pub const NOT_PACKAGED: &str = "Đăng nhập qua Google chưa khả dụng trên máy này. Khi thêm Gmail, hãy chọn mật khẩu ứng dụng.";
     /// A Gmail account on an app password that Google no longer accepts.
     pub const NEW_APP_PASSWORD_HINT: &str =
@@ -819,12 +1041,12 @@ pub mod sync {
                 let short = super::short_date(*last_success, now);
                 let label = if compact { format!("Đồng bộ {short}") } else { format!("Đã đồng bộ {short}") };
                 let pending = if *ops_pending > 0 {
-                    format!("\nCòn {ops_pending} thao tác đang chờ đẩy lên máy chủ.")
+                    format!("\nCòn {ops_pending} thao tác chờ đồng bộ.")
                 } else {
                     String::new()
                 };
                 let tooltip = format!(
-                    "Đồng bộ thành công lúc {}. Bấm Làm mới hoặc nhấn F5 để kiểm tra ngay.{pending}",
+                    "Đồng bộ lúc {}. Nhấn F5 để làm mới.{pending}",
                     super::date_time(*last_success)
                 );
                 (Tone::Ok, label, tooltip)
@@ -832,13 +1054,13 @@ pub mod sync {
             SyncDisplay::Pending => (
                 Tone::Info,
                 "Chưa đồng bộ".to_owned(),
-                "Chưa có lượt đồng bộ hoàn tất trong phiên này. Bấm Làm mới hoặc nhấn F5 để đồng bộ.".to_owned(),
+                "Chưa đồng bộ. Nhấn F5 để đồng bộ.".to_owned(),
             ),
             SyncDisplay::Offline { can_reconnect_google } => {
                 let tooltip = if *can_reconnect_google {
-                    "Tài khoản đang ngoại tuyến: chọn Đăng nhập lại với Google ở thanh bên để tiếp tục đồng bộ."
+                    "Đăng nhập lại với Google ở thanh bên để đồng bộ."
                 } else {
-                    "Tài khoản đang ở chế độ ngoại tuyến (chỉ dùng dữ liệu trên máy, chưa kết nối máy chủ)."
+                    "Chỉ dùng dữ liệu trên máy."
                 };
                 (Tone::Wait, "Ngoại tuyến".to_owned(), tooltip.to_owned())
             }
@@ -846,7 +1068,7 @@ pub mod sync {
                 Tone::Wait,
                 "Mất kết nối".to_owned(),
                 format!(
-                    "Không kết nối được mạng hoặc máy chủ. VietMail sẽ tự thử lại, hoặc bấm Làm mới (F5) để thử ngay.{}",
+                    "Mất kết nối. Đang tự thử lại (F5 để thử ngay).{}",
                     last_success_note(*last_success)
                 ),
             ),
@@ -862,14 +1084,14 @@ pub mod sync {
             SyncDisplay::AuthRequired { can_reconnect_google, last_success } => {
                 let label = if compact { "Cần đăng nhập" } else { "Cần đăng nhập lại" };
                 let action = if *can_reconnect_google {
-                    "Chọn Đăng nhập lại với Google ở thanh bên để tiếp tục đồng bộ."
+                    "Chọn Đăng nhập lại với Google ở thanh bên."
                 } else {
-                    "Mở Cài đặt › Tài khoản để nhập mật khẩu mới và đồng bộ tiếp."
+                    "Nhập mật khẩu mới trong Cài đặt › Tài khoản."
                 };
                 (
                     Tone::Bad,
                     label.to_owned(),
-                    format!("Phiên đăng nhập đã hết hạn hoặc bị từ chối. {action}{}", last_success_note(*last_success)),
+                    format!("Cần đăng nhập lại. {action}{}", last_success_note(*last_success)),
                 )
             }
         }

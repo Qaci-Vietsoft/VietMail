@@ -138,4 +138,10 @@ impl eframe::App for Startup {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
     }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Stage::Ready(app) = &self.stage {
+            app.shutdown();
+        }
+    }
 }

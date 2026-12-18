@@ -90,7 +90,7 @@ async fn preview_refuses_custom_cloud_endpoints_and_forgets_grants() {
     let api_key = Some(AiApiKey::new("project:grant".into()));
     engine.execute(Command::ConfigureAi { account, config, api_key }).await.unwrap();
     assert!(matches!(engine.query(Query::AiSettings { account }).await.unwrap(),
-        QueryResult::AiSettings { config: Some(c), has_api_key: true } if c.kind == AiProviderKind::GeminiOAuth));
+        QueryResult::AiSettings { config: Some(c), has_api_key: true, .. } if c.kind == AiProviderKind::GeminiOAuth));
     let api = vietmail_ports::SecretKey { account, kind: vietmail_ports::SecretKind::AiApiKey };
     let grant = vietmail_ports::SecretKey { account, kind: vietmail_ports::SecretKind::GeminiGrant };
     assert!(secrets.get(&api).unwrap().is_none());

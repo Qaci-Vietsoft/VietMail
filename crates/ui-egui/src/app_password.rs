@@ -168,8 +168,8 @@ pub fn is_gmail(address: &str) -> bool {
 #[must_use]
 pub fn password_error(e: &ErrorCode, gmail: bool) -> String {
     match e {
-        ErrorCode::AuthRequired { .. } if gmail => "Google không nhận mật khẩu này, mật khẩu cũ vẫn giữ nguyên. Hãy dùng \
-             mật khẩu ứng dụng 16 ký tự do Google tạo, không phải mật khẩu đăng nhập Gmail."
+        ErrorCode::AuthRequired { .. } if gmail => "Google không nhận mật khẩu này (mật khẩu cũ giữ nguyên). \
+             Dùng mật khẩu ứng dụng 16 ký tự."
             .to_owned(),
         ErrorCode::AuthRequired { .. } => {
             "Máy chủ không nhận mật khẩu này, mật khẩu cũ vẫn giữ nguyên. Kiểm tra lại rồi thử lần nữa.".to_owned()

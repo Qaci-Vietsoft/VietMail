@@ -266,6 +266,9 @@ impl Core {
             Command::RewriteDraft { account, draft, tone, audience, language } => {
                 self.cmd_rewrite_draft(account, draft, tone, audience, language).await
             }
+            Command::ComposeWithAi { account, draft, request, selection, language } => {
+                self.cmd_compose_with_ai(account, draft, &request, selection.as_deref(), language).await
+            }
             Command::SuggestReplies { account, message, language } => self.cmd_suggest_replies(account, message, language).await,
             Command::CreateSmartReplyDraft { account, message, text } => {
                 self.cmd_create_smart_reply_draft(account, message, &text).await

@@ -449,6 +449,8 @@ pub struct Compose {
     pub server_schedule: Option<u64>,
     /// "Viết lại bằng AI" (offered once the app gives the account's provider).
     pub rewrite: crate::ai::DraftRewrite,
+    /// "Viết cùng AI" (Ctrl+J).
+    pub assist: crate::ai_compose::ComposeAssist,
 }
 
 impl Compose {
@@ -524,6 +526,7 @@ impl Compose {
             forwarded: draft.forwarded_message.is_some(),
             server_schedule: None,
             rewrite: crate::ai::DraftRewrite::default(),
+            assist: crate::ai_compose::ComposeAssist::default(),
         };
         // As shown: the fields round-trip the stored content, so an untouched window is clean.
         let initial = compose.content();
@@ -637,13 +640,39 @@ impl Compose {
         self.queued_intent = None;
     }
 
-    /// "Viết lại": the confirmation and the banner. `true` when the text changed (undone).
+    /// "Viết lại": the banner. `true` when the text changed (undone).
     fn rewrite_tools(&mut self, ui: &mut egui::Ui) -> bool {
-        let ctx = ui.ctx().clone();
-        if let Some(send) = self.rewrite.confirm_window(&ctx, &self.from) {
-            self.rewrite.answer(send, self.account, self.draft, &self.text);
-        }
         self.rewrite.banner(ui, &mut self.text)
+    }
+
+    /// "Viết cùng AI": Ctrl+J opens the box, which writes into the text. `true` when the user's
+    /// action in the box changed the text (undo, retry).
+    fn assist_tools(&mut self, ui: &mut egui::Ui) -> bool {
+        let shortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::J);
+        if ui.input_mut(|i| i.consume_shortcut(&shortcut)) {
+            self.assist.open();
+        }
+        let env = crate::ai_compose::AssistEnv {
+            account: self.account,
+            draft: self.draft,
+            encrypted: self.security.encrypt,
+            replying: !self.history.trim().is_empty(),
+        };
+        let changed = self.assist.ui(ui, &mut self.text, self.selection, &env);
+        if changed {
+            self.selection = None;
+        }
+        changed
+    }
+
+    /// "Viết cùng AI" answered `request` with the text to put in place, or failed with `error`.
+    /// The draft itself was not changed by the engine: autosave stores what the window keeps.
+    pub fn assist_done(&mut self, request: u64, outcome: Result<String, String>) {
+        if let Some(text) = self.assist.settle(request, &self.text, outcome) {
+            self.text = text;
+            self.selection = None;
+            self.touch(Instant::now());
+        }
     }
 
     /// The engine answered the rewrite `request` ([`crate::ai::RewriteJob`]) with the draft it
@@ -1431,6 +1460,9 @@ impl Compose {
         if self.rewrite_tools(ui) {
             *edited = true;
         }
+        if self.assist_tools(ui) {
+            *edited = true;
+        }
         if let Some(hint) = self.hint.clone() {
             widgets::banner(ui, Tone::Info, Some(Icon::Info), |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -1554,7 +1586,7 @@ impl Compose {
         let mut edit = TextEdit::multiline(preview.as_mut().unwrap_or(&mut self.text))
             .id(id)
             .frame(egui::Frame::NONE)
-            .hint_text(texts::compose::BODY_HINT)
+            .hint_text(if self.assist.offered() { texts::compose::BODY_HINT_AI } else { texts::compose::BODY_HINT })
             .desired_width(f32::INFINITY)
             .desired_rows(rows)
             .lock_focus(true);
@@ -1742,8 +1774,23 @@ impl Compose {
                 *intent = Some(ComposeIntent::CheckSalutation);
                 ui.close();
             }
-            if self.rewrite.offered() && widgets::menu_item(ui, Icon::Sparkles, crate::ai::REWRITE_MENU).clicked() {
-                self.rewrite.choose(&self.text, self.security.encrypt);
+            if self.rewrite.offered() {
+                ui.menu_button(crate::ai::REWRITE_MENU, |ui| {
+                    for (tone, label) in crate::ai::REWRITE_TONES {
+                        if ui.button(label).clicked() {
+                            self.rewrite.rewrite_now(tone, self.account, self.draft, &self.text, self.security.encrypt);
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    ui.label(egui::RichText::new("Gửi cho").small().weak());
+                    for (audience, label) in crate::ai::REWRITE_AUDIENCES {
+                        ui.radio_value(self.rewrite.audience_mut(), audience, label);
+                    }
+                });
+            }
+            if self.assist.offered() && widgets::menu_item(ui, Icon::Sparkles, crate::ai_compose::MENU).clicked() {
+                self.assist.open();
                 ui.close();
             }
             if env.dictation.is_none() {
@@ -1799,7 +1846,7 @@ impl Compose {
             ui.menu_button((icons::atom(Icon::Sliders, 16.0), texts::compose::OPTIONS), |ui| {
                 edited |= ui
                     .checkbox(&mut self.read_receipt, "Yêu cầu xác nhận đã đọc")
-                    .on_hover_text("Người nhận được hỏi có gửi xác nhận hay không; nhiều người sẽ không gửi.")
+                    .on_hover_text("Người nhận có thể không gửi xác nhận.")
                     .changed();
                 let mut plain = !self.rich;
                 if ui.checkbox(&mut plain, texts::compose::PLAIN_TEXT).on_hover_text(texts::compose::PLAIN_TEXT_TIP).changed() {

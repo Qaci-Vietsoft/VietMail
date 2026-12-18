@@ -197,6 +197,11 @@ pub enum Tag {
         draft: DraftId,
         request: u64,
     },
+    /// "Viết cùng AI" answered request `request` of the draft's window.
+    Assisted {
+        draft: DraftId,
+        request: u64,
+    },
     /// A server hit downloaded: open it.
     ServerOpened {
         account: AccountId,
@@ -1093,6 +1098,8 @@ pub struct DesktopApp {
     label: Option<(String, String)>,
     /// Each account's AI set-up with the revision of the request that read it.
     ai: HashMap<AccountId, (u64, AiStatus)>,
+    /// The Claude Code process last asked to wait for a question, and when.
+    ai_warm: (Option<(AccountId, String)>, Option<Instant>),
     ai_revision: u64,
     ai_saving: Option<AccountId>,
     /// The build can link Google Gemini (`Host::gemini_available`).
@@ -1225,6 +1232,7 @@ impl DesktopApp {
             saved_prefs: prefs,
             label: None,
             ai: HashMap::new(),
+            ai_warm: (None, None),
             ai_revision: 0,
             ai_saving: None,
             gemini_available: false,
@@ -1662,10 +1670,15 @@ impl DesktopApp {
         if self.ai.get(&account).map(|(r, _)| *r) != Some(revision) {
             return;
         }
+        let mut standby = None;
         let status = match result {
-            Ok((QueryResult::AiSettings { config, has_api_key }, gemini_available)) => {
+            Ok((
+                QueryResult::AiSettings { config, has_api_key, standby: other, standby_has_key },
+                gemini_available,
+            )) => {
                 self.gemini_available = gemini_available;
                 let oauth = config.as_ref().is_some_and(|c| c.kind == vietmail_core_types::AiProviderKind::GeminiOAuth);
+                standby = other.map(|c| (c, standby_has_key));
                 AiStatus::of(config.as_ref(), has_api_key && (!oauth || gemini_available))
             }
             Ok(_) => AiStatus::Failed(texts::ai::ANSWER_INVALID.to_owned()),
@@ -1673,6 +1686,7 @@ impl DesktopApp {
         };
         if let Some(st) = self.settings.as_mut().filter(|s| s.account == account) {
             st.ai.set_status(status.clone(), self.gemini_available);
+            st.ai.set_standby(standby);
         }
         self.ai.insert(account, (revision, status));
         let current = self.ai_ready();
@@ -1699,6 +1713,9 @@ impl DesktopApp {
             }
             AiIntent::SaveKey { config, key } => {
                 self.save_ai(account, texts::ai::SAVED, Command::ConfigureAi { account, config, api_key: key });
+            }
+            AiIntent::UseCli { config } => {
+                self.save_ai(account, texts::ai_cli::SAVED, Command::ConfigureAi { account, config, api_key: None });
             }
             AiIntent::Clear => self.save_ai(account, texts::ai::CLEARED, Command::ClearAi { account }),
         }
@@ -1773,8 +1790,52 @@ impl DesktopApp {
         self.request_ai_settings(account);
     }
 
-    /// The user picked an AI action on `message`: the confirmation names the provider and what
-    /// is sent; nothing runs before "Gửi".
+    /// Which Claude Code process should wait for a question: the one "Hỏi thử" would use while
+    /// the AI settings show Claude Code, else the account's when it uses Claude Code and a
+    /// conversation is open. Nothing is sent to it before the user confirms an action.
+    fn ai_warm_target(&self) -> Option<(AccountId, String)> {
+        if let Some(st) = self.settings.as_ref()
+            && st.tab == crate::settings::Tab::Ai
+        {
+            return if st.ai.shows_cli() { st.ai.cli.warm_target().map(|model| (st.account, model)) } else { None };
+        }
+        if self.ai_saving.is_some() || self.ai_link.is_some() {
+            return None;
+        }
+        let claude = |account: AccountId| {
+            self.ai
+                .get(&account)
+                .and_then(|(_, status)| status.ready())
+                .filter(|p| p.kind == vietmail_core_types::AiProviderKind::ClaudeCli)
+                .map(|p| (account, p.model.clone()))
+        };
+        // Writing a mail ("Viết cùng AI"), or reading one (summary, translation, replies).
+        let writing = self.compose.as_ref().filter(|c| c.mode != crate::compose::WindowMode::Minimized);
+        writing
+            .and_then(|c| claude(c.account))
+            .or_else(|| if self.open.is_empty() { None } else { self.account.and_then(claude) })
+    }
+
+    /// Keeps the spare Claude Code process in step with [`Self::ai_warm_target`]: asked again
+    /// every few seconds while the app is in use (the host ends it after a minute without), and
+    /// ended at once when no longer wanted.
+    fn keep_ai_warm(&mut self, now: Instant) {
+        const REFRESH: Duration = Duration::from_secs(10);
+        let want = self.ai_warm_target();
+        let changed = want != self.ai_warm.0;
+        let due = want.is_some() && self.ai_warm.1.is_none_or(|at| now.duration_since(at) >= REFRESH);
+        if changed || due {
+            self.ai_warm = (want.clone(), Some(now));
+            self.bridge.link().keep_ai_warm(want);
+        }
+    }
+
+    /// The app closes: the spare Claude Code process ends with it.
+    pub fn shutdown(&self) {
+        self.bridge.link().ai_shutdown();
+    }
+
+    /// The user picked an AI action on `message`: it runs at once.
     fn ask_ai(&mut self, account: AccountId, message: MessageId, action: AiAction) {
         let Some(provider) = self.ai_ready() else {
             self.toast(texts::ai::NOT_SET_UP, true);
@@ -1783,14 +1844,17 @@ impl DesktopApp {
         let messages = if action == AiAction::Summarize { self.open.len().max(1) } else { 1 };
         let address = self.my_address().unwrap_or_default();
         self.ai_panel.ask(AiRequest { account, address, message, action, provider, messages });
+        self.ai_run();
     }
 
-    /// The confirmation window; "Gửi" runs the action when the account and provider are still
-    /// those confirmed.
-    fn ai_confirm(&mut self, ctx: &egui::Context) {
-        let Some(send) = self.ai_panel.confirm_window(ctx) else { return };
+    /// Runs the action asked when the account and provider are still those it was asked for.
+    fn ai_run(&mut self) {
         let current = self.ai_ready();
-        let Some((request, confirmed)) = self.ai_panel.answer(send, self.account, current.as_ref()) else { return };
+        let Some((request, confirmed)) = self.ai_panel.answer(true, self.account, current.as_ref()) else { return };
+        if confirmed.provider.kind == vietmail_core_types::AiProviderKind::ClaudeCli {
+            // Claude Code's answer shows word by word.
+            self.ai_panel.follow(self.bridge.link().ai_stream());
+        }
         let command = confirmed.action.command(confirmed.account, confirmed.message);
         let task = self.bridge.run_abortable(Tag::AiRun { request }, move |host| async move {
             host.engine().execute(command).await.map(Done::Command)
@@ -1918,6 +1982,7 @@ impl DesktopApp {
             self.toast(text, false);
         }
         let now = Instant::now();
+        self.keep_ai_warm(now);
         self.tick_autosave(ctx, now);
         self.tick_compose();
         self.expire_toasts(now);
@@ -2316,7 +2381,7 @@ impl DesktopApp {
                         if on_server {
                             "Đã lưu bộ lọc lên máy chủ (Sieve).".to_owned()
                         } else {
-                            "Đã lưu bộ lọc: chạy trên máy này khi VietMail đang mở, với thư mới.".to_owned()
+                            "Đã lưu bộ lọc.".to_owned()
                         }
                     }
                     Done::Command(CommandResult::SignaturesSaved { pushed }) => {
@@ -2444,6 +2509,14 @@ impl DesktopApp {
             (Tag::Rewritten { draft, request }, Done::Command(CommandResult::Draft { draft: stored })) => {
                 if let Some(c) = self.compose.as_mut().filter(|c| c.draft == draft) {
                     c.rewrite_done(request, Ok(&stored));
+                }
+            }
+            (Tag::Assisted { draft, request }, done) => {
+                if let Some(c) = self.compose.as_mut().filter(|c| c.draft == draft) {
+                    match done {
+                        Done::Command(CommandResult::AiComposed { text, .. }) => c.assist_done(request, Ok(text)),
+                        _ => c.assist_done(request, Err(texts::ai::ANSWER_INVALID.to_owned())),
+                    }
                 }
             }
             (Tag::FolderMade, _) => {
@@ -2640,7 +2713,7 @@ impl DesktopApp {
             }
             Tag::AiRun { request } => self.ai_answered(request, Err(e)),
             Tag::OpenVietCalendar => self
-                .toast("Không mở được VietCalendar. Vui lòng kiểm tra cài đặt VietCalendar trong mục Tích hợp.", true),
+                .toast("Không mở được VietCalendar.", true),
             Tag::ReadAloud => self.read_aloud_error(e),
             Tag::DictationPaused(draft) | Tag::DictationPoll(draft) => {
                 if self.speech.dictation.as_ref().is_some_and(|s| s.draft == draft) {
@@ -2817,7 +2890,7 @@ impl DesktopApp {
                         ErrorCode::NetworkUnavailable | ErrorCode::CapabilityMissing { .. } => {
                             ServerSearchState::Offline {
                                 reason: Some(
-                                    "Không có kết nối mạng — chỉ hiển thị kết quả trên máy, chưa tìm trên máy chủ."
+                                    "Mất mạng: chỉ có kết quả trên máy, chưa tìm trên máy chủ."
                                         .to_owned(),
                                 ),
                             }
@@ -2832,6 +2905,11 @@ impl DesktopApp {
             Tag::Rewritten { draft, request } => {
                 if let Some(c) = self.compose.as_mut().filter(|c| c.draft == draft) {
                     c.rewrite_done(request, Err(texts::error(e)));
+                }
+            }
+            Tag::Assisted { draft, request } => {
+                if let Some(c) = self.compose.as_mut().filter(|c| c.draft == draft) {
+                    c.assist_done(request, Err(texts::error(e)));
                 }
             }
             Tag::ServerOpened { account, .. } => {
@@ -3563,7 +3641,9 @@ impl DesktopApp {
         let ai_busy = self.ai_saving.is_some() || self.ai_link.is_some();
         let Some(c) = self.compose.as_mut() else { return };
         if !ai_busy {
-            c.rewrite.offer(self.ai.get(&c.account).and_then(|(_, s)| s.ready()));
+            let ready = self.ai.get(&c.account).and_then(|(_, s)| s.ready());
+            c.rewrite.offer(ready);
+            c.assist.offer(ready, &mut c.text);
         }
         // "Gửi sau" says whether the server holds the message or VietMail must stay open.
         c.server_schedule = self
@@ -3574,13 +3654,27 @@ impl DesktopApp {
         if c.pending() || c.queued_intent.is_some() {
             return;
         }
-        let Some(job) = c.rewrite.take_job() else { return };
+        if let Some(job) = c.rewrite.take_job() {
+            let (account, draft, content, command) = (c.account, job.draft, c.content(), job.command());
+            self.bridge.run(Tag::Rewritten { draft, request: job.request }, move |host| async move {
+                let engine = host.engine();
+                engine.execute(Command::UpdateDraft { account, draft, content }).await?;
+                engine.execute(command).await.map(Done::Command)
+            });
+            return;
+        }
+        let Some(job) = c.assist.take_job() else { return };
+        if job.provider.kind == vietmail_core_types::AiProviderKind::ClaudeCli {
+            // Claude Code's answer is written into the mail word by word.
+            c.assist.follow(self.bridge.link().ai_stream());
+        }
         let (account, draft, content, command) = (c.account, job.draft, c.content(), job.command());
-        self.bridge.run(Tag::Rewritten { draft, request: job.request }, move |host| async move {
+        let task = self.bridge.run_abortable(Tag::Assisted { draft, request: job.request }, move |host| async move {
             let engine = host.engine();
             engine.execute(Command::UpdateDraft { account, draft, content }).await?;
             engine.execute(command).await.map(Done::Command)
         });
+        c.assist.started(job.request, task);
     }
 
     fn attach(&mut self, account: AccountId, draft: DraftId, filename: String, data: Vec<u8>) {
@@ -3724,6 +3818,7 @@ impl DesktopApp {
         settings.trust = Some(crate::settings::TrustSetup::detect(&self.data_dir));
         settings.own_keys.connect(account, self.bridge.link());
         settings.app_password.connect(account, &settings.address, self.bridge.link());
+        settings.ai.cli.connect(account, self.bridge.link());
         settings.veco = Some(self.veco.status());
         settings.integrations = Some(crate::integrations::detect(&self.data_dir));
         if let Some((_, status)) = self.ai.get(&account) {
@@ -3964,7 +4059,7 @@ impl DesktopApp {
                 self.account_form = None;
                 format!("Đã đăng nhập {address}.")
             }
-            Purpose::Reconnect(_) => format!("Đã đăng nhập lại {address}: thư và thư nháp vẫn giữ nguyên."),
+            Purpose::Reconnect(_) => format!("Đã đăng nhập lại {address}."),
         };
         self.toast(text, false);
         self.open_synced(record);
@@ -5101,7 +5196,7 @@ impl DesktopApp {
                     match &self.server_search {
                         ServerSearchState::Offline { reason } => {
                             let text = reason.as_deref().unwrap_or(
-                                "Đang ngoại tuyến — chỉ hiển thị kết quả trên máy, chưa tìm trên máy chủ.",
+                                "Ngoại tuyến: chỉ có kết quả trên máy, chưa tìm trên máy chủ.",
                             );
                             ui.add(egui::Label::new(RichText::new(text).color(p.muted_fg)).wrap());
                             if can_retry_server
@@ -5114,7 +5209,7 @@ impl DesktopApp {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(
-                                        "Đang ngoại tuyến — chỉ hiển thị kết quả trên máy, chưa tìm trên máy chủ.",
+                                        "Ngoại tuyến: chỉ có kết quả trên máy, chưa tìm trên máy chủ.",
                                     )
                                     .color(p.muted_fg),
                                 )
@@ -6619,7 +6714,6 @@ impl DesktopApp {
                 self.on_settings_intent(intent);
             }
         }
-        self.ai_confirm(&ctx);
         self.folder_window(&ctx);
         self.link_dialog(&ctx);
         self.purge_dialog(&ctx);
@@ -7641,6 +7735,90 @@ mod tests {
         let done = crate::settings::removal_done(&address, true);
         rig.until(|app| app.toasts.iter().any(|t| t.text == done));
         assert!(accounts(&rig).iter().all(|a| a.record.id != account));
+    }
+
+    /// Cài đặt › Trợ lý AI › "Dùng công cụ đã chọn": the command-line tool is saved for the
+    /// account without any key and shown as chosen, but never offered to the mail actions.
+    #[test]
+    fn a_signed_in_command_line_tool_is_saved_without_a_key_and_not_offered_to_mail_actions() {
+        use vietmail_core_types::{AiProviderConfig, AiProviderKind};
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let account = rig.account;
+        rig.app.open_settings();
+        rig.until(|app| app.ai.get(&account).is_some_and(|(_, s)| *s != AiStatus::Loading));
+        let config = AiProviderConfig::new(AiProviderKind::CodexCli, "");
+        rig.app.on_settings_intent(SettingsIntent::Ai(AiIntent::UseCli { config }));
+        rig.until(|app| matches!(app.ai.get(&account), Some((_, AiStatus::Cli(_)))));
+        let Some((_, AiStatus::Cli(active))) = rig.app.ai.get(&account) else { panic!() };
+        assert_eq!(active.kind, AiProviderKind::CodexCli);
+        assert_eq!(rig.app.ai_ready(), None, "no reading-pane or rewrite action is offered with it");
+        let st = rig.app.settings.as_ref().unwrap();
+        assert_eq!(st.note.as_ref().map(|n| n.0.as_str()), Some(texts::ai_cli::SAVED));
+        assert!(matches!(st.ai.status, AiStatus::Cli(_)));
+    }
+
+    /// A key and Claude Code are alternatives: switching to Claude Code keeps the key, Claude
+    /// Code then answers the mail actions, and switching back needs no key typed again.
+    #[test]
+    fn claude_code_and_a_key_are_alternatives_and_switching_back_keeps_the_key() {
+        use vietmail_core_types::{AiProviderConfig, AiProviderKind};
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let account = rig.account;
+        rig.app.open_settings();
+        rig.until(|app| app.ai.get(&account).is_some_and(|(_, s)| *s != AiStatus::Loading));
+        let deepseek = AiProviderConfig::new(AiProviderKind::DeepSeek, "deepseek-flash");
+        let key = Some(vietmail_engine::AiApiKey::new("sk-deepseek-test".into()));
+        rig.app.on_settings_intent(SettingsIntent::Ai(AiIntent::SaveKey { config: deepseek.clone(), key }));
+        rig.until(|app| app.ai_ready().is_some_and(|p| p.kind == AiProviderKind::DeepSeek));
+
+        let claude = AiProviderConfig::new(AiProviderKind::ClaudeCli, "");
+        rig.app.on_settings_intent(SettingsIntent::Ai(AiIntent::UseCli { config: claude }));
+        rig.until(|app| app.ai_ready().is_some_and(|p| p.kind == AiProviderKind::ClaudeCli));
+        assert!(rig.app.ai_warm_target().is_none(), "no conversation open: no process waits");
+
+        // "Dùng lại DeepSeek": no key typed.
+        rig.app.on_settings_intent(SettingsIntent::Ai(AiIntent::SaveKey { config: deepseek, key: None }));
+        rig.until(|app| app.ai_ready().is_some_and(|p| p.kind == AiProviderKind::DeepSeek));
+    }
+
+    /// A compose window keeps Claude Code waiting, and the answer to the box's request goes
+    /// into the mail as one undoable change.
+    #[test]
+    fn writing_with_claude_code_keeps_it_waiting_and_puts_the_answer_in_the_mail() {
+        use vietmail_core_types::{AiComposeMode, AiProviderConfig, AiProviderKind};
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let account = rig.account;
+        rig.app.open_settings();
+        rig.until(|app| app.ai.get(&account).is_some_and(|(_, s)| *s != AiStatus::Loading));
+        let claude = AiProviderConfig::new(AiProviderKind::ClaudeCli, "");
+        rig.app.on_settings_intent(SettingsIntent::Ai(AiIntent::UseCli { config: claude }));
+        rig.until(|app| app.ai_ready().is_some_and(|p| p.kind == AiProviderKind::ClaudeCli));
+        rig.app.settings = None;
+        assert_eq!(rig.app.ai_warm_target(), None, "nothing open");
+
+        let draft = rig.new_draft();
+        assert_eq!(rig.app.ai_warm_target(), Some((account, String::new())), "writing a mail");
+        rig.app.tick_compose();
+        let env = crate::ai_compose::AssistEnv { account, draft, encrypted: false, replying: false };
+        let c = rig.compose();
+        assert!(c.assist.offered());
+        c.text.clear();
+        c.assist.send("viết lời chào", "", None, &env);
+        // Taken here so no tool runs in the test; the app hands the answer back by its tag.
+        let job = c.assist.take_job().unwrap();
+        let text = "Chào anh,\nEm gửi anh báo cáo tuần này.".to_owned();
+        let answer = CommandResult::AiComposed { text: text.clone(), mode: AiComposeMode::Write };
+        rig.app.on_done(Tag::Assisted { draft, request: job.request }, Done::Command(answer));
+        let c = rig.compose();
+        assert_eq!(c.text, text);
+        assert!(c.has_unsaved_changes(), "autosave stores it");
+        assert!(c.assist.undo(&mut c.text) && c.text.is_empty(), "one undo step");
+
+        rig.compose().mode = crate::compose::WindowMode::Minimized;
+        assert_eq!(rig.app.ai_warm_target(), None, "a minimized window is not being written");
     }
 
     /// The answer names the account it removed: a window or account the user moved to in the

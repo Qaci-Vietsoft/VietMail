@@ -144,6 +144,9 @@ pub enum ErrorCode {
     /// The engine stopped before the request could complete.
     #[error("engine_shut_down")]
     EngineShutDown,
+    /// The AI command-line tool signed in on this machine gave no answer.
+    #[error("ai_tool_failed")]
+    AiToolFailed { tool: crate::AiCliTool, error: crate::AiCliError },
 }
 
 /// Coarse class of a local I/O failure.
@@ -467,6 +470,9 @@ pub enum InputField {
     AiLanguage,
     /// A reply suggestion to put into a draft (empty or too long).
     AiSuggestion,
+    /// A request for "Viết cùng AI" (empty, too long or with control characters), or a selected
+    /// part that is no longer in the draft.
+    AiRequest,
 }
 
 #[cfg(test)]

@@ -459,6 +459,49 @@ pub fn search_field(ui: &mut Ui, text: &mut String, hint: &str) -> (Response, bo
     (response, cleared)
 }
 
+/// A choice drawn as a card `width` points wide: a radio dot, a bold title and an optional
+/// muted line under it; brand-tinted with a brand border while `selected`. The whole card is
+/// one click target, read by screen readers as a selectable button named `title`.
+pub fn choice_card(ui: &mut Ui, selected: bool, title: &str, subtitle: Option<&str>, width: f32) -> Response {
+    let p = Palette::get(ui);
+    let fill = if selected { p.brand_tint_bg } else { p.card };
+    let stroke = if selected { Stroke::new(1.5, p.brand) } else { Stroke::new(1.0, p.border) };
+    let frame = egui::Frame::new()
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(theme::radius(theme::R_SM))
+        .inner_margin(egui::Margin::symmetric(12, 10));
+    let shown = frame.show(ui, |ui| {
+        ui.style_mut().interaction.selectable_labels = false;
+        ui.set_width((width - 26.0).max(40.0));
+        ui.set_min_height(if subtitle.is_some() { 40.0 } else { 22.0 });
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let (dot, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+            let c = dot.center();
+            if selected {
+                ui.painter().circle_filled(c, 8.0, p.brand);
+                ui.painter().circle_filled(c, 3.5, p.card);
+            } else {
+                ui.painter().circle_stroke(c, 7.5, Stroke::new(1.5, p.muted_fg));
+            }
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(theme::bold(title, theme::SIZE_BODY).color(p.heading));
+                if let Some(line) = subtitle {
+                    ui.label(RichText::new(line).size(theme::SIZE_SMALL).color(p.muted_fg));
+                }
+            });
+        });
+    });
+    let rect = shown.response.rect;
+    let response = ui.interact(rect, ui.scope_id().with(("choice-card", title)), Sense::click());
+    if response.hovered() && !selected && ui.is_enabled() {
+        ui.painter().rect_stroke(rect, theme::radius(theme::R_SM), Stroke::new(1.0, p.brand), egui::StrokeKind::Inside);
+    }
+    named(response, ui, title, Some(selected))
+}
+
 /// Segmented pills; returns `true` when the value changed.
 pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
     let p = Palette::get(ui);

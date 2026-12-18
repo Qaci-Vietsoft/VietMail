@@ -74,8 +74,7 @@ pub const fn shift_month(year: i64, month: u32, forward: bool) -> (i64, u32) {
 
 /// Said where a send is scheduled when VietMail, not the mail server, holds it (Gmail, Outlook,
 /// any IMAP account): it leaves only while VietMail runs.
-pub const ONLY_WHILE_OPEN: &str = "Chỉ gửi khi VietMail đang mở: nếu lúc đó VietMail đóng hoặc máy tắt, thư sẽ \
-     được gửi bù ngay khi bạn mở lại VietMail.";
+pub const ONLY_WHILE_OPEN: &str = "Chỉ gửi khi VietMail đang mở; nếu lỡ giờ, thư được gửi bù khi mở lại.";
 
 /// Whether VietMail holds a send scheduled for `at` (as the engine decides): the server holds it
 /// only when it can (`server_max`: the longest delay it holds, in seconds) and `at` is within that.

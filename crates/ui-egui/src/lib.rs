@@ -8,6 +8,8 @@
 
 pub mod account_form;
 pub mod ai;
+pub mod ai_cli;
+pub mod ai_compose;
 pub mod app;
 pub mod app_password;
 pub mod bridge;

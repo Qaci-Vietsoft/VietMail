@@ -132,13 +132,41 @@ impl EngineLink {
         F: FnOnce(Arc<Host>) -> Fut + Send + 'static,
         Fut: Future<Output = Result<R, ErrorCode>> + Send + 'static,
     {
+        self.spawn_abortable(job).0
+    }
+
+    /// Like [`Self::spawn`], for a job the user may stop: aborting drops the job's future (and
+    /// whatever it owns) and sends nothing.
+    pub fn spawn_abortable<R, F, Fut>(&self, job: F) -> (mpsc::Receiver<Result<R, ErrorCode>>, AbortHandle)
+    where
+        R: Send + 'static,
+        F: FnOnce(Arc<Host>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<R, ErrorCode>> + Send + 'static,
+    {
         let (tx, rx) = mpsc::channel();
         let host = Arc::clone(&self.host);
         let wake = Arc::clone(&self.wake);
-        self.runtime.spawn(async move {
+        let task = self.runtime.spawn(async move {
             let _ = tx.send(job(host).await);
             wake();
         });
-        rx
+        (rx, task.abort_handle())
+    }
+
+    /// The AI answer arriving right now, word by word (Claude Code).
+    #[must_use]
+    pub fn ai_stream(&self) -> tokio::sync::watch::Receiver<vietmail_host::ai_cli::AiStream> {
+        self.host.ai_stream()
+    }
+
+    /// Keeps a Claude Code process waiting for `account`'s `model`, or (`None`) ends it.
+    pub fn keep_ai_warm(&self, want: Option<(vietmail_core_types::AccountId, String)>) {
+        let host = Arc::clone(&self.host);
+        drop(self.runtime.spawn(async move { host.ai_cli_keep_warm(want).await }));
+    }
+
+    /// Ends the waiting Claude Code process at once (the app closes).
+    pub fn ai_shutdown(&self) {
+        self.host.ai_cli_shutdown();
     }
 }

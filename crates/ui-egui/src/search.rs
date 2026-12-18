@@ -371,7 +371,7 @@ pub fn compose_query(typed: &str, filters: &SearchFilters, now: UtcTimestamp) ->
                     if filters.unread {
                         if !warned_read_conflict {
                             warned_read_conflict = true;
-                            notices.push("Đang ưu tiên bộ lọc «Chưa đọc» thay cho «is:read» trong ô tìm.".to_owned());
+                            notices.push("Dùng bộ lọc «Chưa đọc», bỏ qua «is:read».".to_owned());
                         }
                         continue;
                     }
@@ -388,7 +388,7 @@ pub fn compose_query(typed: &str, filters: &SearchFilters, now: UtcTimestamp) ->
                             }
                         } else {
                             notices.push(format!(
-                                "Đang ưu tiên bộ lọc «Từ: {}» thay cho «{raw}» trong ô tìm.",
+                                "Dùng bộ lọc «Từ: {}», bỏ qua «{raw}».",
                                 from_chip.label
                             ));
                         }
@@ -403,7 +403,7 @@ pub fn compose_query(typed: &str, filters: &SearchFilters, now: UtcTimestamp) ->
                             if !warned_date_conflict {
                                 warned_date_conflict = true;
                                 notices.push(
-                                    "Đang ưu tiên bộ lọc «Khoảng thời gian» thay cho điều kiện ngày trong ô tìm."
+                                    "Dùng bộ lọc «Khoảng thời gian», bỏ qua ngày trong ô tìm."
                                         .to_owned(),
                                 );
                             }
@@ -431,7 +431,7 @@ pub fn compose_query(typed: &str, filters: &SearchFilters, now: UtcTimestamp) ->
         && let (Some(a), Some(b)) = (typed_after, typed_before)
         && a >= b
     {
-        notices.push("Khoảng ngày trong ô tìm không khớp thư nào (after: phải nhỏ hơn before:).".to_owned());
+        notices.push("Khoảng ngày không hợp lệ.".to_owned());
     }
 
     if filters.has_attachment && !seen_has_attachment {

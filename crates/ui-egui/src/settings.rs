@@ -209,37 +209,59 @@ impl Settings {
         let tab_before = self.tab;
         // Tall enough for the security cards at 1280×800; never wider or taller than the window.
         let screen = ctx.content_rect();
-        let max_w = (screen.width() - 24.0).clamp(280.0, 680.0);
+        let max_w = (screen.width() - 24.0).clamp(280.0, 880.0);
         let max_h = (screen.height() - 48.0).max(220.0);
-        let height = max_h.min(620.0);
+        let height = max_h.min(680.0);
         egui::Window::new(format!("Cài đặt — {}", self.address))
             .open(open)
             .constrain_to(screen.shrink(8.0))
             .default_size([max_w, height])
             .max_size([max_w, max_h])
             .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.selectable_value(&mut self.tab, Tab::General, "Chung");
-                    ui.selectable_value(&mut self.tab, Tab::Rules, "Bộ lọc");
-                    ui.selectable_value(&mut self.tab, Tab::QuickSteps, "Thao tác nhanh");
-                    ui.selectable_value(&mut self.tab, Tab::AutoReply, "Trả lời tự động");
-                    ui.selectable_value(&mut self.tab, Tab::Signatures, "Chữ ký");
-                    ui.selectable_value(&mut self.tab, Tab::Security, "Bảo mật");
-                    ui.selectable_value(&mut self.tab, Tab::Ai, "Trợ lý AI");
-                    ui.selectable_value(&mut self.tab, Tab::Integrations, "Tích hợp");
-                    ui.selectable_value(&mut self.tab, Tab::Account, "Tài khoản");
-                });
-                ui.separator();
-                egui::ScrollArea::vertical().max_height(ui.available_height() - 40.0).show(ui, |ui| match self.tab {
-                    Tab::General => self.general_tab(ui),
-                    Tab::Rules => intent = self.rules_tab(ui, folders, now),
-                    Tab::QuickSteps => intent = self.quick_steps_tab(ui, folders),
-                    Tab::AutoReply => intent = self.auto_reply_tab(ui),
-                    Tab::Signatures => intent = self.signatures_tab(ui),
-                    Tab::Security => intent = self.security_tab(ui),
-                    Tab::Ai => intent = self.ai.tab(ui).map(SettingsIntent::Ai),
-                    Tab::Integrations => self.integrations_tab(ui),
-                    Tab::Account => intent = self.account_tab(ui),
+                let narrow = ui.available_width() < 620.0;
+                if narrow {
+                    // Too narrow for a side menu: the sections wrap above the content.
+                    ui.horizontal_wrapped(|ui| {
+                        for (tab, name) in NAV.iter().flat_map(|(_, items)| items.iter()) {
+                            ui.selectable_value(&mut self.tab, *tab, *name);
+                        }
+                    });
+                    ui.separator();
+                }
+                ui.horizontal_top(|ui| {
+                    if !narrow {
+                        ui.vertical(|ui| {
+                            ui.set_width(NAV_WIDTH);
+                            for (group, items) in NAV {
+                                widgets::section_label(ui, group);
+                                for (tab, name) in *items {
+                                    if nav_item(ui, name, self.tab == *tab).clicked() {
+                                        self.tab = *tab;
+                                    }
+                                }
+                            }
+                        });
+                        ui.separator();
+                    }
+                    ui.vertical(|ui| {
+                        ui.add_space(4.0);
+                        ui.label(theme::bold(tab_title(self.tab), 18.0).color(Palette::get(ui).heading));
+                        ui.add_space(10.0);
+                        egui::ScrollArea::vertical().max_height(ui.available_height() - 40.0).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            match self.tab {
+                                Tab::General => self.general_tab(ui),
+                                Tab::Rules => intent = self.rules_tab(ui, folders, now),
+                                Tab::QuickSteps => intent = self.quick_steps_tab(ui, folders),
+                                Tab::AutoReply => intent = self.auto_reply_tab(ui),
+                                Tab::Signatures => intent = self.signatures_tab(ui),
+                                Tab::Security => intent = self.security_tab(ui),
+                                Tab::Ai => intent = self.ai.tab(ui).map(SettingsIntent::Ai),
+                                Tab::Integrations => self.integrations_tab(ui),
+                                Tab::Account => intent = self.account_tab(ui),
+                            }
+                        });
+                    });
                 });
                 if let Some((note, error)) = &self.note {
                     use crate::theme::Tone;
@@ -335,9 +357,10 @@ impl Settings {
             ui.spinner();
             return None;
         };
-        ui.label("Chữ ký cho thư mới (đồng bộ lên máy chủ nếu hỗ trợ):");
+        ui.label(theme::bold("Thư mới", theme::SIZE_BODY));
         ui.add(TextEdit::multiline(new_message).desired_rows(4).desired_width(f32::INFINITY));
-        ui.label("Chữ ký khi trả lời / chuyển tiếp (đặt trên phần trích dẫn):");
+        ui.add_space(6.0);
+        ui.label(theme::bold("Trả lời và chuyển tiếp", theme::SIZE_BODY));
         ui.add(
             TextEdit::multiline(reply)
                 .hint_text("Trống: dùng chữ ký thư mới")
@@ -358,17 +381,7 @@ impl Settings {
     /// "Chung": the theme, reading pane and density chosen in the header are remembered on
     /// their own, plus V-Launcher status when present.
     fn general_tab(&mut self, ui: &mut eframe::egui::Ui) {
-        use eframe::egui::RichText;
         self.undo_send_section(ui);
-        section(ui, Icon::Sliders, "Giao diện", None, |ui| {
-            ui.label(
-                RichText::new(
-                    "Giao diện sáng / tối, vị trí khung đọc và mật độ danh sách (nút Hiển thị trên thanh tiêu đề) \
-                     được ghi nhớ trên máy này cho lần mở sau.",
-                )
-                .weak(),
-            );
-        });
         if let Some((tone, badge, text)) = &self.veco {
             section(ui, Icon::Globe, "V-Eco (V-Launcher)", Some((badge, *tone)), |ui| {
                 ui.label(text.as_str()).on_hover_text(
@@ -398,13 +411,7 @@ impl Settings {
                     },
                 );
             });
-            ui.label(
-                RichText::new(
-                    "Sau khi bấm Gửi, thư chờ chừng ấy giây để bạn bấm \"Hoàn tác\" rồi mới đi. \
-                     Áp dụng cho mọi tài khoản trên máy này.",
-                )
-                .weak(),
-            );
+            ui.label(RichText::new("Thư chờ chừng ấy giây trước khi đi, để bạn kịp bấm Hoàn tác.").weak());
         });
         if chosen != current
             && let Err(e) = crate::outbox::set_undo_send_delay(&data_dir, chosen)
@@ -420,12 +427,7 @@ impl Settings {
     fn integrations_tab(&self, ui: &mut eframe::egui::Ui) {
         use eframe::egui::RichText;
         let p = Palette::get(ui);
-        ui.label(
-            RichText::new(
-                "Bộ cài VietSoft ghi các tệp cấu hình này cạnh dữ liệu VietMail; thay đổi có hiệu lực khi mở lại VietMail.",
-            )
-            .weak(),
-        );
+        ui.label(RichText::new("Do bộ cài VietSoft thiết lập. Thay đổi có hiệu lực khi mở lại VietMail.").weak());
         ui.add_space(8.0);
         for card in self.integrations.iter().flatten() {
             let kind = card.kind;
@@ -448,49 +450,35 @@ impl Settings {
         use eframe::egui::{RichText, TextEdit};
         let mut intent = None;
         let trust = self.trust.clone();
-        section(
-            ui,
-            Icon::ShieldCheck,
-            "S/MIME — chữ ký số và mã hoá bằng chứng thư",
-            Some(("Độc lập với Gpg4win", Tone::Ok)),
-            |ui| {
-                ui.label(
-                    "Dùng kho chứng thư và USB Token của Windows (CNG). Hoạt động ngay cả khi máy không cài Gpg4win.",
-                );
+        section(ui, Icon::ShieldCheck, "Chữ ký số S/MIME", None, |ui| {
+            ui.label("Ký và mã hóa thư bằng chứng thư số trong Windows hoặc USB Token.");
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Mật khẩu tệp .pfx:");
+                ui.add(TextEdit::singleline(&mut self.pfx_password).password(true).desired_width(160.0));
+                if ui
+                    .button("Nhập tệp .pfx / .p12…")
+                    .on_hover_text("Khóa riêng được đưa vào kho chứng thư của Windows, không lưu trong VietMail.")
+                    .clicked()
+                {
+                    intent = Some(SettingsIntent::ImportPkcs12 { password: std::mem::take(&mut self.pfx_password) });
+                }
+            });
+            self.own_keys.smime_ui(ui);
+            if let Some(trust) = &trust {
                 ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Mật khẩu tệp .pfx:");
-                    ui.add(TextEdit::singleline(&mut self.pfx_password).password(true).desired_width(160.0));
-                    if ui.button("Nhập tệp .pfx / .p12…").clicked() {
-                        intent =
-                            Some(SettingsIntent::ImportPkcs12 { password: std::mem::take(&mut self.pfx_password) });
-                    }
-                });
-                ui.label(
-                    RichText::new("Khóa riêng được đưa vào kho chứng thư của Windows, không lưu trong VietMail.")
-                        .weak(),
-                );
-                self.own_keys.smime_ui(ui);
-                if let Some(trust) = &trust {
-                    ui.add_space(8.0);
-                    anchors_note(ui, trust);
-                }
-            },
-        );
-        let pgp_badge = trust.as_ref().map(|t| {
-            if t.gpg_agent { ("Đã tìm thấy gpg-agent", Tone::Ok) } else { ("Chưa thấy Gpg4win", Tone::Wait) }
+                eframe::egui::CollapsingHeader::new("Chứng thư gốc trong nước")
+                    .id_salt("anchors")
+                    .default_open(false)
+                    .show(ui, |ui| anchors_note(ui, trust));
+            }
         });
-        section(ui, Icon::Lock, "OpenPGP — qua Gpg4win (gpg-agent)", pgp_badge, |ui| {
-            match &trust {
-                Some(t) if !t.gpg_agent => {
-                    ui.label(
-                        "Chưa tìm thấy gpg-agent: thư OpenPGP chưa ký / giải mã được trên máy này. S/MIME vẫn dùng bình thường. \
-                         Cài Gpg4win và mở Kleopatra một lần, rồi mở lại VietMail.",
-                    );
-                }
-                _ => {
-                    ui.label("Khóa riêng OpenPGP nằm trong Gpg4win; VietMail chỉ nhờ gpg-agent ký và giải mã.");
-                }
+        let pgp_badge = trust
+            .as_ref()
+            .map(|t| if t.gpg_agent { ("Sẵn sàng", Tone::Ok) } else { ("Chưa cài Gpg4win", Tone::Wait) });
+        section(ui, Icon::Lock, "OpenPGP (Gpg4win)", pgp_badge, |ui| {
+            if trust.as_ref().is_some_and(|t| !t.gpg_agent) {
+                ui.label("Cài Gpg4win, mở Kleopatra một lần rồi mở lại VietMail để ký và giải mã OpenPGP.");
             }
             self.own_keys.pgp_ui(ui);
             ui.add_space(4.0);
@@ -515,15 +503,20 @@ impl Settings {
                 ui.spinner();
             }
             Some((domains, authserv)) => {
-                ui.label("Tên miền nội bộ (thư từ ngoài các miền này được gắn nhãn \"bên ngoài\"):");
+                ui.label(theme::bold("Tên miền nội bộ", theme::SIZE_BODY));
                 ui.add(
                     TextEdit::singleline(domains).hint_text("Nhập tên miền của tổ chức").desired_width(f32::INFINITY),
                 );
-                ui.label("Phân cách các tên miền bằng dấu phẩy. Cùng tên miền không xác thực danh tính người gửi.");
                 ui.label(
-                    "Nếu để trống, Gmail cá nhân không gắn nhãn bên ngoài. Tài khoản khác dùng tên miền của tài khoản.",
+                    RichText::new("Thư từ tên miền khác được gắn nhãn \"bên ngoài\". Cách nhau bằng dấu phẩy.").weak(),
+                )
+                .on_hover_text(
+                    "Cùng tên miền không xác thực danh tính người gửi. Để trống: Gmail cá nhân không gắn nhãn bên \
+                     ngoài; tài khoản khác dùng tên miền của tài khoản.",
                 );
-                ui.label("Máy chủ xác thực tin cậy (authserv-id trong Authentication-Results):");
+                ui.add_space(6.0);
+                ui.label(theme::bold("Máy chủ xác thực tin cậy (nâng cao)", theme::SIZE_BODY))
+                    .on_hover_text("authserv-id trong tiêu đề Authentication-Results.");
                 ui.add(
                     TextEdit::singleline(authserv)
                         .hint_text("Để trống nếu chưa biết máy chủ tin cậy")
@@ -554,7 +547,10 @@ impl Settings {
             ui.spinner();
             return None;
         };
-        ui.label(RichText::new("Mỗi thao tác nhanh chạy lần lượt các bước trên thư đang đọc. Chuyển, lưu trữ hay xóa chỉ được là bước cuối.").weak());
+        ui.label(
+            RichText::new("Chạy lần lượt các bước trên thư đang đọc. Chuyển, lưu trữ hoặc xóa phải là bước cuối.")
+                .weak(),
+        );
         let mut remove = None;
         for (i, step) in steps.iter_mut().enumerate() {
             ui.group(|ui| {
@@ -656,14 +652,11 @@ impl Settings {
                     ui.label("Máy chủ của tài khoản này không hỗ trợ trả lời tự động (Sieve vacation).");
                 }
             }
-            ui.label(RichText::new("VietMail không tự trả lời từ máy này: hai thiết bị cùng mở sẽ gửi lặp.").weak());
             return None;
         }
         ui.label(
-            RichText::new(
-                "Máy chủ trả lời, kể cả khi máy này tắt. Mỗi người gửi nhận tối đa một thư trong số ngày đã chọn.",
-            )
-            .weak(),
+            RichText::new("Máy chủ tự trả lời, kể cả khi máy tắt. Mỗi người gửi nhận một thư trong số ngày đã chọn.")
+                .weak(),
         );
         ui.checkbox(&mut form.enabled, "Bật trả lời tự động");
         ui.add_enabled_ui(form.enabled, |ui| {
@@ -864,6 +857,46 @@ pub fn removal_done(address: &str, purge: bool) -> String {
     }
 }
 
+/// The side menu: groups of sections, in the order shown.
+const NAV: &[(&str, &[(Tab, &str)])] = &[
+    ("Thư", &[(Tab::General, "Chung"), (Tab::Signatures, "Chữ ký"), (Tab::AutoReply, "Trả lời tự động")]),
+    ("Sắp xếp", &[(Tab::Rules, "Bộ lọc"), (Tab::QuickSteps, "Thao tác nhanh")]),
+    ("Bảo vệ & AI", &[(Tab::Ai, "Trợ lý AI"), (Tab::Security, "Bảo mật")]),
+    ("Tài khoản", &[(Tab::Account, "Tài khoản"), (Tab::Integrations, "Nâng cao")]),
+];
+
+/// Width of the side menu.
+const NAV_WIDTH: f32 = 170.0;
+
+/// The heading of a section, as named in the side menu.
+#[must_use]
+pub fn tab_title(tab: Tab) -> &'static str {
+    NAV.iter().flat_map(|(_, items)| items.iter()).find(|(t, _)| *t == tab).map_or("", |(_, name)| *name)
+}
+
+/// One entry of the side menu: brand tint and bold while selected.
+fn nav_item(ui: &mut eframe::egui::Ui, name: &str, selected: bool) -> eframe::egui::Response {
+    use eframe::egui::{self, FontId, Sense, vec2};
+    let p = Palette::get(ui);
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fill = if selected {
+            p.brand_tint_bg
+        } else if response.hovered() {
+            p.muted
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        ui.painter().rect_filled(rect, theme::radius(theme::R_SM), fill);
+        let family = if selected { theme::bold_family() } else { theme::medium_family() };
+        let color = if selected { p.brand_tint_fg } else { p.fg };
+        let g = ui.painter().layout_no_wrap(name.to_owned(), FontId::new(theme::SIZE_BODY, family), color);
+        ui.painter().galley(egui::pos2(rect.left() + 12.0, rect.center().y - g.size().y / 2.0), g, color);
+    }
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, name));
+    response
+}
+
 /// One group of settings: a bordered block with an icon, a title, an optional status pill on
 /// the right, then its content.
 fn section(
@@ -899,10 +932,9 @@ fn section(
 fn anchors_note(ui: &mut eframe::egui::Ui, trust: &TrustSetup) {
     use eframe::egui::RichText;
     let p = Palette::get(ui);
-    ui.label(theme::bold("Chứng thư gốc trong nước (NEAC, VNPT-CA, Viettel-CA, BKAV-CA, FPT-CA)", theme::SIZE_BODY));
     ui.label(
-        "Nếu chữ ký báo \"chứng thư không thuộc tổ chức cấp tin cậy\", chép chứng thư gốc (.pem, .cer, .crt hoặc .der) \
-         vào thư mục dưới đây rồi mở lại VietMail:",
+        "Khi chữ ký báo \"không thuộc tổ chức cấp tin cậy\" (NEAC, VNPT-CA, Viettel-CA, BKAV-CA, FPT-CA…), chép \
+         chứng thư gốc vào thư mục này rồi mở lại VietMail:",
     );
     let path = trust.anchors_dir.display().to_string();
     ui.horizontal_wrapped(|ui| {

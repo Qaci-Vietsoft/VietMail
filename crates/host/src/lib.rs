@@ -12,9 +12,13 @@
 //!   attachments opened in them are first copied with Mark-of-the-Web into
 //!   [`OPEN_ATTACHMENTS_DIR`] (Windows).
 //!
+//! - an AI command-line tool the user signed in to on this machine (Codex, Claude Code, Gemini
+//!   CLI) is run as a child process by [`ai_cli`]; VietMail never handles its sign-in.
+//!
 //! Shared mailboxes are not listed here: the engine mounts them under their parent account.
 #![forbid(unsafe_code)]
 
+pub mod ai_cli;
 mod calendar_bridge;
 pub mod feco;
 mod oauth;
@@ -114,6 +118,7 @@ pub struct NewAccount {
 pub struct Host {
     engine: EngineFacade,
     ai: Arc<HttpAiProvider>,
+    ai_cli: Arc<ai_cli::AiCli>,
     calendar: Option<Arc<calendar_bridge::CalendarIntegration>>,
     store: Arc<FileMailStore>,
     secrets: Arc<dyn SecretStore>,
@@ -209,6 +214,8 @@ impl Host {
         });
         #[cfg(not(windows))]
         let (notifier, print_service) = (None, None);
+        let ai_cli = Arc::new(ai_cli::AiCli::default());
+        let router = Arc::new(ai_cli::AiRouter::new(Arc::clone(&ai), Arc::clone(&ai_cli)));
         let engine = EngineFacade::new(
             EngineDeps {
                 store: Arc::clone(&store) as Arc<dyn MailStore>,
@@ -224,7 +231,7 @@ impl Host {
                 suite_launcher: Some(suite_launcher),
                 attachment_writer,
                 attachment_text: Some(Arc::new(vietmail_attachment_text::Extractor)),
-                ai: Some(ai.clone()),
+                ai: Some(router),
                 speech,
             },
             EngineConfig { background, attachment_open_dir: Some(open_dir), ..EngineConfig::default() },
@@ -232,6 +239,7 @@ impl Host {
         engine.start().await?;
         let mut host = Self {
             engine, ai, calendar, store, secrets, clock, trust, data_dir, attach_errors: Vec::new(),
+            ai_cli,
             feco_session: tokio::sync::OnceCell::new(),
             account_changes: tokio::sync::Mutex::new(()),
             oauth_vault_changes: Arc::default(),
@@ -253,6 +261,64 @@ impl Host {
     #[must_use]
     pub const fn engine(&self) -> &EngineFacade {
         &self.engine
+    }
+
+    /// The AI command-line tools on this machine and whether each is signed in.
+    pub async fn ai_cli_status(&self) -> Vec<ai_cli::ToolStatus> {
+        self.ai_cli.status_all().await
+    }
+
+    /// The AI answer arriving right now, word by word ([`ai_cli::AiCli::stream`]).
+    #[must_use]
+    pub fn ai_stream(&self) -> tokio::sync::watch::Receiver<ai_cli::AiStream> {
+        self.ai_cli.stream()
+    }
+
+    /// Keeps a Claude Code process started for `account`'s `model` for the next question, or
+    /// (`None`) ends it ([`ai_cli::AiCli::keep_warm`]).
+    pub async fn ai_cli_keep_warm(&self, want: Option<(AccountId, String)>) {
+        self.ai_cli.keep_warm(want.as_ref().map(|(account, model)| (*account, model.as_str())));
+    }
+
+    /// Ends the spare Claude Code process, if any: called when the app closes.
+    pub fn ai_cli_shutdown(&self) {
+        self.ai_cli.shutdown();
+    }
+
+    /// Asks `tool` one question the user typed. When another model than `model` answered and
+    /// `account` uses this tool, the account keeps that model from now on.
+    ///
+    /// # Errors
+    /// [`ai_cli::AiCliError`]; dropping the future stops the tool and its process tree.
+    pub async fn ask_ai_cli(
+        &self,
+        account: AccountId,
+        tool: vietmail_core_types::AiCliTool,
+        model: &str,
+        prompt: &str,
+    ) -> Result<ai_cli::AiCliAnswer, ai_cli::AiCliError> {
+        let mut answer = self.ai_cli.ask(tool, model, prompt, ai_cli::AiTask::Test).await?;
+        if answer.model != model.trim() {
+            answer.saved = self.keep_ai_cli_model(account, tool, &answer.model).await;
+        }
+        Ok(answer)
+    }
+
+    /// Saves `model` as the account's model when the account uses `tool` with another one.
+    async fn keep_ai_cli_model(
+        &self,
+        account: AccountId,
+        tool: vietmail_core_types::AiCliTool,
+        model: &str,
+    ) -> Option<Result<(), ErrorCode>> {
+        use vietmail_engine::{Query, QueryResult};
+        let config = match self.engine.query(Query::AiSettings { account }).await {
+            Ok(QueryResult::AiSettings { config: Some(c), .. }) if c.kind == tool.kind() && c.model != model => c,
+            Ok(_) => return None,
+            Err(e) => return Some(Err(e)),
+        };
+        let config = vietmail_core_types::AiProviderConfig { model: model.to_owned(), ..config };
+        Some(self.engine.execute(Command::ConfigureAi { account, config, api_key: None }).await.map(|_| ()))
     }
 
     /// Seeds into this host's own store (the desktop's "Xem thử" sample mailbox, chosen after the

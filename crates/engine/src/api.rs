@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use vietmail_core_types::{
-    AccountId, AccountRecord, AiAudience, AiLanguage, AiProviderConfig, AiSummary, AiTone, AiTranslation,
+    AccountId, AccountRecord, AiAudience, AiComposeMode, AiLanguage, AiProviderConfig, AiSummary, AiTone, AiTranslation,
     AttachmentBlockReason, AuthWarning, CalendarEvent, DictationEvent, DictationTarget, DisplayBlock, DraftId,
     EmailAddress,
     EInvoiceSummary, ErrorCode, ForwardingAlert, ForwardingSource, ItipMethod, Keyword, MailboxId, MessageId, OutboxItemId, OutboxState, PartStat, PendingOpId,
@@ -285,6 +285,20 @@ pub enum Command {
         #[serde(default)]
         language: AiLanguage,
     },
+    /// "Viết cùng AI": the user's `request` applied to the new text of a draft
+    /// ([`CommandResult::AiComposed`]): writes the body of an empty draft (with the mail replied to
+    /// as context), else revises `selection` (a part of the new text) or the whole new text. The
+    /// quoted history is never sent as text to change and the draft is not modified: the
+    /// frontend puts the answer in place. Blocked as [`Command::RewriteDraft`].
+    ComposeWithAi {
+        account: AccountId,
+        draft: DraftId,
+        request: String,
+        #[serde(default)]
+        selection: Option<String>,
+        #[serde(default)]
+        language: AiLanguage,
+    },
     /// At most three short replies to a message, in its forms of address
     /// ([`CommandResult::SmartReplies`]); same rules as [`Command::SummarizeThread`].
     SuggestReplies {
@@ -442,6 +456,9 @@ pub enum CommandResult {
     AiTranslation { translation: AiTranslation },
     /// At most three reply suggestions (may be empty).
     SmartReplies { suggestions: Vec<String> },
+    /// The text "Viết cùng AI" wrote (`\n` line ends): the new body (`write`, `revise`) or the
+    /// replacement of the selected part (`selection`).
+    AiComposed { text: String, mode: AiComposeMode },
 }
 
 /// What became of handing an answered invitation to `VietCalendar`. The reply is sent whatever
@@ -804,7 +821,15 @@ pub enum QueryResult {
     Snoozed { items: Vec<SnoozedView> },
     AutoReply { reply: Option<AutoReply>, available: bool },
     ForwardingAlerts { alerts: Vec<ForwardingAlert> },
-    AiSettings { config: Option<AiProviderConfig>, has_api_key: bool },
+    /// `config`: the provider in use; `standby`: the account's choice on the other side (a
+    /// command-line tool while a key or link is in use, or the other way round), kept unused
+    /// until the user switches back to it; `*has_api_key`: whether its key or link is stored.
+    AiSettings {
+        config: Option<AiProviderConfig>,
+        has_api_key: bool,
+        standby: Option<AiProviderConfig>,
+        standby_has_key: bool,
+    },
     /// `smime`/`pgp`: the identity in use (certificate, fingerprint), `None` when not set.
     /// `candidates` is empty when the store cannot be read (then `store_error` says why).
     OwnKeys {

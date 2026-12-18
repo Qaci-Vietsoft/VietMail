@@ -27,9 +27,10 @@ mod warning;
 
 pub use account::{AccountRecord, ProviderKind, SharedOrigin};
 pub use ai::{
-    AI_DATA_BEGIN, AI_DATA_END, AiAudience, AiLanguage, AiProviderConfig, AiProviderKind, AiRewrite, AiRewriteRequest,
-    AiSmartReplies, AiSmartReplyRequest, AiSummary, AiSummaryRequest, AiTone, AiTranslation, AiTranslationRequest,
-    MAX_SMART_REPLIES, check_ai_endpoint, is_loopback_host,
+    AI_DATA_BEGIN, AI_DATA_END, AiAudience, AiCliError, AiCliTool, AiComposeAssist, AiComposeMode, AiLanguage,
+    AiProviderConfig, AiProviderKind, AiRewrite, AiRewriteRequest, AiSmartReplies, AiSmartReplyRequest, AiSummary,
+    AiSummaryRequest, AiTone, AiTranslation, AiTranslationRequest, MAX_AI_REQUEST_CHARS, MAX_SMART_REPLIES,
+    check_ai_endpoint, is_loopback_host,
 };
 pub use address::EmailAddress;
 pub use calendar::{

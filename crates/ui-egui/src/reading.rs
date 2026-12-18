@@ -787,7 +787,7 @@ fn invitation_card(ui: &mut Ui, inv: &InvitationView, ask: &mut impl FnMut(ReadI
         if inv.approval == InvitationApproval::PendingApproval {
             ui.label(
                 theme::bold(
-                    "Lời mời từ người bạn chưa từng liên hệ (hoặc thư có dấu hiệu đáng ngờ): chưa được thêm vào lịch. Chỉ trả lời nếu bạn tin người gửi.",
+                    "Lời mời từ người lạ, chưa thêm vào lịch. Chỉ trả lời nếu bạn tin người gửi.",
                     theme::SIZE_BODY,
                 )
                 .color(Palette::get(ui).bad_fg),
@@ -1059,7 +1059,7 @@ impl SecurityBand {
         if view.decrypted {
             lines.push((
                 BandLevel::Trusted,
-                "Thư đã được giải mã trên máy này: mọi nội dung từ Internet bị chặn.".into(),
+                "Thư mã hóa: đã chặn nội dung từ Internet.".into(),
             ));
         }
         lines.sort_by_key(|l| std::cmp::Reverse(l.0));

@@ -14,6 +14,147 @@ Phân hệ **Email Core (Windows-first, pure Rust, UI-agnostic)** kết hợp ma
 | **Soạn thư và đính kèm tệp** | **Xem lời mời họp ở giao diện tối** |
 | ![Cửa sổ soạn thư với thanh định dạng và nút đính kèm](docs/screenshots/compose.png) | ![Lời mời họp hiển thị thời gian, địa điểm và các lựa chọn phản hồi](docs/screenshots/meeting.png) |
 
+## Hướng dẫn sử dụng
+
+Dành cho người dùng VietMail 0.2.0 trên Windows. Phần sau mục này dành cho nhà phát triển.
+
+- [1. Cài đặt](#1-cài-đặt)
+- [2. Thêm tài khoản Gmail](#2-thêm-tài-khoản-gmail)
+- [3. Đọc và sắp xếp thư](#3-đọc-và-sắp-xếp-thư)
+- [4. Soạn và gửi thư](#4-soạn-và-gửi-thư)
+- [5. Hộp thư đi](#5-hộp-thư-đi)
+- [6. Trợ lý AI](#6-trợ-lý-ai)
+- [7. Cài đặt](#7-cài-đặt)
+- [8. Khi gặp sự cố](#8-khi-gặp-sự-cố)
+- [9. Dữ liệu và quyền riêng tư](#9-dữ-liệu-và-quyền-riêng-tư)
+
+### 1. Cài đặt
+
+1. Mở trang [Releases](https://github.com/Qaci-Vietsoft/VietMail/releases), tải `VietMail-v0.2.0-windows-x64.zip`.
+2. Giải nén vào một thư mục, ví dụ `C:\VietMail`.
+3. Bấm đúp `vietmail-desktop.exe`.
+
+Bản thử nghiệm chưa ký số nên Windows có thể hiện cảnh báo SmartScreen. Chọn **Thông tin thêm** › **Vẫn chạy**.
+Không cần cài thêm gì. Máy không có GPU hoặc đang dùng Remote Desktop vẫn chạy được.
+
+### 2. Thêm tài khoản Gmail
+
+Ở màn hình **Chào mừng đến VietMail**, chọn **Thêm tài khoản Gmail**. VietMail kết nối Gmail bằng
+*mật khẩu ứng dụng* của Google (không dùng mật khẩu Gmail thường):
+
+1. Bật [Xác minh 2 bước](https://myaccount.google.com/signinoptions/two-step-verification) cho tài khoản Google.
+2. Mở [myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords), tạo một mật khẩu ứng dụng (đặt tên bất kỳ, ví dụ "VietMail").
+3. Sao chép mã 16 ký tự, dán vào VietMail (có hay không có khoảng trắng đều được).
+
+Muốn xem trước mà chưa đăng nhập? Chọn **Xem thử hộp thư mẫu**: thư mẫu, không cần mạng.
+
+- **Thêm tài khoản khác:** bấm **+ Tài khoản** ở thanh trên. Chọn **Tài khoản khác…** cho hộp thư
+  trường học, doanh nghiệp (IMAP/SMTP).
+- **Google báo mật khẩu ứng dụng hết hiệu lực** (bạn đổi mật khẩu Google hoặc thu hồi mã): tạo mã mới
+  rồi chọn **Nhập mật khẩu ứng dụng mới** ở thanh bên. Mật khẩu cũ được giữ nếu mã mới sai.
+- **Đăng nhập lại:** chọn đúng địa chỉ cũ để giữ nguyên hộp thư và thư nháp.
+
+### 3. Đọc và sắp xếp thư
+
+- **Ưu tiên / Khác / Tất cả:** Hộp thư đến tách thư quan trọng vào **Ưu tiên**. Thư đặt sai chỗ?
+  Chọn **Luôn đưa người gửi này vào Ưu tiên** (hoặc **Khác**).
+- **Tìm thư:** gõ vào ô **Tìm thư, người gửi**. Lọc nhanh theo **Chưa đọc**, **Có tệp**, người gửi
+  hoặc khoảng ngày. Không thấy thư cũ? Bấm **Thử tìm trên máy chủ**.
+- **Thao tác với thư:** **Trả lời**, **Trả lời tất cả**, **Chuyển tiếp**, **Lưu trữ**, **Xóa**,
+  **Gắn cờ**, **Ghim**, **Gắn nhãn**, **Di chuyển**.
+- **Tạm ẩn:** cất thư khỏi Hộp thư đến đến giờ bạn chọn; thư tự quay lại đúng giờ.
+- **Dọn thư:** xóa nhanh thư của một người gửi trong thư mục đang mở: xóa tất cả, chỉ giữ thư mới
+  nhất, hoặc xóa cả thư sau này. VietMail báo số thư sẽ bị ảnh hưởng trước khi làm.
+- **Đọc tập trung:** mở thư toàn màn hình, dễ đọc thư dài.
+- **Lời mời họp:** trả lời **Chấp nhận** / **Từ chối** ngay trong thư; nếu máy có VietCalendar, lịch được cập nhật.
+- **Cảnh báo an toàn:** VietMail cảnh báo người gửi giả mạo, liên kết đáng ngờ và chặn tệp nguy hiểm
+  (.exe, tệp có macro…). Dấu **Quan trọng** của Gmail chỉ để xem; gắn cờ không đổi dấu này.
+- **In:** **Xuất bản in (HTML)…** rồi in từ trình duyệt.
+- **Đồng bộ:** trạng thái ở thanh trên (**Đã đồng bộ**, **Mất kết nối**, **Cần đăng nhập lại**…).
+  Nhấn **F5** để làm mới.
+
+### 4. Soạn và gửi thư
+
+- Bấm **Soạn thư**. Thư nháp tự lưu (**Đã lưu nháp**). Đóng cửa sổ bằng **Lưu và đóng**; mở lại
+  trong **Thư nháp** › **Sửa bản nháp**.
+- **Đính kèm:** kéo thả tệp vào cửa sổ soạn, hoặc **Đính kèm tệp** / **Đính kèm ảnh**. Thư tối đa
+  25 MB. Nếu thư nhắc "đính kèm" mà chưa có tệp, VietMail hỏi lại trước khi gửi.
+- **Hoàn tác:** sau khi bấm **Gửi**, thư chờ vài giây trong Hộp thư đi; bấm **Hoàn tác** để sửa tiếp.
+- **Hẹn giờ gửi:** bấm mũi tên cạnh **Gửi**, chọn một mốc có sẵn (ví dụ **Sáng mai**) hoặc
+  **Chọn ngày giờ…** rồi **Hẹn gửi**. Với Gmail, thư chỉ
+  được gửi khi VietMail đang mở; nếu lỡ giờ, thư được gửi bù khi mở lại.
+- **Chính tả:** từ sai được gạch đỏ, bấm chuột phải để sửa. Cần thêm Tiếng Việt trong Cài đặt Windows ›
+  Thời gian và ngôn ngữ › Ngôn ngữ và vùng.
+- **Mẫu thư:** **Lưu thư này làm mẫu**, lần sau chọn **Dùng mẫu**.
+- **Đọc chính tả bằng giọng nói:** bấm vào ô nội dung thư rồi nhấn **Windows + H**.
+- **Viết cùng AI:** nhấn **Ctrl+J** trong ô nội dung (xem mục 6).
+
+### 5. Hộp thư đi
+
+Thư chưa gửi được (mất mạng, máy chủ bận) nằm trong **Hộp thư đi** và được gửi tự động khi có mạng.
+
+Nếu VietMail hiện **"Thư có thể đã được gửi. Gửi lại hay bỏ?"**:
+
+1. Bấm **Mở Đã gửi**, tìm thư theo người nhận, tiêu đề và thời gian.
+2. Đã có trong Đã gửi: chọn **Bỏ thư**. Chưa có: chọn **Gửi lại**.
+
+VietMail không bao giờ tự gửi lại, để tránh gửi trùng.
+
+### 6. Trợ lý AI
+
+Bật trong **Cài đặt** › **Trợ lý AI**. Mỗi tài khoản thư chọn một trong hai cách kết nối:
+
+- **AI trên máy (CLI):** dùng Claude Code bạn đã đăng nhập trên máy, tính vào gói Claude của bạn,
+  không cần khóa. (Codex CLI và Gemini CLI hiện chỉ dùng để **Kiểm tra**.)
+- **Khóa API:** dán khóa của Gemini, OpenAI, Claude hoặc DeepSeek. Khóa lưu trong Windows Credential
+  Manager; phí tính theo tài khoản API của bạn.
+
+Cách dùng:
+
+- Trong thư đang đọc: **Trợ lý AI** › **Tóm tắt hội thoại**, **Dịch sang tiếng Việt**,
+  **Dịch sang tiếng Anh**, **Gợi ý trả lời**.
+- Trong cửa sổ soạn: **Ctrl+J**, gõ điều bạn muốn (ví dụ "trả lời đồng ý, lịch sự"). Bôi đen một đoạn
+  rồi Ctrl+J để sửa riêng đoạn đó. Bấm **Giữ**, **Thử lại** hoặc **Hoàn tác**.
+
+Thao tác AI chạy ngay khi bạn chọn. Khi tóm tắt, dịch hay gợi ý trả lời, VietMail chỉ gửi phần nội
+dung hiển thị của thư, không gửi tệp đính kèm.
+Thư mã hóa không bao giờ được gửi tới AI. AI không bao giờ tự gửi thư: luôn đọc lại trước khi gửi.
+
+### 7. Cài đặt
+
+Mở **Cài đặt** ở thanh trên. Menu bên trái gồm:
+
+| Nhóm | Mục |
+| --- | --- |
+| Thư | **Chung** (giao diện, khung đọc, mật độ…), **Chữ ký**, **Trả lời tự động** |
+| Sắp xếp | **Bộ lọc**, **Thao tác nhanh** |
+| Bảo vệ & AI | **Trợ lý AI**, **Bảo mật** (chứng thư S/MIME, khóa OpenPGP) |
+| Tài khoản | **Tài khoản** (đổi mật khẩu, gỡ tài khoản), **Nâng cao** |
+
+Với Gmail, **Bộ lọc** chỉ chạy khi VietMail đang mở và chỉ với thư mới đến.
+
+### 8. Khi gặp sự cố
+
+| Hiện tượng | Cách xử lý |
+| --- | --- |
+| **Cần đăng nhập lại** | Gmail: tạo mật khẩu ứng dụng mới, chọn **Nhập mật khẩu ứng dụng mới**. Tài khoản khác: **Cài đặt** › **Tài khoản**. |
+| **Mất kết nối** | Kiểm tra mạng. VietMail tự thử lại; nhấn **F5** để thử ngay. |
+| Không có gạch đỏ chính tả | Thêm Tiếng Việt vào ngôn ngữ của Windows (mục 4). |
+| Thư hẹn giờ chưa đi | Với Gmail, VietMail phải đang mở. Thư lỡ giờ được gửi khi mở lại. |
+| AI báo **Chưa bật Trợ lý AI** | Bật trong **Cài đặt** › **Trợ lý AI**. |
+| AI báo khóa không hợp lệ | Kiểm tra khóa API và số dư tài khoản API của bạn. |
+| Cửa sổ trắng hoặc không mở | Chạy `vietmail-desktop.exe --renderer glow`. |
+
+Vẫn chưa được? Gửi cho nhóm phát triển: ảnh chụp màn hình, các bước đã làm và nội dung trong mục **Chi tiết** của thông báo lỗi.
+
+### 9. Dữ liệu và quyền riêng tư
+
+- Thư, thư nháp và cài đặt lưu trên máy tại `%LOCALAPPDATA%\VietMail`.
+- Mật khẩu ứng dụng và khóa API lưu trong Windows Credential Manager, không lưu dạng chữ thường.
+- VietMail kết nối trực tiếp tới Gmail; không có máy chủ trung gian nào đọc thư của bạn.
+- Gỡ tài khoản trong **Cài đặt** › **Tài khoản**. Để thu hồi quyền phía Google, xóa mật khẩu ứng dụng
+  tại [myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords).
+
 ## Cấu trúc Spec
 
 Toàn bộ đặc tả nằm trong thư mục `openspec/`:
@@ -40,39 +181,21 @@ Toolchain được pin trong `rust-toolchain.toml` (stable MSVC). Crate nằm tr
 | Apps | `vietmail-cli` (CLI headless JSON), `vietmail-mcp` (cổng MCP stdio) — xem [`docs/engine-api.md`](docs/engine-api.md) |
 
 Chạy độc lập trên Windows bằng `cargo run -p vietmail-ui-egui --bin vietmail-desktop -- --data-dir "<thư mục>"`.
-Trong bản v0.1.0 (không nhúng sẵn Google OAuth client), người dùng thêm tài khoản Gmail thủ công qua
-**Thêm tài khoản Gmail** bằng **Mật khẩu ứng dụng**: bật **Xác minh 2 bước** cho tài khoản
-Google rồi dán mã 16 ký tự (có hoặc không có khoảng trắng) tạo tại [myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords).
-Nút **Đăng nhập với Google** một chạm chỉ hiển thị khi bản dựng hoặc máy có cấu hình Google Desktop OAuth client
-(khi dùng luồng này, trình duyệt mặc định trả kết quả và VietMail yêu cầu Windows đưa cửa sổ ứng dụng lên trước;
-nếu biểu tượng chỉ nhấp nháy trên thanh tác vụ, hãy bấm vào đó để quay lại).
-Chọn **Xem thử hộp thư mẫu** nếu muốn tạo dữ liệu mẫu ngoại tuyến.
-Thư mục đã có tài khoản sẽ mở lại hộp thư cũ. Dùng **+ Tài khoản** để thêm tài khoản khác.
-Khi đăng nhập lại, chọn đúng địa chỉ cũ để giữ nguyên hộp thư và thư nháp.
+Cách dùng ứng dụng (thêm Gmail, đọc, soạn, Hộp thư đi, AI) xem tại [Hướng dẫn sử dụng](#hướng-dẫn-sử-dụng).
+Thư mục dữ liệu đã có tài khoản sẽ mở lại hộp thư cũ.
 
-Trong danh sách hội thoại, dấu **Quan trọng** do Gmail đồng bộ chỉ để xem.
-Thao tác gắn cờ không thay đổi dấu này. Với địa chỉ cá nhân `gmail.com` hoặc `googlemail.com`,
-VietMail chỉ hiện thông báo người gửi ngoài tổ chức khi đã cấu hình tên miền tổ chức.
-Các cảnh báo giả mạo và liên kết đáng ngờ vẫn hoạt động.
-
-Khi đóng cửa sổ soạn, chuyển sang nháp khác hoặc thoát ứng dụng theo cách thông thường,
-VietMail đợi đính kèm xong và lưu thay đổi trên máy. Nếu lưu lỗi, cửa sổ soạn vẫn mở.
-Để tiếp tục soạn, chọn thư trong **Thư nháp** rồi bấm **Sửa bản nháp**. Chức năng này
-cần bản nháp đã lưu trên máy. Hãy bấm **Lưu nháp** trước khi buộc dừng ứng dụng.
-
-Trong **Hộp thư đi**, nếu chưa xác định được thư đã gửi thành công hay chưa, hãy mở
-**Thư đã gửi** trên máy chủ và đối chiếu người nhận, tiêu đề cùng thời gian. Sau khi
-đối chiếu, đánh dấu xác nhận và chọn **Xác nhận đã gửi** hoặc **Gửi lại**. Nếu vẫn
-chưa chắc, giữ nguyên thư trong hàng đợi để tránh gửi trùng.
-
-Bản v0.1.0 phát hành không nhúng sẵn Google OAuth client; người dùng thêm tài khoản Gmail thủ công
-bằng mật khẩu ứng dụng (IMAP/SMTP). Khi bên đóng gói muốn bật tùy chọn **Đăng nhập với Google**
+Bản phát hành không nhúng sẵn Google OAuth client; người dùng thêm tài khoản Gmail thủ công
+bằng mật khẩu ứng dụng (IMAP/SMTP). Nút **Đăng nhập với Google** một chạm chỉ hiển thị khi bản dựng
+hoặc máy có cấu hình Google Desktop OAuth client (trình duyệt mặc định trả kết quả và VietMail yêu cầu
+Windows đưa cửa sổ ứng dụng lên trước; nếu biểu tượng chỉ nhấp nháy trên thanh tác vụ, hãy bấm vào đó).
+Với địa chỉ cá nhân `gmail.com` hoặc `googlemail.com`, VietMail chỉ hiện thông báo người gửi ngoài tổ
+chức khi đã cấu hình tên miền tổ chức. Khi bên đóng gói muốn bật tùy chọn **Đăng nhập với Google**
 một chạm, cần cung cấp OAuth client loại Desktop: VietMail ưu tiên biến môi trường
 `VIETMAIL_GOOGLE_CLIENT_ID` và `VIETMAIL_GOOGLE_CLIENT_SECRET`, sau đó đến `google-oauth.json` trong
 thư mục dữ liệu, tệp cùng tên cạnh EXE, cuối cùng là cấu hình lúc biên dịch. Không đưa tệp thông tin
 đăng nhập vào Git.
 
-Trong bản Preview Windows, mỗi tài khoản thư có một cấu hình AI riêng trong **Cài đặt → AI**;
+Mỗi tài khoản thư có một cấu hình AI riêng trong **Cài đặt › Trợ lý AI**;
 đăng nhập Gmail không tự liên kết tài khoản AI. Bản Desktop chỉ kết nối điểm cuối chính thức của
 nhà cung cấp, không chạy mô hình cục bộ và không dùng điểm cuối tùy chỉnh, kể cả khi mở hồ sơ cũ
 (dữ liệu thư và cấu hình cũ vẫn được giữ an toàn mà không kích hoạt).
@@ -97,10 +220,11 @@ Không chia sẻ khóa, token hay tệp OAuth.
 
 Refresh token được lưu trong kho bí mật của hệ điều hành; thao tác xóa/gỡ liên kết sẽ xóa
 thông tin này cục bộ trên máy. Để thu hồi quyền phía Google, vào [kết nối tài khoản](https://myaccount.google.com/connections). Do đăng nhập ChatGPT cần phê duyệt đối tác còn Claude cần máy chủ
-backend, hiện tại ứng dụng chỉ hỗ trợ thêm **BYOK** (API key tùy chọn) cho **OpenAI**, **Claude**,
-**DeepSeek** và **Gemini** qua điểm cuối chính thức. Mọi thao tác AI đọc nội dung thư đều yêu cầu người dùng xác
-nhận tường minh trước khi gửi, mặc định loại tệp đính kèm, chặn thư mã hóa S/MIME hoặc OpenPGP và
-không bao giờ tự động gửi thư.
+backend, ứng dụng không đăng nhập tài khoản ChatGPT/Claude trực tiếp. Thay vào đó có hai cách: chạy
+**Claude Code** (hoặc thử Codex CLI / Gemini CLI) mà người dùng đã đăng nhập trên máy, ở chế độ chỉ đọc
+trong thư mục tạm trống; hoặc **BYOK** (API key) cho **OpenAI**, **Claude**, **DeepSeek** và **Gemini**
+qua điểm cuối chính thức. Thao tác AI chạy ngay khi người dùng chọn (không có hộp thoại xác nhận riêng),
+loại tệp đính kèm, chặn thư mã hóa S/MIME hoặc OpenPGP và không bao giờ tự động gửi thư.
 
 Khi chạy độc lập và bỏ `--data-dir`, VietMail dùng `%LOCALAPPDATA%\VietMail`. Bộ vẽ dùng `wgpu` khi có GPU, tự chuyển sang `glow`
 (OpenGL) trên Remote Desktop hoặc máy không có GPU; ép bằng `--renderer glow` hoặc `VIETMAIL_RENDERER=glow`
@@ -118,7 +242,7 @@ giữ nguyên hành vi. Không dùng tính năng này cho bản phát hành.
 ## Đóng gói phát hành Windows x64 cho V-Launcher (F-Eco)
 
 Bản phát hành cho V-Launcher (F-Eco) dùng manifest [`f-app.toml`](f-app.toml) (`id = "vietmail"`,
-`version = "0.1.0"`, nền tảng `windows-x64`, `entry = "vietmail-desktop.exe"`) và **bản dựng thường**
+`version = "0.2.0"`, nền tảng `windows-x64`, `entry = "vietmail-desktop.exe"`) và **bản dựng thường**
 (không bật `preview-profile`) để ứng dụng nhận `FECO_APP_DATA_DIR`, hiển thị tiêu đề cửa sổ
 `VietMail` và trao đổi mã khởi chạy `FECO_LAUNCH_CODE` ở nền.
 
@@ -169,7 +293,7 @@ Script thực hiện các bước:
   `package-report.json`.
 
 **Đăng nhập trên máy sạch và giới hạn trước khi nộp F-Eco:**
-- **Thêm tài khoản Gmail trong v0.1.0:** bản v0.1.0 không nhúng sẵn Google Desktop OAuth client;
+- **Thêm tài khoản Gmail:** bản phát hành không nhúng sẵn Google Desktop OAuth client;
   trên máy sạch, người dùng thêm Gmail thủ công qua **Thêm tài khoản Gmail** bằng **Mật khẩu
   ứng dụng** (bật xác minh 2 bước tại tài khoản Google rồi tạo tại `myaccount.google.com/apppasswords`),
   hoặc chọn **Xem thử hộp thư mẫu**. Nút **Đăng nhập với Google** một chạm chỉ xuất hiện khi bản dựng

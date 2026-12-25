@@ -6,6 +6,9 @@
 //! Protected View and SmartScreen treat it as downloaded. A file that cannot be marked (a volume
 //! without alternate data streams, such as FAT32) is removed and the save fails: an unmarked
 //! file from mail is never left behind.
+//!
+//! On macOS the same mark is the `com.apple.quarantine` attribute, which Gatekeeper checks before
+//! the file is first opened.
 
 use std::fs;
 use std::io::Write as _;
@@ -14,17 +17,38 @@ use std::path::{Path, PathBuf};
 use vietmail_core_types::{ErrorCode, IoKind, PlatformService, SafeFileName};
 use vietmail_ports::AttachmentFileWriter;
 
+#[cfg(windows)]
 /// The `Zone.Identifier` stream content: zone 3, the Internet.
 pub const ZONE_IDENTIFIER: &[u8] = b"[ZoneTransfer]\r\nZoneId=3\r\n";
 /// Names tried before giving up (`name.pdf`, `name (1).pdf` … `name (999).pdf`).
 const MAX_ATTEMPTS: u32 = 1000;
 
+#[cfg(windows)]
 /// The alternate data stream of `path` holding its zone.
 #[must_use]
 pub fn zone_stream(path: &Path) -> PathBuf {
     let mut s = path.as_os_str().to_os_string();
     s.push(":Zone.Identifier");
     PathBuf::from(s)
+}
+
+/// Marks `path` as coming from the Internet; `false` when the volume cannot hold the mark.
+#[cfg(windows)]
+fn mark(path: &Path) -> bool {
+    fs::write(zone_stream(path), ZONE_IDENTIFIER).is_ok()
+}
+
+/// Marks `path` as coming from the Internet; `false` when the volume cannot hold the mark.
+#[cfg(target_os = "macos")]
+fn mark(path: &Path) -> bool {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_secs());
+    // Flags 0081 (downloaded, not yet approved by the user); time; the app that saved it.
+    std::process::Command::new("/usr/bin/xattr")
+        .args(["-w", "com.apple.quarantine", &format!("0081;{now:08x};VietMail;")])
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 /// `name`, or `stem (n).ext` for `n > 0`, re-sanitised.
@@ -69,7 +93,7 @@ impl AttachmentFileWriter for MotwFileWriter {
             }
             match Self::create_new(&path, bytes) {
                 Ok(()) => {
-                    if fs::write(zone_stream(&path), ZONE_IDENTIFIER).is_err() {
+                    if !mark(&path) {
                         let _ = fs::remove_file(&path);
                         return Err(ErrorCode::PlatformFailure { service: PlatformService::MarkOfTheWeb });
                     }
@@ -87,9 +111,20 @@ impl AttachmentFileWriter for MotwFileWriter {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    fn marked(path: &Path) -> bool {
+        fs::read(zone_stream(path)).unwrap() == ZONE_IDENTIFIER
+    }
+
+    #[cfg(target_os = "macos")]
+    fn marked(path: &Path) -> bool {
+        let read = std::process::Command::new("/usr/bin/xattr").args(["-p", "com.apple.quarantine"]).arg(path).output().unwrap();
+        read.stdout.starts_with(b"0081;")
+    }
+
     /// spam-phishing-defense › Làm sạch tên tệp hostile và ghi Mark-of-the-Web.
     #[test]
-    fn hostile_names_are_sanitised_and_saved_files_carry_zone_3() {
+    fn hostile_names_are_sanitised_and_saved_files_are_marked() {
         let dir = tempfile::tempdir().unwrap();
         let writer = MotwFileWriter;
         for raw in ["..\\..\\Windows\\evil\u{202E}fdp.exe", "CON.txt", "report.pdf:hidden", "trailing. "] {
@@ -97,7 +132,7 @@ mod tests {
             let path = writer.write_attachment(dir.path(), &name, b"payload").unwrap();
             assert_eq!(path.parent(), Some(dir.path()), "{raw}");
             assert_eq!(fs::read(&path).unwrap(), b"payload");
-            assert_eq!(fs::read(zone_stream(&path)).unwrap(), ZONE_IDENTIFIER, "{raw}");
+            assert!(marked(&path), "{raw}");
             let file_name = path.file_name().unwrap().to_string_lossy().into_owned();
             assert!(!file_name.contains('\u{202E}') && !file_name.contains(':') && !file_name.eq_ignore_ascii_case("CON.txt"), "{file_name}");
         }
@@ -114,7 +149,7 @@ mod tests {
         assert_eq!(p1.file_name().unwrap(), "hoa-don (1).pdf");
         assert_eq!(p2.file_name().unwrap(), "hoa-don (2).pdf");
         assert_eq!(fs::read(dir.path().join("hoa-don.pdf")).unwrap(), b"original");
-        assert_eq!(fs::read(zone_stream(&p2)).unwrap(), ZONE_IDENTIFIER);
+        assert!(marked(&p2));
     }
 
     #[test]

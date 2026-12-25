@@ -104,6 +104,21 @@ impl HostOptions {
             spell_checker: Some(Arc::new(vietmail_platform_win::spell::WindowsSpellChecker)),
         }
     }
+
+    /// The macOS set-up: the login Keychain and the OS trust store for TLS. No secure mail and no
+    /// spell checker of its own yet.
+    #[cfg(target_os = "macos")]
+    #[must_use]
+    pub fn macos(data_dir: PathBuf, background: bool) -> Self {
+        Self {
+            data_dir,
+            secrets: Arc::new(vietmail_platform_win::keychain::Keychain::default()),
+            crypto: None,
+            trust: TrustAnchors::Platform,
+            background,
+            spell_checker: None,
+        }
+    }
 }
 
 /// An account to add.
@@ -192,10 +207,10 @@ impl Host {
             .or(fallback_spell);
         let open_dir = data_dir.join(OPEN_ATTACHMENTS_DIR);
         std::fs::create_dir_all(&open_dir)?;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let attachment_writer: Option<Arc<dyn vietmail_ports::AttachmentFileWriter>> =
             Some(Arc::new(vietmail_platform_win::motw::MotwFileWriter));
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let attachment_writer: Option<Arc<dyn vietmail_ports::AttachmentFileWriter>> = None;
         #[cfg(windows)]
         let speech: Option<Arc<dyn vietmail_ports::SpeechEngine>> =
@@ -545,10 +560,16 @@ fn imap_name(server: &ServerMailboxRef) -> Option<&str> {
     }
 }
 
-/// The launcher-provided directory, or `%LOCALAPPDATA%\VietMail` for a standalone launch.
+/// The launcher-provided directory, or for a standalone launch `%LOCALAPPDATA%\VietMail`
+/// (macOS: `~/Library/Application Support/VietMail`).
 #[must_use]
 pub fn default_data_dir() -> PathBuf {
-    resolve_data_dir(std::env::var_os("FECO_APP_DATA_DIR"), std::env::var_os("LOCALAPPDATA"))
+    let base = if cfg!(target_os = "macos") {
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Application Support").into_os_string())
+    } else {
+        std::env::var_os("LOCALAPPDATA")
+    };
+    resolve_data_dir(std::env::var_os("FECO_APP_DATA_DIR"), base)
 }
 
 fn resolve_data_dir(feco_dir: Option<OsString>, local_app_data: Option<OsString>) -> PathBuf {

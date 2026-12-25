@@ -1,12 +1,8 @@
 //! Opening the system browser (OAuth sign-in, a link the user chose to follow).
 #![allow(unsafe_code)]
 
-use std::ptr;
-
 use vietmail_core_types::{ErrorCode, InputField, PlatformService};
 use vietmail_ports::BrowserLauncher;
-use windows_sys::Win32::UI::Shell::ShellExecuteW;
-use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 /// Only web URLs reach the shell: any other scheme could start a local program
 /// (`file:`, `ms-settings:`, custom protocol handlers), and embedded credentials are refused.
@@ -23,7 +19,7 @@ pub fn validate_url(raw: &str) -> Result<String, ErrorCode> {
     Ok(url.into())
 }
 
-/// `ShellExecuteW("open", url)`.
+/// `ShellExecuteW("open", url)`; `/usr/bin/open` on macOS.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemBrowser;
 
@@ -56,7 +52,22 @@ fn validate_vietcalendar(uri: &str) -> Result<(), ErrorCode> {
     if calendar_scheme && (target.is_empty() || event) { Ok(()) } else { Err(bad) }
 }
 
+#[cfg(target_os = "macos")]
 fn shell_open(url: &str) -> Result<(), ErrorCode> {
+    // `url` was validated: it starts with its scheme, so `open` cannot read it as an option.
+    let opened = std::process::Command::new("/usr/bin/open").arg(url).stdin(std::process::Stdio::null()).status();
+    if opened.is_ok_and(|status| status.success()) {
+        Ok(())
+    } else {
+        Err(ErrorCode::PlatformFailure { service: PlatformService::Browser })
+    }
+}
+
+#[cfg(windows)]
+fn shell_open(url: &str) -> Result<(), ErrorCode> {
+    use std::ptr;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
     let verb: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: `verb` and `wide` are NUL-terminated UTF-16 buffers alive for the call; the

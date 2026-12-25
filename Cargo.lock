@@ -5998,6 +5998,7 @@ dependencies = [
  "p256",
  "pgp",
  "rcgen",
+ "security-framework",
  "tempfile",
  "unicode-normalization",
  "url",

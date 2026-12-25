@@ -1,0 +1,56 @@
+name: macOS build
+
+on:
+  push:
+    branches: [macos-build]
+  workflow_dispatch:
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  MACOSX_DEPLOYMENT_TARGET: '11.0'
+
+jobs:
+  app:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install --profile minimal --no-self-update
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Build the app
+        run: cargo build --release --locked --keep-going -p vietmail-ui-egui
+      - name: Package VietMail.app
+        run: bash scripts/package-macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VietMail-macos-arm64
+          path: dist/*.zip
+          if-no-files-found: error
+      - name: Check that the app starts and stays open
+        run: |
+          mkdir -p smoke/data
+          dist/VietMail.app/Contents/MacOS/vietmail-desktop --data-dir "$PWD/smoke/data" > smoke/output.txt 2>&1 &
+          pid=$!
+          sleep 25
+          screencapture -x smoke/screen.png || true
+          ls -la smoke/data
+          cat smoke/output.txt
+          kill -0 "$pid"
+          kill "$pid"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke
+          path: smoke
+          if-no-files-found: ignore
+      - name: Test the macOS adapters and the host
+        run: cargo test --locked --no-fail-fast -p vietmail-platform-win -p vietmail-host

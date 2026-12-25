@@ -6797,25 +6797,25 @@ fn texts_salutation(p: vietmail_model::SalutationPart) -> &'static str {
     }
 }
 
-/// The system browser for an OAuth sign-in (Windows only).
+/// The system browser for an OAuth sign-in (Windows and macOS).
 fn system_browser() -> Result<&'static dyn BrowserLauncher, ErrorCode> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         Ok(&vietmail_platform_win::browser::SystemBrowser)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         Err(ErrorCode::PlatformFailure { service: vietmail_core_types::PlatformService::Browser })
     }
 }
 
-/// Opens a link in the system browser (Windows); elsewhere the link is only shown.
+/// Opens a link in the system browser (Windows and macOS); elsewhere the link is only shown.
 fn open_url(href: &str) -> Result<(), ErrorCode> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         vietmail_platform_win::browser::SystemBrowser.open_url(href)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = href;
         Err(ErrorCode::CapabilityMissing { capability: vietmail_core_types::RequiredCapability::Browser })

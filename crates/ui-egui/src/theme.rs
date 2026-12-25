@@ -245,8 +245,8 @@ pub fn bold(text: impl Into<String>, size: f32) -> RichText {
 }
 
 /// Be Vietnam Pro (SIL OFL 1.1, bundled: every Vietnamese letter at 400 / 500 / 700) for the
-/// interface; Consolas for code. Segoe UI, Segoe UI Symbol and Segoe UI Emoji, when Windows has
-/// them, only fill in characters the bundled faces lack (symbols, emoji typed in a message).
+/// interface; Consolas (Menlo on macOS) for code. Segoe UI, Segoe UI Symbol and Segoe UI Emoji, when Windows has
+/// them (Apple Symbols and Arial Unicode on macOS), only fill in characters the bundled faces lack (symbols, emoji typed in a message).
 fn fonts() -> egui::FontDefinitions {
     use egui::epaint::text::FontData;
     let mut defs = egui::FontDefinitions::empty();
@@ -269,6 +269,19 @@ fn fonts() -> egui::FontDefinitions {
         if let Ok(bytes) = std::fs::read(dir.join("consola.ttf")) {
             add("consola", FontData::from_owned(bytes));
             mono.push("consola".to_owned());
+        }
+    }
+    if cfg!(target_os = "macos") {
+        let dir = std::path::Path::new("/System/Library/Fonts");
+        for (name, file) in [("applesymbols", "Apple Symbols.ttf"), ("arialunicode", "Supplemental/Arial Unicode.ttf")] {
+            if let Ok(bytes) = std::fs::read(dir.join(file)) {
+                add(name, FontData::from_owned(bytes));
+                fallbacks.push(name.to_owned());
+            }
+        }
+        if let Ok(bytes) = std::fs::read(dir.join("Menlo.ttc")) {
+            add("menlo", FontData::from_owned(bytes));
+            mono.push("menlo".to_owned());
         }
     }
     let chain = |first: &str| std::iter::once(first.to_owned()).chain(fallbacks.iter().cloned()).collect::<Vec<_>>();

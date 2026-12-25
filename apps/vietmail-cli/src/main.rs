@@ -28,9 +28,14 @@ fn host_options(data_dir: std::path::PathBuf, background: bool) -> vietmail_host
     vietmail_host::HostOptions::windows(data_dir, background)
 }
 
-/// Only the Windows adapters exist so far; elsewhere secrets would have nowhere safe to go.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn host_options(data_dir: std::path::PathBuf, background: bool) -> vietmail_host::HostOptions {
+    vietmail_host::HostOptions::macos(data_dir, background)
+}
+
+/// Only the Windows and macOS adapters exist so far; elsewhere secrets would have nowhere safe to go.
+#[cfg(not(any(windows, target_os = "macos")))]
 fn host_options(_: std::path::PathBuf, _: bool) -> vietmail_host::HostOptions {
-    let _ = writeln!(std::io::stderr(), "vietmail-cli: only Windows is supported for now");
+    let _ = writeln!(std::io::stderr(), "vietmail-cli: only Windows and macOS are supported for now");
     std::process::exit(cli::EXIT_REFUSED)
 }

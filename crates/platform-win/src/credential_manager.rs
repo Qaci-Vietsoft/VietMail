@@ -8,13 +8,15 @@
 use std::ptr;
 
 use vietmail_core_types::{AccountId, ErrorCode, PlatformService};
-use vietmail_ports::{SecretBytes, SecretKey, SecretKind, SecretStore};
+use vietmail_ports::{SecretBytes, SecretKey, SecretStore};
 use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, GetLastError};
 use windows_sys::Win32::Security::Credentials::{
     CRED_MAX_CREDENTIAL_BLOB_SIZE, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW,
     CredEnumerateW, CredFree, CredReadW, CredWriteW,
 };
 use zeroize::Zeroizing;
+
+use crate::secret_names::kind_name;
 
 fn failure() -> ErrorCode {
     ErrorCode::PlatformFailure { service: PlatformService::CredentialStore }
@@ -23,18 +25,6 @@ fn failure() -> ErrorCode {
 /// NUL-terminated UTF-16.
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-const fn kind_name(kind: SecretKind) -> &'static str {
-    match kind {
-        SecretKind::Password => "password",
-        SecretKind::RefreshToken => "refresh-token",
-        SecretKind::MasterKey => "master-key",
-        SecretKind::OAuthSession => "oauth-session",
-        SecretKind::OAuthSessionKey => "oauth-session-key",
-        SecretKind::AiApiKey => "ai-api-key",
-        SecretKind::GeminiGrant => "gemini-grant",
-    }
 }
 
 /// The Windows Credential Manager vault.
@@ -174,6 +164,8 @@ impl SecretStore for CredentialManager {
 
 #[cfg(test)]
 mod tests {
+    use vietmail_ports::SecretKind;
+
     use super::*;
 
     fn vault() -> CredentialManager {

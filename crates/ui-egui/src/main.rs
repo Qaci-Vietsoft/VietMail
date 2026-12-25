@@ -6,7 +6,8 @@
 //! the background, so the mailbox never waits on the network.
 //!
 //! `vietmail-desktop [--data-dir <dir>] [--renderer glow|wgpu]`; the default data directory is
-//! the V-Launcher's `FECO_APP_DATA_DIR`, else `%LOCALAPPDATA%\VietMail`. It also holds the
+//! the V-Launcher's `FECO_APP_DATA_DIR`, else `%LOCALAPPDATA%\VietMail` (macOS:
+//! `~/Library/Application Support/VietMail`). It also holds the
 //! window preferences (`ui-prefs.json`) and the S/MIME root certificates (`trust-anchors\`).
 //! The renderer can also be set with `VIETMAIL_RENDERER`.
 //!
@@ -203,14 +204,19 @@ fn options(dir: PathBuf) -> HostOptions {
     HostOptions::windows(dir, true)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn options(dir: PathBuf) -> HostOptions {
+    HostOptions::macos(dir, true)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn options(_dir: PathBuf) -> HostOptions {
     unimplemented_platform()
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn unimplemented_platform() -> ! {
-    eprintln!("vietmail-desktop: only Windows is supported for now");
+    eprintln!("vietmail-desktop: only Windows and macOS are supported for now");
     std::process::exit(1)
 }
 

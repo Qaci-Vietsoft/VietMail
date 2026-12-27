@@ -8,13 +8,19 @@ use vietmail_confusables::skeleton;
 use vietmail_core_types::{DisplayBlock, EmailAddress, Inline, PhishingWarning};
 use vietmail_link::{domain_to_ascii, domain_to_unicode, same_site, shown_url_host, url_host};
 
-/// Domains the user already corresponds with (Contacts and recipients found in `Sent`).
+/// Domains, people and senders the user already corresponds with.
 #[derive(Debug, Clone, Default)]
 pub struct KnownCorrespondents {
     /// ASCII (Punycode) form.
     domains: HashSet<String>,
     /// TR39 skeleton of the Unicode form → the known domain (Unicode form, for display).
     skeletons: HashMap<String, String>,
+    /// [`EmailAddress::key`] of everyone the user wrote to.
+    written_to: HashSet<String>,
+    /// [`name_key`] → the addresses of the people the user wrote to under that name.
+    people: HashMap<String, Vec<EmailAddress>>,
+    /// [`name_key`] → the addresses, on a domain of their own, that wrote under that name.
+    senders: HashMap<String, Vec<EmailAddress>>,
 }
 
 impl KnownCorrespondents {
@@ -39,6 +45,45 @@ impl KnownCorrespondents {
         self.domains.insert(ascii);
     }
 
+    /// Learns someone the user wrote to: address, domain and display name.
+    pub fn add_correspondent(&mut self, address: &EmailAddress) {
+        self.add_address(address);
+        self.written_to.insert(address.key());
+        if let Some(key) = address.name.as_deref().map(name_key).filter(|k| k.contains(' ')) {
+            // One word ("Hoa") is shared by too many people to mean anybody.
+            remember(self.people.entry(key).or_default(), address);
+        }
+    }
+
+    /// Learns the display name of a sender of received mail. A public mailbox proves nothing
+    /// about a name, so only senders on another domain count.
+    pub fn add_sender(&mut self, address: &EmailAddress) {
+        if address.domain().is_none_or(|d| is_public_mailbox(&d)) {
+            return;
+        }
+        if let Some(key) = address.name.as_deref().map(name_key).filter(|k| !k.is_empty()) {
+            remember(self.senders.entry(key).or_default(), address);
+        }
+    }
+
+    /// The address `from`'s display name is known from, when `from` is somebody else.
+    fn known_under_name(&self, from: &EmailAddress) -> Option<&EmailAddress> {
+        if self.written_to.contains(&from.key()) {
+            return None;
+        }
+        let key = name_key(from.name.as_deref()?);
+        let domain = from.domain()?;
+        let public = is_public_mailbox(&domain);
+        let elsewhere = |known: &[EmailAddress]| {
+            !known.iter().any(|k| {
+                k.same_mailbox(from) || (!public && k.domain().is_some_and(|d| same_site(&d, &domain)))
+            })
+        };
+        // Companies write from several domains: their name is suspect on a public mailbox only.
+        let senders = self.senders.get(&key).filter(|_| public);
+        [self.people.get(&key), senders].into_iter().flatten().find(|known| elsewhere(known))?.first()
+    }
+
     /// Builds the set from addresses.
     pub fn from_addresses<'a>(addresses: impl IntoIterator<Item = &'a EmailAddress>) -> Self {
         let mut known = Self::new();
@@ -47,6 +92,43 @@ impl KnownCorrespondents {
         }
         known
     }
+}
+
+fn remember(known: &mut Vec<EmailAddress>, address: &EmailAddress) {
+    if !known.iter().any(|k| k.same_mailbox(address)) {
+        known.push(address.clone());
+    }
+}
+
+/// A display name for comparison: case, spacing and look-alike letters do not count.
+fn name_key(name: &str) -> String {
+    skeleton(&name.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+/// Mailbox providers where anybody can open an address under any name.
+fn is_public_mailbox(domain: &str) -> bool {
+    matches!(
+        domain,
+        "gmail.com"
+            | "googlemail.com"
+            | "outlook.com"
+            | "outlook.com.vn"
+            | "hotmail.com"
+            | "live.com"
+            | "msn.com"
+            | "yahoo.com"
+            | "yahoo.com.vn"
+            | "ymail.com"
+            | "icloud.com"
+            | "me.com"
+            | "aol.com"
+            | "gmx.com"
+            | "mail.com"
+            | "proton.me"
+            | "protonmail.com"
+            | "zoho.com"
+            | "yandex.com"
+    )
 }
 
 /// The domains of the user's organisation (an account setting, by default the account's own
@@ -120,8 +202,8 @@ pub fn check_external_sender(from: &EmailAddress, org: &OrganizationDomains) -> 
     Some(PhishingWarning::ExternalSender { sender_domain })
 }
 
-/// Warnings about the sender: a homograph of a known domain, or a display name that carries a
-/// different address than the real one.
+/// Warnings about the sender: a homograph of a known domain, a display name that carries a
+/// different address than the real one, or the name of somebody known at another address.
 #[must_use]
 pub fn check_sender(from: &EmailAddress, known: &KnownCorrespondents) -> Vec<PhishingWarning> {
     let mut out = Vec::new();
@@ -135,6 +217,13 @@ pub fn check_sender(from: &EmailAddress, known: &KnownCorrespondents) -> Vec<Phi
         && !shown.eq_ignore_ascii_case(from.addr.trim())
     {
         out.push(PhishingWarning::DisplayNameAddressMismatch { shown, actual: from.addr.trim().to_owned() });
+    }
+    if let Some(known) = known.known_under_name(from) {
+        out.push(PhishingWarning::KnownNameOtherAddress {
+            name: from.name.as_deref().unwrap_or_default().trim().to_owned(),
+            known: known.addr.trim().to_owned(),
+            actual: from.addr.trim().to_owned(),
+        });
     }
     out
 }
@@ -243,6 +332,50 @@ mod tests {
         );
         let honest = EmailAddress::with_name("ketoan@company.example", "KeToan@company.example");
         assert!(check_sender(&honest, &known()).is_empty());
+    }
+
+    #[test]
+    fn a_company_name_on_a_public_mailbox_is_flagged() {
+        let mut known = KnownCorrespondents::new();
+        known.add_sender(&EmailAddress::with_name("TikTok", "noreply@account.tiktok.com"));
+        known.add_sender(&EmailAddress::with_name("Shop A", "shop.a@gmail.com"));
+        let warnings = |name: &str, addr: &str| check_sender(&EmailAddress::with_name(name, addr), &known);
+        assert_eq!(
+            warnings("TikTok", "someone@gmail.com"),
+            vec![PhishingWarning::KnownNameOtherAddress {
+                name: "TikTok".into(),
+                known: "noreply@account.tiktok.com".into(),
+                actual: "someone@gmail.com".into()
+            }]
+        );
+        // Case, spacing and a Cyrillic "о" do not hide it.
+        assert_eq!(warnings("  TIKT\u{043e}k ", "someone@gmail.com").len(), 1);
+        // The company's own addresses, and another domain of its own.
+        assert!(warnings("TikTok", "noreply@account.tiktok.com").is_empty());
+        assert!(warnings("TikTok", "ads@tiktokglobal.example").is_empty());
+        // A name only known from a public mailbox proves nothing.
+        assert!(warnings("Shop A", "shop.b@gmail.com").is_empty());
+        assert!(warnings("Người lạ", "someone@gmail.com").is_empty());
+    }
+
+    #[test]
+    fn the_name_of_a_person_written_to_is_flagged_at_another_address() {
+        let mut known = KnownCorrespondents::new();
+        known.add_correspondent(&EmailAddress::with_name("Trần Thị Bình", "binh.tran@partner.example"));
+        known.add_correspondent(&EmailAddress::with_name("Lê Minh", "leminh@gmail.com"));
+        known.add_correspondent(&EmailAddress::new("binh.rieng@gmail.com"));
+        known.add_correspondent(&EmailAddress::with_name("Hoa", "hoa@partner.example"));
+        let flagged = |name: &str, addr: &str| {
+            check_sender(&EmailAddress::with_name(name, addr), &known)
+                .iter()
+                .any(|w| matches!(w, PhishingWarning::KnownNameOtherAddress { .. }))
+        };
+        assert!(flagged("Trần Thị Bình", "binh@evil.example"));
+        assert!(flagged("Lê Minh", "leminh.2@gmail.com"), "same public provider, another person");
+        assert!(!flagged("Trần Thị Bình", "BINH.TRAN@partner.example"));
+        assert!(!flagged("Trần Thị Bình", "binh@mail.partner.example"), "the same organisation");
+        assert!(!flagged("Trần Thị Bình", "binh.rieng@gmail.com"), "an address the user wrote to");
+        assert!(!flagged("Hoa", "hoa@other.example"), "one word is not a person");
     }
 
     #[test]

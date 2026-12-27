@@ -353,6 +353,28 @@ async fn sender_outside_the_organisation_carries_an_external_warning() {
     );
 }
 
+/// The name of a sender already in the inbox, on somebody's public mailbox.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_known_sender_name_from_a_public_mailbox_carries_a_warning() {
+    let h = Harness::new();
+    let me = "an@gmail.com";
+    let server = FakeServer::new(Flavor::Gmail, me);
+    let a = h.add(me, Flavor::Gmail.provider(), &server).await;
+    let inbox = inbox_name(Flavor::Gmail);
+    server.deliver(raw("TikTok <noreply@account.tiktok.com>", "Real", "", "<p>Hi</p>"), &[inbox], at(T0 - HOUR_MS));
+    server.deliver(raw("TikTok <someone@gmail.com>", "Fake", "", "<p>Hi</p>"), &[inbox], at(T0));
+    h.sync(a).await;
+    assert!(read(&h, a, inbox_message(&h, a, "Real")).await.warnings.is_empty());
+    assert_eq!(
+        read(&h, a, inbox_message(&h, a, "Fake")).await.warnings,
+        vec![PhishingWarning::KnownNameOtherAddress {
+            name: "TikTok".into(),
+            known: "noreply@account.tiktok.com".into(),
+            actual: "someone@gmail.com".into(),
+        }]
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn personal_gmail_skips_only_the_implicit_external_label() {
     let h = Harness::new();

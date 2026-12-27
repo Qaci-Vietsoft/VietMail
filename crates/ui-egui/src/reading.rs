@@ -1134,7 +1134,12 @@ pub fn link_risk(href: &str, view: Option<&MessageView>, in_junk: bool) -> Optio
         }
     }
     let disguised = warnings.iter().any(|w| {
-        matches!(w, PhishingWarning::HomographDomain { .. } | PhishingWarning::DisplayNameAddressMismatch { .. })
+        matches!(
+            w,
+            PhishingWarning::HomographDomain { .. }
+                | PhishingWarning::DisplayNameAddressMismatch { .. }
+                | PhishingWarning::KnownNameOtherAddress { .. }
+        )
     });
     let odd_host = host.is_empty()
         || host.starts_with('[')

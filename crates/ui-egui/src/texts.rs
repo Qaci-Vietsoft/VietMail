@@ -490,6 +490,9 @@ pub fn phishing(w: &PhishingWarning) -> String {
 pub fn auth(w: &AuthWarning) -> String {
     match w {
         AuthWarning::DmarcFail => "Không xác minh được người gửi (DMARC).".into(),
+        PhishingWarning::KnownNameOtherAddress { name, known, actual } => {
+            format!("Có thể giả mạo \"{name}\": bạn biết tên này từ \"{known}\", còn thư này gửi từ \"{actual}\".")
+        }
         AuthWarning::SpfFail => "Không xác minh được người gửi (SPF).".into(),
         other => code(other),
     }

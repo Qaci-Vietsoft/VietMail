@@ -26,7 +26,7 @@
 //!   the app calls `want_remote`, which it does only on the owner's say-so.
 //! - Words shown to the owner are Vietnamese (VietMail's interface language), with no `tl!`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui;
@@ -457,6 +457,8 @@ pub struct Pictures {
     /// VietMail: the pictures on the web the app was asked to get (on the owner's say-so), in the
     /// order asked, not yet handed in nor taken. At most [`REMOTE_PICTURES`].
     wanted: Vec<Arc<str>>,
+    /// VietMail: the pictures taken to be got and not yet handed in: not noted as wanted again.
+    on_the_way: HashSet<Arc<str>>,
 }
 
 impl Pictures {
@@ -535,12 +537,13 @@ impl Pictures {
     /// VietMail: note that the picture at `url` is wanted from the web. Call only on the owner's
     /// say-so (they allowed pictures for this message or sender): nothing here fetches it; the app
     /// reads the list ([`Pictures::wanted_remote`], [`Pictures::take_wanted_remote`]) and hands in
-    /// what came. An address that is not `http(s)`, one already had or noted, and one past
-    /// [`REMOTE_PICTURES`] noted, is not noted. Whether it was.
+    /// what came. An address that is not `http(s)`, one already had, noted or on its way, and one
+    /// past [`REMOTE_PICTURES`] noted, is not noted. Whether it was.
     pub fn want_remote(&mut self, url: &str) -> bool {
         let url = url.trim();
         if !is_remote(url)
             || self.remote.contains_key(url)
+            || self.on_the_way.contains(url)
             || self.wanted.len() >= REMOTE_PICTURES
             || self.wanted.iter().any(|w| w.as_ref() == url)
         {
@@ -555,9 +558,13 @@ impl Pictures {
         &self.wanted
     }
 
-    /// VietMail: take the pictures noted as wanted (the app is going to get them).
+    /// VietMail: take the pictures noted as wanted. The app is going to get them, and hands in
+    /// each ([`Pictures::remote_arrived`], [`Pictures::remote_failed`]): until then it is on its
+    /// way and is not wanted again.
     pub fn take_wanted_remote(&mut self) -> Vec<Arc<str>> {
-        std::mem::take(&mut self.wanted)
+        let taken = std::mem::take(&mut self.wanted);
+        self.on_the_way.extend(taken.iter().cloned());
+        taken
     }
 
     /// VietMail: hand in the bytes that came for the picture at `url` (the app got them on the
@@ -566,6 +573,7 @@ impl Pictures {
     pub fn remote_arrived(&mut self, url: &str, bytes: Vec<u8>, frame: u64) {
         let url = url.trim();
         self.wanted.retain(|w| w.as_ref() != url);
+        self.on_the_way.remove(url);
         let state = if seems_a_picture(&bytes) {
             Remote::Ready(Arc::new(bytes))
         } else {
@@ -579,6 +587,7 @@ impl Pictures {
     pub fn remote_failed(&mut self, url: &str, why: &str, frame: u64) {
         let url = url.trim();
         self.wanted.retain(|w| w.as_ref() != url);
+        self.on_the_way.remove(url);
         self.set_remote(Arc::from(url), Remote::Failed(reason(why)), frame);
     }
 

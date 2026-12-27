@@ -373,6 +373,24 @@ fn pictures_on_the_web_are_only_noted_and_handed_in() {
 }
 
 #[test]
+fn a_picture_on_its_way_is_not_wanted_again_until_it_is_handed_in() {
+    let mut pictures = Pictures::default();
+    let (came, failed) = ("https://example.org/came.png", "https://example.org/failed.png");
+    assert!(pictures.want_remote(came) && pictures.want_remote(failed));
+    assert_eq!(pictures.take_wanted_remote().len(), 2);
+    // Every frame drawn while the two are downloading asks for them again.
+    for _ in 0..3 {
+        assert!(!pictures.want_remote(came) && !pictures.want_remote(failed));
+        assert!(pictures.take_wanted_remote().is_empty());
+    }
+    pictures.remote_arrived(came, png(8, 8), 1);
+    pictures.remote_failed(failed, "404", 1);
+    assert!(!pictures.want_remote(came) && !pictures.want_remote(failed), "handed in");
+    assert!(pictures.forget_failure(failed));
+    assert!(pictures.want_remote(failed), "no longer on its way: it may be got again");
+}
+
+#[test]
 fn what_is_wanted_from_the_web_is_capped() {
     let mut pictures = Pictures::default();
     for i in 0..REMOTE_PICTURES + 20 {

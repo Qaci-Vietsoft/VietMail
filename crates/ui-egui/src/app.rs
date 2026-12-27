@@ -171,9 +171,16 @@ pub enum Tag {
     OpenVietCalendar,
     /// Answers for the settings window.
     Settings,
-    /// A settings change: the note to show when it worked.
+    /// A settings change: the note to show when it worked, and whether open messages are shown
+    /// by it (the security policy).
     SettingsSaved {
         note: String,
+        reread_open: bool,
+    },
+    /// "Luôn hiện" / "Không bao giờ hiện ảnh từ người gửi này" saved: it holds for every message
+    /// of the sender.
+    SenderImagesSaved {
+        toast: String,
     },
     /// "Ngắt kết nối hoặc gỡ tài khoản" of `account` (`address`) done; `purge`: its data on this
     /// machine deleted too. Carried here, not read back from the window, which may have moved on.
@@ -1258,6 +1265,16 @@ impl DesktopApp {
         self.bridge.run(tag, |host| async move { host.engine().execute(c).await.map(Done::Command) });
     }
 
+    /// Reads the open messages again after a setting they are shown by changed; until the answers
+    /// come they stay as they are. What was kept of other messages is dropped.
+    fn reread_open(&mut self) {
+        self.views.retain(|id, _| self.open.contains(id));
+        let Some(account) = self.account else { return };
+        for id in &self.open {
+            self.command(Tag::Read(*id), Command::ReadMessage { account, message: *id });
+        }
+    }
+
     fn changed(&self, toast: &str, reread: Option<MessageId>, c: Command) {
         self.command(Tag::Changed { toast: toast.to_owned(), reread }, c);
     }
@@ -2310,7 +2327,12 @@ impl DesktopApp {
                     st.set_policy(&policy);
                 }
             }
-            (Tag::SettingsSaved { note }, done) => {
+            (Tag::SenderImagesSaved { toast }, _) => {
+                self.toast(toast, false);
+                self.reread_open();
+                self.dirty = true;
+            }
+            (Tag::SettingsSaved { note, reread_open }, done) => {
                 let note = match done {
                     Done::Command(CommandResult::RulesSaved { on_server }) => {
                         if on_server {
@@ -2338,6 +2360,9 @@ impl DesktopApp {
                 if let Some(st) = &mut self.settings {
                     st.busy = false;
                     st.note = Some((note, false));
+                }
+                if reread_open {
+                    self.reread_open();
                 }
                 self.dirty = true;
             }
@@ -3239,10 +3264,10 @@ impl DesktopApp {
             ReadIntent::Unsubscribe => {
                 self.changed("Đã gửi yêu cầu hủy đăng ký.", None, Command::Unsubscribe { account, message })
             }
-            ReadIntent::OpenLink { href } => {
+            ReadIntent::OpenLink { href, names } => {
                 let view = self.views.get(&message).and_then(|v| v.as_ref().ok());
                 let in_junk = summary.as_ref().is_some_and(|s| s.junk) || self.in_junk(message);
-                match reading::link_risk(&href, view, in_junk) {
+                match reading::link_risk(&href, names, view, in_junk) {
                     Some(risk) => self.pending_link = Some((href, risk)),
                     None => {
                         if let Err(e) = open_url(&href) {
@@ -3380,7 +3405,10 @@ impl DesktopApp {
                             "Đã ghi nhớ. Ảnh chỉ tự hiện khi máy chủ thư xác thực được người gửi này (DKIM/DMARC)."
                         }
                     };
-                    self.changed(toast, Some(message), Command::AllowRemoteImages { account, sender, allow });
+                    self.command(
+                        Tag::SenderImagesSaved { toast: toast.to_owned() },
+                        Command::AllowRemoteImages { account, sender, allow },
+                    );
                 }
             }
         }
@@ -3778,7 +3806,7 @@ impl DesktopApp {
         }
         let Some(st) = &mut self.settings else { return };
         let account = st.account;
-        let saved = |note: &str| Tag::SettingsSaved { note: note.to_owned() };
+        let saved = |note: &str| Tag::SettingsSaved { note: note.to_owned(), reread_open: false };
         st.busy = true;
         match intent {
             SettingsIntent::SaveRules(rules) => self.command(saved(""), Command::SaveRules { account, rules }),
@@ -3797,7 +3825,8 @@ impl DesktopApp {
                 self.command(saved(""), Command::SetSignatures { account, signatures })
             }
             SettingsIntent::SavePolicy(policy) => {
-                self.command(saved("Đã lưu chính sách bảo mật."), Command::SetSecurityPolicy { account, policy });
+                let tag = Tag::SettingsSaved { note: "Đã lưu chính sách bảo mật.".to_owned(), reread_open: true };
+                self.command(tag, Command::SetSecurityPolicy { account, policy });
             }
             SettingsIntent::ImportPkcs12 { password } => {
                 let picked = rfd::FileDialog::new()
@@ -7226,6 +7255,51 @@ mod tests {
             self.until(|app| app.hits.as_ref().is_some_and(|h| h.iter().any(|m| m.id == target.id)));
             target
         }
+    }
+
+    /// Every message of an open conversation follows a new "Ảnh từ xa" choice, for all mail or
+    /// for its sender, at once; what was kept of messages not open is read again when opened.
+    #[test]
+    fn open_messages_follow_a_changed_remote_image_choice() {
+        use vietmail_engine::RemoteImagesStatus::{Ask, SenderBlocked, Shown};
+        use vietmail_engine::{RemoteImagesMode, SecurityPolicy};
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let account = rig.account;
+        rig.until(|app| app.mailbox.is_some());
+        let mailbox = rig.app.mailbox.unwrap();
+        let page = Page { offset: 0, limit: 50 };
+        let QueryResult::Messages { messages } =
+            rig.runtime.block_on(rig.host.engine().query(Query::Messages { account, mailbox, page })).unwrap()
+        else {
+            panic!()
+        };
+        for m in &messages {
+            rig.app.records.insert(m.id, m.clone());
+        }
+        let ids: Vec<MessageId> = messages
+            .iter()
+            .filter(|m| m.from.first().is_some_and(|f| f.addr == "binh.tran@vietsoft.vn"))
+            .map(|m| m.id)
+            .collect();
+        assert!(ids.len() >= 2, "the sample has several messages of one sender");
+        let status = |app: &DesktopApp, id: &MessageId| {
+            app.views.get(id).and_then(|v| v.as_ref().ok()).map(|v| v.remote_images.status)
+        };
+        rig.app.read(account, ids.clone());
+        rig.until(|app| ids.iter().all(|id| status(app, id).is_some()));
+        let elsewhere = MessageId::new();
+        rig.app.views.insert(elsewhere, Err(String::new()));
+
+        for (remote_images, expected) in [(RemoteImagesMode::Ask, Ask), (RemoteImagesMode::Always, Shown)] {
+            rig.app.settings = Some(Settings::new(account, "an.nguyen@vietsoft.vn".into()));
+            rig.app.on_settings_intent(SettingsIntent::SavePolicy(SecurityPolicy { remote_images, ..Default::default() }));
+            rig.until(|app| ids.iter().all(|id| status(app, id) == Some(expected)));
+        }
+        assert!(!rig.app.views.contains_key(&elsewhere));
+
+        rig.app.on_read_intent(ids[0], ReadIntent::SenderImages { allow: false });
+        rig.until(|app| ids.iter().all(|id| status(app, id) == Some(SenderBlocked)));
     }
 
     /// Engine jobs run side by side, so the answer to a search asked before a flag changed can

@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, Color32, Rect, Sense, Stroke, Ui, pos2, vec2};
 use mailcraft_html::{Block, BlockKind, Env, Marker};
+use vietmail_core_types::PhishingWarning;
 
 use super::colors::Paper;
 use super::images::{self, Parts, Picture, Pictures, Remote};
@@ -36,7 +37,8 @@ use super::theme::{Tokens, paint_clipped, regular};
 /// About how many characters of text are laid out in one frame.
 pub const FRAME_BUDGET: usize = 60_000;
 
-/// How many messages' layouts are kept for the reading pane.
+/// How many messages' layouts are kept for the reading pane. VietMail: a conversation shows all
+/// its messages at once, so those on screen are kept however many they are.
 const KEPT: usize = 4;
 
 /// How many other looks of a message's blocks are kept besides the one in use.
@@ -64,22 +66,26 @@ pub struct Body {
     /// comes to nothing here (only scripts, only pictures that can't be shown) shows this instead,
     /// as MailCraft falls back to a message's text part.
     pub fallback: Option<Arc<str>>,
+    /// VietMail: the pictures written into the HTML (`data:`) are placeholders too, those behind
+    /// boxes left out: for a message in Junk.
+    pub hide_pictures: bool,
 }
 
 impl Body {
     /// An HTML body, with the message's text part to fall back to.
     pub fn html(html: impl Into<Arc<str>>, fallback: Option<Arc<str>>) -> Body {
-        Body { html: true, text: html.into(), fallback }
+        Body { html: true, text: html.into(), fallback, hide_pictures: false }
     }
 
     /// A plain-text body.
     pub fn plain(text: impl Into<Arc<str>>) -> Body {
-        Body { html: false, text: text.into(), fallback: None }
+        Body { html: false, text: text.into(), fallback: None, hide_pictures: false }
     }
 
     fn same(&self, other: &Body) -> bool {
         let same_text = |a: &Arc<str>, b: &Arc<str>| Arc::ptr_eq(a, b) || a == b;
         self.html == other.html
+            && self.hide_pictures == other.hide_pictures
             && same_text(&self.text, &other.text)
             && match (&self.fallback, &other.fallback) {
                 (None, None) => true,
@@ -95,6 +101,8 @@ pub struct Shown {
     /// A link the owner clicked in this frame: a web or mail address that is safe to hand on. Not
     /// opened here: the caller checks it first.
     pub clicked_link: Option<Arc<str>>,
+    /// The domain the clicked link's own text names, when the link goes to another site.
+    pub clicked_link_names: Option<String>,
     /// The link the pointer is over, if any.
     pub hovered_link: Option<Arc<str>>,
     /// Placeholders laid out so far for pictures that are not part of the message.
@@ -132,6 +140,9 @@ pub struct Doc {
     pub sender_dark: bool,
     /// What is shown is the message's text: it has no HTML, or its HTML came to nothing here.
     pub from_text: bool,
+    /// VietMail: the links whose text, as it is shown here, names another site than the one they
+    /// go to: the address, and the domain the text names.
+    pub disguised_links: Vec<(Arc<str>, String)>,
 }
 
 impl Doc {
@@ -149,7 +160,10 @@ impl Doc {
         }
         let lists: Arc<[String]> = mailcraft_html::media_lists(&body.text).into();
         let responsive = !lists.is_empty();
-        let read = mailcraft_html::parse_in(&body.text, &env);
+        let mut read = mailcraft_html::parse_in(&body.text, &env);
+        if body.hide_pictures {
+            drop_written_in_pictures(&mut read.blocks);
+        }
         let fallback = body.fallback.as_deref().unwrap_or("");
         // HTML that came to nothing falls back to the text: decided as for everyone who reads the
         // message (`mailcraft_html::shows_html`).
@@ -185,10 +199,59 @@ impl Doc {
                 doc.remote_left_out += 1;
             }
         }
+        find_disguised_links(&blocks, &mut doc.disguised_links);
         let (blocks, cuts) = in_pieces(blocks);
         doc.blocks = blocks;
         doc.cuts = cuts.into();
         doc
+    }
+}
+
+/// The links in `blocks` whose shown text names another site than the one they go to. Judged by what is shown here, not by the engine's own reading of the message,
+/// which keeps text this reader hides. Spans that follow one another with one address are one link.
+fn find_disguised_links(blocks: &[Block], found: &mut Vec<(Arc<str>, String)>) {
+    let mut check = |text: &str, url: &Arc<str>| {
+        if let Some(PhishingWarning::LinkDomainMismatch { shown_domain, .. }) = vietmail_model::check_link(text, url)
+            && !found.iter().any(|(u, _)| u == url)
+        {
+            found.push((Arc::clone(url), shown_domain));
+        }
+    };
+    let mut tables = Vec::new();
+    for block in blocks {
+        match &block.kind {
+            BlockKind::Table(table) => tables.push(table),
+            // Its spans are a description, not text that is read as a link.
+            BlockKind::Image { .. } => {}
+            _ => {
+                for link in block.spans.chunk_by(|a, b| a.link == b.link) {
+                    if let Some(url) = link.first().and_then(|s| s.link.as_ref()) {
+                        check(&link.iter().map(|s| s.text.as_str()).collect::<String>(), url);
+                    }
+                }
+            }
+        }
+    }
+    for cell in tables.iter().flat_map(|t| &t.rows).flat_map(|r| &r.cells) {
+        find_disguised_links(&cell.blocks, found);
+    }
+}
+
+/// Take the bytes of the pictures written into the message (`data:`) out of `blocks`: they are
+/// laid out as placeholders then, and nothing is painted behind boxes.
+fn drop_written_in_pictures(blocks: &mut [Block]) {
+    for block in blocks {
+        match &mut block.kind {
+            BlockKind::Image { data, .. } => *data = None,
+            BlockKind::Table(table) => {
+                table.bg_picture = None;
+                for cell in table.rows.iter_mut().flat_map(|r| &mut r.cells) {
+                    cell.bg_picture = None;
+                    drop_written_in_pictures(&mut cell.blocks);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -334,7 +397,9 @@ impl Store {
                 if let Some(at) = found {
                     self.entries.swap_remove(at);
                 }
-                // A message not kept yet: the one least lately shown makes room for it.
+                // A message not kept yet: those least lately shown make room for it. (VietMail: never
+                // one shown in this frame or the last: a long conversation would lay out every
+                // message again in every frame.)
                 let mut messages: Vec<(u64, u64)> = Vec::new();
                 for e in &self.entries {
                     match messages.iter_mut().find(|(m, _)| *m == e.message) {
@@ -342,11 +407,12 @@ impl Store {
                         None => messages.push((e.message, e.used)),
                     }
                 }
-                if !messages.iter().any(|(m, _)| *m == message)
-                    && messages.len() >= KEPT
-                    && let Some((oldest, _)) = messages.iter().min_by_key(|(_, used)| *used).copied()
-                {
-                    self.entries.retain(|e| e.message != oldest);
+                if !messages.iter().any(|(m, _)| *m == message) {
+                    messages.sort_unstable_by_key(|(_, used)| *used);
+                    let over = (messages.len() + 1).saturating_sub(KEPT);
+                    for (oldest, _) in messages.iter().take(over).filter(|(_, used)| used.saturating_add(1) < frame) {
+                        self.entries.retain(|e| e.message != *oldest);
+                    }
                 }
                 #[cfg(test)]
                 {
@@ -477,6 +543,7 @@ pub fn show(ui: &mut Ui, key: u64, bodies: &[Body], parts: &Parts, remote_allowe
             store.made += made_here;
         }
         shown.clicked_link = shown.clicked_link.or(out.clicked_link);
+        shown.clicked_link_names = shown.clicked_link_names.or(out.clicked_link_names);
         shown.hovered_link = shown.hovered_link.or(out.hovered_link);
         shown.placeholders_remote += out.stats.remote;
         shown.remote_pictures += out.remote_pictures;
@@ -561,6 +628,10 @@ fn show_entry(
     }
     drop(pictures);
     let painted = paint(ui, &entry.laid, t, remote_allowed, &entry.doc.remote, egui::Id::unique(("vietmail-look-body", id)));
+    out.clicked_link_names = painted
+        .clicked
+        .as_ref()
+        .and_then(|url| entry.doc.disguised_links.iter().find(|(u, _)| u == url).map(|(_, names)| names.clone()));
     out.clicked_link = painted.clicked;
     out.hovered_link = painted.hovered;
     out.stats = entry.laid.stats;

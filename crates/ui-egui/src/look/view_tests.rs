@@ -107,6 +107,73 @@ fn a_body_is_parsed_once_and_again_when_it_changes() {
 }
 
 #[test]
+fn a_long_conversation_is_parsed_once_and_let_go_of_afterwards() {
+    let ctx = context();
+    let parts = Parts::default();
+    let bodies = [Body::html("<p>A message of the conversation</p>", None)];
+    for _ in 0..4 {
+        ctx.run_ui(input(Vec::new()), |ui| {
+            for key in 0..12 {
+                show(ui, key, &bodies, &parts, false);
+            }
+        })
+        .textures_delta
+        .clear();
+    }
+    assert_eq!((view::docs_made(&ctx), view::kept_count(&ctx)), (12, 12));
+    // Another conversation: what is no longer on screen makes room.
+    for key in 100..103 {
+        frame(&ctx, key, &bodies, &parts, false, Vec::new());
+    }
+    assert!(view::kept_count(&ctx) <= 4, "{}", view::kept_count(&ctx));
+}
+
+/// The links of `html` whose shown text names another site: address and the domain named.
+fn disguised(html: &str) -> Vec<(String, String)> {
+    let doc = view::Doc::of(&Body::html(html, None), &Parts::default());
+    doc.disguised_links.iter().map(|(url, names)| (url.to_string(), names.clone())).collect()
+}
+
+#[test]
+fn a_link_is_judged_by_the_text_that_is_shown() {
+    let evil = [("https://evil.example/".to_string(), "paypal.com".to_string())];
+    // Hidden text beside the address does not excuse it, nor does an address in several styles
+    // or inside a table.
+    for html in [
+        "<a href='https://evil.example/'><span style='display:none'>x </span>https://paypal.com</a>",
+        "<a href='https://evil.example/'>https://<b>pay</b><i>pal</i>.com</a>",
+        "<table><tr><td><table><tr><td><a href='https://evil.example/'>paypal.com/login</a></td></tr></table></td></tr></table>",
+    ] {
+        assert_eq!(disguised(html), evil, "{html}");
+    }
+    // Ordinary words, an address of the same site, and a logo's description are no disguise.
+    for html in [
+        "<a href='https://evil.example/'>Xem hoá đơn</a> https://paypal.com",
+        "<a href='https://www.paypal.com/vn'>paypal.com</a>",
+        "<a href='https://a.example/'>Trang A</a><a href='https://b.example/'>b.example</a>",
+        "<a href='https://track.example/'><img src='https://shop.example/logo.png' width='200' height='40' alt='shop.example'></a>",
+    ] {
+        assert_eq!(disguised(html), [], "{html}");
+    }
+}
+
+#[test]
+fn a_click_on_a_disguised_link_says_what_its_text_names() {
+    let ctx = context();
+    let parts = Parts::default();
+    let bodies = [Body::html("<p><a href='https://evil.example/'><span style='display:none'>x </span>https://paypal.com</a></p>", None)];
+    let (_, origin) = frame(&ctx, 12, &bodies, &parts, false, Vec::new());
+    let at = origin + egui::vec2(12.0, 8.0);
+    let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    frame(&ctx, 12, &bodies, &parts, false, vec![egui::Event::PointerMoved(at)]);
+    let (down, _) = frame(&ctx, 12, &bodies, &parts, false, vec![press(true)]);
+    let (up, _) = frame(&ctx, 12, &bodies, &parts, false, vec![press(false)]);
+    let clicked = if down.clicked_link.is_some() { down } else { up };
+    assert_eq!(clicked.clicked_link.as_deref(), Some("https://evil.example/"));
+    assert_eq!(clicked.clicked_link_names.as_deref(), Some("paypal.com"));
+}
+
+#[test]
 fn several_bodies_are_laid_out_one_under_another_each_parsed_alone() {
     let ctx = context();
     let parts = Parts::default();

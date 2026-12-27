@@ -43,8 +43,9 @@ use super::fonts::{Chooser, Pick};
 use super::images::{self, Parts, Pictures};
 use super::theme::{Tokens, mono, regular, semibold};
 
-/// The size of text that asks for none, in points.
-pub const BASE_SIZE: f32 = 13.0;
+/// The size of text that asks for none, in points: what the parser measures relative sizes
+/// (`120%`, `1.2em`) against.
+pub const BASE_SIZE: f32 = mailcraft_html::BASE_FONT_PX;
 /// Line height, as a multiple of the font size.
 const LINE: f32 = 1.45;
 /// The gap above an ordinary paragraph, and what each further blank line adds.
@@ -691,11 +692,11 @@ fn place(cx: &mut Cx<'_>, flow: &mut Flow, blocks: &[Block], index: usize, depth
 /// The size and line height of a kind of block's text.
 fn type_scale(kind: &BlockKind) -> (f32, f32) {
     match kind {
-        BlockKind::Heading(1) => (20.0, 1.3),
-        BlockKind::Heading(2) => (17.0, 1.3),
-        BlockKind::Heading(3) => (15.0, 1.35),
-        BlockKind::Heading(_) => (13.5, 1.4),
-        BlockKind::Preformatted => (12.0, 1.4),
+        BlockKind::Heading(1) => (23.0, 1.3),
+        BlockKind::Heading(2) => (19.5, 1.3),
+        BlockKind::Heading(3) => (17.5, 1.35),
+        BlockKind::Heading(_) => (15.5, 1.4),
+        BlockKind::Preformatted => (14.0, 1.4),
         _ => (BASE_SIZE, LINE),
     }
 }

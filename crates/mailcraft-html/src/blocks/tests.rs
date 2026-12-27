@@ -755,7 +755,7 @@ fn colours_sizes_and_alignment_are_inherited() {
     assert_eq!(dump("<u style='text-decoration:none'>a</u><s>b<span style='text-decoration:none'>c</span></s>"), ["p|a[S:b]c"]);
     assert_eq!(
         dump("<small>a</small><big>b</big><mark>c</mark>x<span style='background-color:yellow'>d</span>"),
-        ["p|[^11:a][^16:b][@ffff00:c]x[@ffff00:d]"]
+        ["p|[^13:a][^18:b][@ffff00:c]x[@ffff00:d]"]
     );
     // Sizes are clamped to what can be read.
     assert_eq!(

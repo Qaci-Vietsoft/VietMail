@@ -72,8 +72,9 @@ pub(crate) const MAX_DECLARATIONS: usize = 64;
 const MAX_VALUE: usize = 1024;
 
 /// The size text has when a message doesn't say, in CSS pixels: what a relative size (`120%`,
-/// `<small>`) is measured against.
-pub(crate) const BASE_FONT_PX: f32 = 13.0;
+/// `<small>`) is measured against. (VietMail change: 15, the size its reading pane shows; MailCraft
+/// has 13.)
+pub const BASE_FONT_PX: f32 = 15.0;
 
 /// The largest font size a message can ask for in the reading pane, in CSS pixels.
 pub const MAX_FONT_PX: u8 = 48;
@@ -1472,7 +1473,7 @@ mod tests {
         assert_eq!(size("font-size:12pt", None), Some(16));
         assert_eq!(size("font-size:small", None), Some(13));
         assert_eq!(size("font-size:150%", Some(20)), Some(30));
-        assert_eq!(size("font-size:1.5em", None), Some(20));
+        assert_eq!(size("font-size:1.5em", None), Some(23));
         assert_eq!(size("font-size:smaller", Some(20)), Some(17));
         // Clamped to what can be read.
         assert_eq!(size("font-size:500px", None), Some(MAX_FONT_PX));
@@ -1609,7 +1610,7 @@ mod tests {
         assert_eq!(padding("padding:1px 2px 3px 4px"), [Some(1), Some(2), Some(3), Some(4)]);
         assert_eq!(padding("padding:0"), [Some(0); 4]);
         // Units: points, em (of the base size) and a share of a 600 pixel page.
-        assert_eq!(padding("padding:6pt 1em 0.5em 5%"), [Some(8), Some(13), Some(7), Some(30)]);
+        assert_eq!(padding("padding:6pt 1em 0.5em 5%"), [Some(8), Some(15), Some(8), Some(30)]);
         // A side on its own, after the shorthand.
         assert_eq!(padding("padding:10px;padding-left:20px;padding-top:0"), [Some(0), Some(10), Some(10), Some(20)]);
         assert_eq!(padding("padding-bottom:12px"), [None, None, Some(12), None]);
@@ -1654,7 +1655,7 @@ mod tests {
         assert_eq!(margin("margin-top:8px;margin-left:12px"), [Some(8), None, None, Some(12)]);
         assert_eq!(margin("margin:-30px"), [Some(0); 4]);
         assert_eq!(margin("margin:500px"), [Some(MAX_BOX_PX); 4]);
-        assert_eq!(margin("margin:2em"), [Some(26); 4]);
+        assert_eq!(margin("margin:2em"), [Some(30); 4]);
         assert_eq!(margin("margin:calc(1px) 3px"), [None; 4]);
         assert_eq!(margin("margin:1px 2px 3px 4px 5px"), [None; 4]);
         let css = Css::parse("margin:4px 8px 12px 16px");
@@ -1742,7 +1743,7 @@ mod tests {
         assert_eq!(radius("border-radius:999px"), MAX_RADIUS_PX);
         assert_eq!(radius("border-radius:50%"), MAX_RADIUS_PX);
         assert_eq!(radius("border-radius:10%"), 5);
-        assert_eq!(radius("border-radius:0.5em"), 7);
+        assert_eq!(radius("border-radius:0.5em"), 8);
         assert_eq!(radius("border-radius:6pt"), 8);
         assert_eq!(radius("border-radius:-3px"), 0);
         assert_eq!(radius("border-radius:calc(4px)"), 0);

@@ -18,9 +18,10 @@
 //! per part, each parsed alone and laid out under the one before); `cid:` pictures come from
 //! [`Parts`]. Nothing here opens a link or fetches a picture: [`show`] returns the link clicked
 //! (the caller checks it before opening it) and, when the owner allowed pictures, notes the ones
-//! on screen as wanted ([`Pictures::want_remote`]); the caller gets them. Selection and copy, find
-//! in the message, zoom, the light page, the link-mismatch frames and the right-click menu of
-//! MailCraft are left out (see the module notes of `look`).
+//! on screen as wanted ([`Pictures::want_remote`]); the caller gets them. Text is
+//! selected and copied by [`select`] and links take the keyboard by [`links`], not by MailCraft's
+//! modules; find in the message, zoom, the light page and the link-mismatch frames are left out
+//! (see the module notes of `look`).
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -33,6 +34,7 @@ use super::colors::Paper;
 use super::images::{self, Parts, Picture, Pictures, Remote};
 use super::layout::{Glue, ItemKind, Laid, PIECE_CHARS, PlaceholderItem, Stats, TextItem, TextLink, cut};
 use super::theme::{Tokens, paint_clipped, regular};
+use super::{links, select};
 
 /// About how many characters of text are laid out in one frame.
 pub const FRAME_BUDGET: usize = 60_000;
@@ -522,6 +524,8 @@ pub fn show(ui: &mut Ui, key: u64, bodies: &[Body], parts: &Parts, remote_allowe
     let frame = images::frame(&ctx);
     let store = Store::of(&ctx);
     let mut store = store.lock().unwrap_or_else(|e| e.into_inner());
+    // It was not on screen in the last frame.
+    let opened = !store.entries.iter().any(|e| e.message == key && e.used.saturating_add(1) >= frame);
     // A body the message no longer has is let go of.
     store.entries.retain(|e| e.message != key || e.index < bodies.len());
     let mut shown = Shown { done: true, ..Shown::default() };
@@ -537,7 +541,7 @@ pub fn show(ui: &mut Ui, key: u64, bodies: &[Body], parts: &Parts, remote_allowe
         let _ = made;
         #[cfg(test)]
         let made_here = made;
-        let out = show_entry(ui, entry, parts, &t, width, remote_allowed, (key, index), bodies.len() == 1);
+        let out = show_entry(ui, entry, parts, &t, width, remote_allowed, opened, (key, index), bodies.len() == 1);
         #[cfg(test)]
         {
             store.made += made_here;
@@ -570,6 +574,7 @@ fn show_entry(
     t: &Tokens,
     width: f32,
     remote_allowed: bool,
+    opened: bool,
     id: (u64, usize),
     alone: bool,
 ) -> Shown {
@@ -590,13 +595,22 @@ fn show_entry(
     let pictures = Pictures::of(&ctx);
     let mut pictures = pictures.lock().unwrap_or_else(|e| e.into_inner());
     let showing = remote_allowed && !entry.doc.remote.is_empty();
+    let frame = images::frame(&ctx);
+    // What could not be had is asked for once more each time the message is opened, or its
+    // pictures are: the network may have been down.
+    if showing && (opened || entry.key.is_some_and(|key| key.remote.is_none())) {
+        for url in &entry.doc.remote {
+            pictures.forget_failure(url);
+        }
+    }
     let key = Key {
         width: width as u32,
         dark: t.dark,
         high_contrast: t.high_contrast,
         scale: ctx.pixels_per_point().to_bits(),
         line: ctx.fonts_mut(|f| f.row_height(&regular(super::layout::BASE_SIZE))).to_bits(),
-        remote: showing.then(|| entry.doc.remote.iter().filter(|url| matches!(pictures.remote_peek(url), Some(Remote::Ready(_)))).count()),
+        // (Asked about, not peeked at: those of a message on screen are not let go of for others.)
+        remote: showing.then(|| entry.doc.remote.iter().filter(|url| matches!(pictures.remote(url, frame), Some(Remote::Ready(_)))).count()),
         drawings: pictures.reads(),
     };
     let fresh = || Laid::new(width).showing_remote(showing).sender_dark(entry.doc.sender_dark).cut(entry.doc.cuts.clone());
@@ -652,7 +666,7 @@ struct Hover {
 pub struct Painted {
     /// Where the layout's top left is.
     pub origin: egui::Pos2,
-    /// The link clicked in this frame.
+    /// The link clicked in this frame, or followed with the keyboard.
     pub clicked: Option<Arc<str>>,
     /// The link the pointer is over.
     pub hovered: Option<Arc<str>>,
@@ -660,20 +674,33 @@ pub struct Painted {
 
 /// Paint what is in view of a layout and follow the pointer over its links. `remote_allowed`:
 /// the owner allowed the pictures on the web of this message, so the placeholders on screen of
-/// those it may ask for (`offered`) are noted as wanted. (VietMail: MailCraft's selection, menu
-/// and link-mismatch frames are left out, and a click is returned rather than followed.)
+/// those it may ask for (`offered`) are noted as wanted. (VietMail: MailCraft's
+/// link-mismatch frames are left out, a click is returned rather than followed, and a picture
+/// that could not be had is asked for again when it is clicked.)
 pub fn paint(ui: &mut Ui, laid: &Laid, t: &Tokens, remote_allowed: bool, offered: &[Arc<str>], id: egui::Id) -> Painted {
     let (area, _) = ui.allocate_exact_size(vec2(laid.size.x.max(1.0), laid.size.y.max(1.0)), Sense::hover());
     let origin = area.min.to_vec2();
     let clip = ui.clip_rect();
     let ctx = ui.ctx().clone();
     // VietMail: the pointer is sensed over the part of the body that is in view (MailCraft senses
-    // the whole clip rectangle, for its selection); bodies one under the other each have theirs.
-    let response = ui.interact(area.intersect(clip), id, Sense::click());
+    // the whole clip rectangle); bodies one under the other each have theirs. A finger scrolls the
+    // pane, so on a touch screen only taps are taken.
+    let sense = if ui.input(|i| i.has_touch_screen()) { Sense::click() } else { Sense::click_and_drag() };
+    let response = ui.interact(area.intersect(clip), id, sense);
+    select::follow(ui, laid, origin, &response);
+    let selected = select::of(&ctx, id);
+    let followed = links::offer(ui, laid, origin, id);
+    ctx.accesskit_node_builder(id, |node| {
+        node.set_role(egui::accesskit::Role::Label);
+        node.set_value(select::whole(laid, MAX_SPOKEN));
+    });
     let painter = ui.painter().clone();
-    let click = response.clicked().then(|| response.interact_pointer_pos()).flatten();
+    // The second click of two selects a word: only the first follows a link.
+    let single = response.clicked_by(egui::PointerButton::Primary) && !response.double_clicked() && !response.triple_clicked();
+    let click = single.then(|| response.interact_pointer_pos()).flatten();
     let pointer = click.or(response.hover_pos());
     let mut hover = None;
+    let mut over_text = false;
     let mut pictures = None;
     // What is left of the copies of pictures behind boxes this frame may paint.
     let mut copies_left = super::backdrop::MAX_FRAME_TILES;
@@ -695,6 +722,7 @@ pub fn paint(ui: &mut Ui, laid: &Laid, t: &Tokens, remote_allowed: bool, offered
             ItemKind::Text(text) => {
                 let galley = ctx.fonts_mut(|f| f.layout_job((*text.job).clone()));
                 let at = pos2(rect.min.x + text.anchor, rect.min.y);
+                over_text |= over.is_some();
                 if let Some(link) = over.and_then(|p| link_under(text, &galley, p - at)) {
                     hover = Some(Hover { link: Some(link), note: None });
                 }
@@ -706,6 +734,14 @@ pub fn paint(ui: &mut Ui, laid: &Laid, t: &Tokens, remote_allowed: bool, offered
                 }
                 painter.galley(at, Arc::clone(&galley), t.text);
                 paint_link_underlines(&painter, at, &galley, &text.links);
+                // Over the letters and thin, not under them: a message's text has colours of its own.
+                let chars = usize::try_from(text.chars).unwrap_or(usize::MAX);
+                if let Some(range) = selected.and_then(|s| select::within(s, item.seg, chars)) {
+                    let tint = ui.visuals().selection.stroke.color.gamma_multiply(0.35);
+                    for line in select::lines(&galley, range) {
+                        painter.rect_filled(line.translate(at.to_vec2()), 0.0, tint);
+                    }
+                }
             }
             ItemKind::Picture(picture) => {
                 let store = pictures.get_or_insert_with(|| Pictures::of(&ctx));
@@ -716,7 +752,6 @@ pub fn paint(ui: &mut Ui, laid: &Laid, t: &Tokens, remote_allowed: bool, offered
                     }
                     Picture::Pending => {
                         painter.rect_stroke(rect, 2.0, Stroke::new(1.0, picture.paper.line(t)), egui::StrokeKind::Inside);
-                        ctx.request_repaint();
                     }
                     Picture::Failed => stand_in(&painter, rect, mailcraft_html::stand_in_label(&picture.alt).unwrap_or(""), picture.paper, t, false),
                 }
@@ -732,8 +767,7 @@ pub fn paint(ui: &mut Ui, laid: &Laid, t: &Tokens, remote_allowed: bool, offered
                         let painted = super::backdrop::paint(&painter, rect, clip, behind, texture.id(), copies_left.max(16));
                         copies_left = copies_left.saturating_sub(painted);
                     }
-                    Picture::Pending => ctx.request_repaint(),
-                    Picture::Failed => {}
+                    Picture::Pending | Picture::Failed => {}
                 }
             }
             ItemKind::Placeholder(placeholder) => {
@@ -753,18 +787,26 @@ pub fn paint(ui: &mut Ui, laid: &Laid, t: &Tokens, remote_allowed: bool, offered
                 });
                 let came = came.flatten();
                 stand_in(&painter, rect, &placeholder.label, placeholder.paper, t, matches!(came, Some(Remote::Failed(_))));
+                if over.is_some() && matches!(came, Some(Remote::Failed(_))) && placeholder.link.is_none() {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    if click.is_some() {
+                        Pictures::of(&ctx).lock().unwrap_or_else(|e| e.into_inner()).forget_failure(placeholder.src.trim());
+                    }
+                }
                 if over.is_some() {
                     hover = Some(Hover { link: placeholder.link.clone(), note: Some(placeholder_note(placeholder, remote_allowed, came.as_ref())) });
                 }
             }
         }
     }
-    let link =
-        hover.as_ref().and_then(|hover| hover.link.clone()).filter(|url| mailcraft_html::is_safe_url(url) && !mailcraft_html::is_embedded(url));
-    if link.is_some() && response.hovered() {
+    let link = hover.as_ref().and_then(|hover| hover.link.clone()).filter(|url| may_follow(url));
+    if response.dragged() || (over_text && link.is_none()) {
+        ctx.set_cursor_icon(egui::CursorIcon::Text);
+    } else if link.is_some() && response.hovered() {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    if let Some(hover) = hover.filter(|_| !egui::Popup::is_any_open(&ctx)) {
+    menu(&response, laid, link.as_ref(), if remote_allowed { offered } else { &[] });
+    if let Some(hover) = hover.filter(|_| !egui::Popup::is_any_open(&ctx) && !response.dragged()) {
         egui::Tooltip::always_open(ctx.clone(), ui.layer_id(), response.id.with("link"), egui::PopupAnchor::Pointer).gap(12.0).show(|ui| {
             ui.set_max_width(520.0);
             if let Some(note) = &hover.note {
@@ -777,9 +819,51 @@ pub fn paint(ui: &mut Ui, laid: &Laid, t: &Tokens, remote_allowed: bool, offered
             }
         });
     }
-    let clicked = link.clone().filter(|_| click.is_some());
+    let clicked = link.clone().filter(|_| click.is_some()).or(followed);
     Painted { origin: area.min, clicked, hovered: link }
 }
+
+/// Whether a link of a message leads somewhere the owner may be taken.
+pub(super) fn may_follow(url: &str) -> bool {
+    mailcraft_html::is_safe_url(url) && !mailcraft_html::is_embedded(url)
+}
+
+/// The right-click menu of a body: copying, and getting again those of its pictures on the web
+/// (`offered`) that could not be had. `link` is the one under the pointer now.
+fn menu(response: &egui::Response, laid: &Laid, link: Option<&Arc<str>>, offered: &[Arc<str>]) {
+    let ctx = &response.ctx;
+    let pointed = response.id.with("menu-link");
+    if response.secondary_clicked() {
+        ctx.data_mut(|d| d.insert_temp(pointed, link.cloned()));
+    }
+    response.context_menu(|ui| {
+        if ui.add_enabled(select::of(ctx, response.id).is_some(), egui::Button::new("Sao chép")).clicked() {
+            select::copy(ctx, laid, response.id);
+        }
+        if ui.button("Chọn tất cả").clicked() {
+            select::all(ctx, response.id);
+            response.request_focus();
+        }
+        if let Some(link) = ctx.data(|d| d.get_temp::<Option<Arc<str>>>(pointed)).flatten()
+            && ui.button("Sao chép địa chỉ liên kết").clicked()
+        {
+            ctx.copy_text(link.to_string());
+        }
+        let pictures = Pictures::of(ctx);
+        let mut pictures = pictures.lock().unwrap_or_else(|e| e.into_inner());
+        if offered.iter().any(|url| matches!(pictures.remote_peek(url), Some(Remote::Failed(_))))
+            && ui.button("Tải lại ảnh bị lỗi").clicked()
+        {
+            for url in offered {
+                pictures.forget_failure(url);
+            }
+        }
+    });
+}
+
+/// About how much of a body's text a screen reader is given, in bytes: it is put together again in
+/// every frame while there is one.
+const MAX_SPOKEN: usize = 50_000;
 
 /// The most characters of a link's address, and of a picture's description, that a tip shows.
 const TIP_ADDRESS: usize = 100;
@@ -830,7 +914,7 @@ fn placeholder_note(placeholder: &PlaceholderItem, remote_allowed: bool, came: O
     } else {
         match (remote_allowed, came) {
             (false, _) => "Ảnh này nằm trên web. Ảnh chỉ được tải khi bạn cho phép.".to_string(),
-            (true, Some(Remote::Failed(why))) => format!("Không tải được ảnh này: {why}."),
+            (true, Some(Remote::Failed(why))) => format!("Không tải được ảnh này: {why}. {}", if placeholder.link.is_none() { "Bấm để tải lại." } else { "Bấm chuột phải để tải lại." }),
             (true, Some(Remote::Ready(_))) => "Đã tải ảnh này nhưng không hiển thị được.".to_string(),
             (true, None) => "Ảnh đang được tải, hoặc đã bị bỏ qua: mỗi thư chỉ tải một số ảnh nhất định.".to_string(),
         }

@@ -10,22 +10,25 @@
 //! - [`fonts`]: which of the window's fonts a span's `font-family` is drawn in.
 //! - [`theme`]: the few MailCraft theme items those use, made from VietMail's [`crate::theme`].
 //! - [`layout`]: display blocks to positioned things to paint ([`layout::Laid`]).
+//! - [`select`], [`links`]: selecting and copying text, and links by the keyboard (VietMail's own).
 //! - [`view`]: a message's bodies parsed, laid out a part per frame, kept, and painted
 //!   ([`view::show`], the entry point for the reading pane).
 //!
 //! MailCraft is MIT OR Apache-2.0 (see NOTICE); each ported file keeps its SPDX lines.
 //!
-//! TODO (left out of the port, MailCraft has them): selecting and copying text and pictures
-//! (`reading/select.rs`, `copy_html.rs`), find in the message, zoom (Ctrl + wheel, `view.zoom`),
+//! TODO (left out of the port, MailCraft has them): copying with the message's look and copying
+//! pictures (`copy_html.rs`; [`select`] copies plain text), find in the message, zoom (Ctrl + wheel, `view.zoom`),
 //! the light page in the dark theme, the frames round links whose text names another address
-//! (`warnings.rs`; VietMail checks a clicked link with `link_risk` instead), the right-click menu
-//! (Copy, Save Picture As), the remote-pictures bar and SVG drawings.
+//! (`warnings.rs`; VietMail checks a clicked link with `link_risk` instead), Save Picture As,
+//! the remote-pictures bar and SVG drawings.
 
 pub mod backdrop;
 pub mod colors;
 pub mod fonts;
 pub mod images;
 pub mod layout;
+pub mod links;
+pub mod select;
 pub mod theme;
 pub mod view;
 
@@ -39,6 +42,8 @@ mod images_tests;
 mod layout_tests;
 #[cfg(test)]
 mod picture_rgba_tests;
+#[cfg(test)]
+mod select_tests;
 #[cfg(test)]
 pub(crate) mod test_pictures;
 #[cfg(test)]

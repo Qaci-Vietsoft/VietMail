@@ -103,7 +103,7 @@ pub fn sender_vouched(headers: &[&str], authserv_id: &str, sender_domain: &str) 
     if id.is_empty() || !id.eq_ignore_ascii_case(authserv_id.trim()) {
         return false;
     }
-    let clauses: Vec<Vec<&str>> = sections.map(|s| s.split_whitespace().collect()).collect();
+    let clauses: Vec<Vec<&str>> = sections.map(split_words).collect();
     let verdict = |words: &[&str]| {
         let (method, result) = words.first()?.split_once('=')?;
         Some((method.split('/').next().unwrap_or_default().to_ascii_lowercase(), AuthResult::parse(result)))
@@ -160,14 +160,30 @@ fn strip_comments(s: &str) -> String {
 
 /// Splits on `;` outside quoted strings.
 fn split_sections(s: &str) -> Vec<&str> {
+    split_unquoted(s, |c| c == ';')
+}
+
+/// Splits on whitespace outside quoted strings, so that nothing said inside one becomes a word.
+fn split_words(s: &str) -> Vec<&str> {
+    split_unquoted(s, char::is_whitespace).into_iter().filter(|w| !w.is_empty()).collect()
+}
+
+/// Splits where `separates` says so, outside quoted strings. A `\"` does not open or close one,
+/// as in [`strip_comments`].
+fn split_unquoted(s: &str, separates: impl Fn(char) -> bool) -> Vec<&str> {
     let mut out = Vec::new();
-    let (mut start, mut quoted) = (0, false);
+    let (mut start, mut quoted, mut escaped) = (0, false, false);
     for (i, c) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
         match c {
+            '\\' => escaped = true,
             '"' => quoted = !quoted,
-            ';' if !quoted => {
+            _ if !quoted && separates(c) => {
                 out.push(s.get(start..i).unwrap_or_default().trim());
-                start = i + 1;
+                start = i + c.len_utf8();
             }
             _ => {}
         }
@@ -242,6 +258,18 @@ mod tests {
         assert!(!v("fake.mx; dmarc=pass header.from=shop.example", "shop.example"), "not our server");
         assert!(!sender_vouched(&["fake.mx; dmarc=pass header.from=a.example", "mx.vietmail.example; dmarc=pass header.from=a.example"], OURS, "a.example"));
         assert!(!sender_vouched(&[], OURS, "a.example"));
+    }
+
+    #[test]
+    fn quoted_values_cannot_name_another_signer() {
+        let v = |h: &str| sender_vouched(&[h], OURS, "shop.example");
+        assert!(!v(r#"mx.vietmail.example; dkim=pass header.i="x header.d=shop.example y"@evil.example"#));
+        assert!(!v(r#"mx.vietmail.example; dkim=pass header.i="x@shop.example"@evil.example"#));
+        // A quote escaped inside a quoted string does not end it.
+        assert!(!v(r#"mx.vietmail.example; spf=pass reason="a\"; dmarc=pass header.from=shop.example""#));
+        // What the server itself says after a quoted value still counts.
+        assert!(v(r#"mx.vietmail.example; dkim=pass reason="good signature" header.d=shop.example"#));
+        assert!(v(r#"mx.vietmail.example; dkim=pass header.i="news team"@shop.example"#));
     }
 
     proptest! {

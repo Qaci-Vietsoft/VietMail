@@ -1,0 +1,23 @@
+[package]
+name = "mailcraft-link"
+version.workspace = true
+edition.workspace = true
+license = "MIT OR Apache-2.0"
+publish = false
+description = "MailCraft's own link handling: a strict reader of web addresses (RFC 3986) that writes them the way they are shown and launched, Punycode (RFC 3492) for international host names, and percent-encoding"
+
+# Vendored from MailCraft (MIT OR Apache-2.0); its own lint set, not VietMail's stricter one.
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+too_many_arguments = "allow"
+type_complexity = "allow"
+
+[dependencies]
+mailcraft-names = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

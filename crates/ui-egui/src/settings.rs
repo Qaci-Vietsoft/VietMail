@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 
 use vietmail_core_types::{AccountId, EmailAddress, MailboxId, RuleId, UtcTimestamp};
-use vietmail_engine::{SecurityPolicy, SignatureBlock, Signatures};
+use vietmail_engine::{RemoteImagesMode, SecurityPolicy, SignatureBlock, Signatures};
 use vietmail_model::{Action, AutoReply, Condition, MatchMode, QuickAction, QuickStep, Rule, RuleField, TextOp};
 
 use crate::ai::{AiIntent, AiSetup};
@@ -76,6 +76,8 @@ pub struct Settings {
     pub quick_steps: Option<Vec<QuickStep>>,
     pub signatures: Option<(String, String)>,
     pub policy: Option<(String, String)>,
+    /// The policy as the engine last gave it (the remote-image choice saves on top of it).
+    saved_policy: Option<SecurityPolicy>,
     pfx_password: String,
     fingerprint: String,
     /// "Xóa cả dữ liệu trên máy" ticked (off by default: local mail is kept).
@@ -163,6 +165,7 @@ impl Settings {
             quick_steps: None,
             signatures: None,
             policy: None,
+            saved_policy: None,
             pfx_password: String::new(),
             fingerprint: String::new(),
             purge: false,
@@ -194,6 +197,24 @@ impl Settings {
 
     pub fn set_policy(&mut self, p: &SecurityPolicy) {
         self.policy = Some((p.organization_domains.join(", "), p.authserv_id.clone().unwrap_or_default()));
+        self.saved_policy = Some(p.clone());
+    }
+
+    /// "Lưu chính sách": the policy with `domains` and `authserv` as typed. It is the one
+    /// "Ảnh từ xa" changes from now on, so that choosing there does not bring the old one back.
+    fn submit_policy(saved: &mut Option<SecurityPolicy>, domains: &str, authserv: &str) -> SettingsIntent {
+        let policy = SecurityPolicy {
+            organization_domains: domains
+                .split([',', ';', ' '])
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+                .map(str::to_lowercase)
+                .collect(),
+            authserv_id: Some(authserv.trim().to_owned()).filter(|a| !a.is_empty()),
+            remote_images: saved.as_ref().map(|p| p.remote_images).unwrap_or_default(),
+        };
+        *saved = Some(policy.clone());
+        SettingsIntent::SavePolicy(policy)
     }
 
     /// Draws the window. `folders` are the account's folders the rules may move mail to.
@@ -446,9 +467,31 @@ impl Settings {
         }
     }
 
+    /// "Ảnh từ xa": saved as soon as it changes.
+    fn remote_images_section(&mut self, ui: &mut eframe::egui::Ui) -> Option<SettingsIntent> {
+        let mut intent = None;
+        section(ui, Icon::Image, "Ảnh từ xa", None, |ui| {
+            let Some(saved) = &mut self.saved_policy else {
+                ui.spinner();
+                return;
+            };
+            let mut mode = saved.remote_images;
+            ui.radio_value(&mut mode, RemoteImagesMode::Always, "Luôn hiện");
+            ui.radio_value(&mut mode, RemoteImagesMode::Ask, "Hỏi trước khi hiện");
+            ui.label(
+                "Ảnh từ xa có thể cho người gửi biết bạn đã mở thư. Thư rác và thư đã giải mã không bao giờ tải ảnh từ xa.",
+            );
+            if mode != saved.remote_images {
+                saved.remote_images = mode;
+                intent = Some(SettingsIntent::SavePolicy(saved.clone()));
+            }
+        });
+        intent
+    }
+
     fn security_tab(&mut self, ui: &mut eframe::egui::Ui) -> Option<SettingsIntent> {
         use eframe::egui::{RichText, TextEdit};
-        let mut intent = None;
+        let mut intent = self.remote_images_section(ui);
         let trust = self.trust.clone();
         section(ui, Icon::ShieldCheck, "Chữ ký số S/MIME", None, |ui| {
             ui.label("Ký và mã hóa thư bằng chứng thư số trong Windows hoặc USB Token.");
@@ -523,14 +566,7 @@ impl Settings {
                         .desired_width(f32::INFINITY),
                 );
                 if ui.button("Lưu chính sách").clicked() {
-                    let organization_domains = domains
-                        .split([',', ';', ' '])
-                        .map(str::trim)
-                        .filter(|d| !d.is_empty())
-                        .map(str::to_lowercase)
-                        .collect();
-                    let authserv_id = Some(authserv.trim().to_owned()).filter(|a| !a.is_empty());
-                    intent = Some(SettingsIntent::SavePolicy(SecurityPolicy { organization_domains, authserv_id }));
+                    intent = Some(Self::submit_policy(&mut self.saved_policy, domains, authserv));
                 }
             }
         });
@@ -1163,6 +1199,60 @@ mod tests {
         assert!(gmail.2.starts_with("https://mail.google.com/"));
         assert_eq!(web_auto_reply("an@hotmail.com").map(|w| w.0), Some("Outlook"));
         assert_eq!(web_auto_reply("an@company.edu.vn"), None);
+    }
+
+    /// One frame of the "Ảnh từ xa" section with `events`; the text's places by its words.
+    fn remote_images_frame(
+        st: &mut Settings,
+        ctx: &eframe::egui::Context,
+        events: Vec<eframe::egui::Event>,
+    ) -> (Option<SettingsIntent>, Vec<(String, eframe::egui::Rect)>) {
+        use eframe::egui;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            events,
+            ..Default::default()
+        };
+        let mut intent = None;
+        let mut out = ctx.run_ui(input, |ui| intent = st.remote_images_section(ui));
+        out.textures_delta.clear();
+        let texts = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.visual_bounding_rect())),
+                _ => None,
+            })
+            .collect();
+        (intent, texts)
+    }
+
+    #[test]
+    fn choosing_remote_images_keeps_the_policy_just_saved() {
+        use eframe::egui;
+        let mut st = Settings::new(AccountId::new(), "an@gmail.com".into());
+        st.set_policy(&SecurityPolicy { remote_images: RemoteImagesMode::Always, ..SecurityPolicy::default() });
+        let typed = Settings::submit_policy(&mut st.saved_policy, "Truong.edu.vn, khoa.edu.vn", " mx.truong.edu.vn ");
+        let SettingsIntent::SavePolicy(typed) = typed else { panic!("{typed:?}") };
+        assert_eq!(typed.organization_domains, ["truong.edu.vn", "khoa.edu.vn"]);
+        assert_eq!(typed.remote_images, RemoteImagesMode::Always);
+
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx, false);
+        remote_images_frame(&mut st, &ctx, Vec::new());
+        let (_, texts) = remote_images_frame(&mut st, &ctx, Vec::new());
+        let at = texts.iter().find(|(t, _)| t == "Hỏi trước khi hiện").map(|(_, r)| r.center()).unwrap();
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        remote_images_frame(&mut st, &ctx, vec![egui::Event::PointerMoved(at)]);
+        let down = remote_images_frame(&mut st, &ctx, vec![press(true)]).0;
+        let up = remote_images_frame(&mut st, &ctx, vec![press(false)]).0;
+        let expected = SecurityPolicy { remote_images: RemoteImagesMode::Ask, ..typed };
+        assert_eq!(down.or(up), Some(SettingsIntent::SavePolicy(expected)));
     }
 
     #[test]

@@ -398,3 +398,49 @@ fn what_is_wanted_from_the_web_is_capped() {
     }
     assert_eq!(pictures.wanted_remote().len(), REMOTE_PICTURES);
 }
+
+#[test]
+fn a_large_picture_is_decoded_beside_the_window() {
+    let ctx = context();
+    let mut pictures = Pictures::default();
+    let (photo, small) = (Arc::new(jpeg(1600, 1200)), Arc::new(png(32, 32)));
+    let shown = egui::vec2(400.0, 300.0);
+    assert!(matches!(pictures.texture(&ctx, &photo, shown), Picture::Pending));
+    // What is small does not wait for it.
+    assert!(matches!(pictures.texture(&ctx, &small, egui::vec2(32.0, 32.0)), Picture::Ready(_)));
+    let started = std::time::Instant::now();
+    while !matches!(pictures.texture(&ctx, &photo, shown), Picture::Ready(_)) {
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "it never came");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(pictures.decodes(), 2, "each once");
+    // One that is cut short is a stand-in, not a wait without end.
+    let mut cut = png(1600, 1200);
+    cut.truncate(cut.len() / 2);
+    let cut = Arc::new(cut);
+    let started = std::time::Instant::now();
+    while !matches!(pictures.texture(&ctx, &cut, shown), Picture::Failed) {
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "it never failed");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    step(&ctx);
+}
+
+#[test]
+fn pictures_of_the_message_on_screen_are_not_let_go_of_for_one_that_comes() {
+    let mut pictures = Pictures::default();
+    let url = |i: usize| format!("https://example.org/{i}.png");
+    // More than are kept, asked about in each frame as a message on screen does.
+    let many = REMOTE_PICTURES + 5;
+    for i in 0..many {
+        let frame = 10 + i as u64;
+        for shown in 0..i {
+            assert!(pictures.remote(&url(shown), frame).is_some(), "{shown} was let go of when {i} came");
+        }
+        // It comes before the next frame, or in it.
+        pictures.remote_arrived(&url(i), png(8, 8), frame + (i % 2) as u64);
+    }
+    // Once the message is closed they make room.
+    pictures.remote_arrived("https://example.org/other.png", png(8, 8), 1000);
+    assert_eq!(pictures.remote_counts().0, REMOTE_PICTURES);
+}

@@ -27,7 +27,7 @@
 //! - Words shown to the owner are Vietnamese (VietMail's interface language), with no `tl!`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 
 use eframe::egui;
 
@@ -43,6 +43,10 @@ pub const MAX_PICTURE_PIXELS: u64 = 48_000_000;
 
 /// Most memory decoding one picture may take, in bytes.
 const MAX_DECODE_BYTES: u64 = 320 * 1024 * 1024;
+
+/// Most pixels of a picture that is decoded while the window waits. VietMail change: a larger one
+/// (a photo) takes long enough to be felt, and is decoded on a thread of its own.
+const AT_ONCE_PIXELS: u64 = 500_000;
 
 /// Longest side of a texture, in pixels (less where the graphics card allows less).
 pub const MAX_TEXTURE_SIDE: u32 = 8_192;
@@ -357,7 +361,7 @@ impl Entry {
 pub enum Picture {
     Ready(egui::TextureHandle),
     /// Not decoded yet: at most one picture is decoded in a frame, so that a message full of them
-    /// opens at once and fills in.
+    /// opens at once and fills in. The window is painted again when it is time to ask again.
     Pending,
     /// It cannot be shown.
     Failed,
@@ -372,6 +376,33 @@ pub enum Remote {
     /// "không tải được:" ([`reason`] makes them fit to show). It is not asked for again unless
     /// the owner says so ([`Pictures::forget_failure`]).
     Failed(Arc<str>),
+}
+
+/// VietMail: a large picture being decoded on a thread of its own.
+struct Decoding {
+    data: Arc<Vec<u8>>,
+    done: mpsc::Receiver<Option<egui::ColorImage>>,
+}
+
+impl Decoding {
+    fn start(ctx: &egui::Context, data: &Arc<Vec<u8>>, max_side: u32, max_width: u32) -> Decoding {
+        /// Paints the window again when the thread ends, however it does.
+        struct Wake(egui::Context);
+        impl Drop for Wake {
+            fn drop(&mut self) {
+                self.0.request_repaint();
+            }
+        }
+        let (send, done) = mpsc::channel();
+        let (bytes, wake) = (Arc::clone(data), Wake(ctx.clone()));
+        // A thread that can't be started drops `send`, which reads as a picture that failed.
+        let _ = std::thread::Builder::new().name("mail-picture".into()).spawn(move || {
+            let _wake = wake;
+            let send = send;
+            let _ = send.send(decode(&bytes, max_side, max_width));
+        });
+        Decoding { data: Arc::clone(data), done }
+    }
 }
 
 struct RemoteEntry {
@@ -447,6 +478,8 @@ pub struct Pictures {
     entries: Vec<Entry>,
     /// The frame in which a picture was last decoded.
     decoded_in: Option<u64>,
+    /// The large picture being decoded: one at a time, for the memory it takes.
+    decoding: Option<Decoding>,
     /// The time (egui's, in seconds) at which a texture was last asked for.
     asked_at: Option<f64>,
     /// How many pictures have been decoded.
@@ -614,6 +647,7 @@ impl Pictures {
         self.remote.clear();
         self.wanted.clear();
         self.decoded_in = None;
+        self.decoding = None;
         self.asked_at = None;
     }
 
@@ -621,6 +655,8 @@ impl Pictures {
     pub fn set_remote(&mut self, url: Arc<str>, state: Remote, frame: u64) {
         self.remote.insert(url, RemoteEntry { state, used: frame });
         // Forget the ones asked about longest ago while there are too many or they take too much.
+        // (VietMail: a picture comes between two frames, when those on screen were last asked about
+        // in the frame before.)
         loop {
             let bytes: usize = self.remote.values().map(RemoteEntry::bytes).fold(0, usize::saturating_add);
             if self.remote.len() <= REMOTE_PICTURES && bytes <= REMOTE_BYTES {
@@ -629,7 +665,7 @@ impl Pictures {
             let oldest = self
                 .remote
                 .iter()
-                .filter(|(_, e)| e.used < frame)
+                .filter(|(_, e)| e.used.saturating_add(1) < frame)
                 .min_by_key(|(_, e)| e.used)
                 .map(|(url, _)| url.clone());
             match oldest {
@@ -648,6 +684,7 @@ impl Pictures {
     pub fn texture(&mut self, ctx: &egui::Context, data: &Arc<Vec<u8>>, shown: egui::Vec2) -> Picture {
         let frame = frame(ctx);
         self.asked_at = Some(ctx.input(|i| i.time));
+        self.take_decoded(ctx);
         let busy = self.decoded_in == Some(frame);
         if self.entry(data, frame).is_none() {
             return Picture::Failed;
@@ -685,7 +722,14 @@ impl Pictures {
         if bytes.saturating_add(cost) > CACHE_BYTES || (have.is_none() && textures >= CACHE_PICTURES) {
             return ready(have);
         }
+        if u64::from(size[0]) * u64::from(size[1]) > AT_ONCE_PIXELS {
+            if self.decoding.is_none() {
+                self.decoding = Some(Decoding::start(ctx, data, max_side, wanted));
+            }
+            return have.map_or(Picture::Pending, Picture::Ready);
+        }
         if busy {
+            ctx.request_repaint();
             return have.map_or(Picture::Pending, Picture::Ready);
         }
         let Some(entry) = self.entries.get_mut(index) else { return Picture::Failed };
@@ -709,6 +753,25 @@ impl Pictures {
         picture
     }
 
+    /// Keep the large picture that was being decoded, once it is done.
+    fn take_decoded(&mut self, ctx: &egui::Context) {
+        let image = match self.decoding.as_ref().map(|d| d.done.try_recv()) {
+            None | Some(Err(mpsc::TryRecvError::Empty)) => return,
+            Some(Ok(image)) => image,
+            Some(Err(mpsc::TryRecvError::Disconnected)) => None,
+        };
+        let Some(Decoding { data, .. }) = self.decoding.take() else { return };
+        #[cfg(test)]
+        {
+            self.decodes += 1;
+        }
+        // (Its entry may be gone: scrolled away from, with others in its place.)
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.data == data) {
+            entry.failed = image.is_none();
+            entry.texture = image.map(|image| ctx.load_texture("vietmail-inline-picture", image, egui::TextureOptions::LINEAR));
+        }
+    }
+
     /// At the end of a frame: once no picture has been asked for for [`IDLE_SECONDS`] (no message
     /// with pictures is shown), let go of every texture; they are made again when wanted. Until
     /// then the cache is bounded by [`CACHE_BYTES`] and [`CACHE_PICTURES`] alone, so scrolling
@@ -726,6 +789,7 @@ impl Pictures {
         self.forget_unheld();
         let idle = self.asked_at.is_none_or(|at| now - at > IDLE_SECONDS);
         if idle {
+            self.decoding = None;
             for entry in &mut self.entries {
                 entry.texture = None;
             }

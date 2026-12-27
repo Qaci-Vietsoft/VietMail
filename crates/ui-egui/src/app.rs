@@ -5591,9 +5591,9 @@ impl DesktopApp {
             {
                 back = true;
             }
-            let readable = self.views.get(&head.id).is_some_and(Result::is_ok);
+            let view = self.views.get(&head.id).and_then(|v| v.as_ref().ok());
             let context = self.read_context(&latest, &folders);
-            if let Some(i) = reading::action_bar(ui, &head, readable, &context) {
+            if let Some(i) = reading::action_bar(ui, &head, view, &context) {
                 intent = Some(i);
             }
         });
@@ -7416,7 +7416,8 @@ mod tests {
         let elsewhere = MessageId::new();
         rig.app.views.insert(elsewhere, Err(String::new()));
 
-        for (remote_images, expected) in [(RemoteImagesMode::Ask, Ask), (RemoteImagesMode::Always, Shown)] {
+        // Each is a change from the one before (asking is the default): saves are not to overlap.
+        for (remote_images, expected) in [(RemoteImagesMode::Always, Shown), (RemoteImagesMode::Ask, Ask)] {
             rig.app.settings = Some(Settings::new(account, "an.nguyen@vietsoft.vn".into()));
             rig.app.on_settings_intent(SettingsIntent::SavePolicy(SecurityPolicy { remote_images, ..Default::default() }));
             rig.until(|app| ids.iter().all(|id| status(app, id) == Some(expected)));

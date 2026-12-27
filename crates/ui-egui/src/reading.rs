@@ -316,7 +316,7 @@ pub fn bar_labels(width: f32) -> bool {
 pub fn action_bar(
     ui: &mut Ui,
     summary: &MessageSummary,
-    readable: bool,
+    view: Option<&MessageView>,
     context: &ReadContext,
 ) -> Option<(MessageId, ReadIntent)> {
     let mut intent = None;
@@ -350,7 +350,7 @@ pub fn action_bar(
             }
         }
         let more = widgets::icon_button(ui, Icon::More, "Thêm", 36.0);
-        more_menu(&more, summary, readable, None, context, &mut ask);
+        more_menu(&more, summary, view, context, &mut ask);
         ui.add_space(6.0);
         if summary.pinned {
             icons::show(ui, Icon::Pin, 16.0, Palette::get(ui).muted_fg).on_hover_text("Đã ghim");
@@ -367,12 +367,12 @@ pub fn action_bar(
 fn more_menu(
     anchor: &egui::Response,
     summary: &MessageSummary,
-    readable: bool,
     view: Option<&MessageView>,
     context: &ReadContext,
     ask: &mut impl FnMut(ReadIntent),
 ) {
     use egui::containers::menu::SubMenuButton;
+    let readable = view.is_some();
     egui::Popup::menu(anchor).width(240.0).show(|ui| {
         let item = |ui: &mut Ui, icon: Icon, text: &str| widgets::menu_item(ui, icon, text).clicked();
         if item(ui, Icon::Pin, if summary.pinned { "Bỏ ghim" } else { "Ghim" }) {
@@ -562,7 +562,7 @@ pub fn message(
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if with_menu {
                     let more = widgets::icon_button(ui, Icon::More, "Thao tác với thư này", 32.0);
-                    more_menu(&more, summary, view.is_some_and(Result::is_ok), view.and_then(|v| v.as_ref().ok()), context, &mut ask);
+                    more_menu(&more, summary, view.and_then(|v| v.as_ref().ok()), context, &mut ask);
                     for (icon, tip, i) in [
                         (Icon::Forward, "Chuyển tiếp", ReadIntent::Forward),
                         (Icon::ReplyAll, "Trả lời tất cả", ReadIntent::Reply { all: true }),
@@ -597,7 +597,7 @@ pub fn message(
                     }
                 }
                 let more = widgets::icon_button(ui, Icon::More, "Thao tác với thư này", 32.0);
-                more_menu(&more, summary, view.is_some_and(Result::is_ok), view.and_then(|v| v.as_ref().ok()), context, &mut ask);
+                more_menu(&more, summary, view.and_then(|v| v.as_ref().ok()), context, &mut ask);
             }
         });
     }
@@ -773,8 +773,7 @@ fn new_view(ui: &mut Ui, message: MessageId, view: &MessageView, junk: bool) -> 
             }
         })
         .collect();
-    let parts =
-        if junk { crate::look::images::Parts::default() } else { crate::look::images::Parts::new(&view.inline_images) };
+    let parts = if junk { std::sync::Arc::default() } else { reading_images::parts(ui.ctx(), message, &view.inline_images) };
     let remote = !junk && reading_remote::loads_now(ui.ctx(), message, view);
     // Dragging stays with the pane, so that a touch screen still scrolls the message up and down.
     let sideways = egui::scroll_area::ScrollSource { drag: egui::scroll_area::DragScroll::Never, ..Default::default() };
@@ -1648,6 +1647,101 @@ mod tests {
         }
         images.junk = true;
         assert!(!draw(&images));
+    }
+
+    #[test]
+    fn attached_pictures_are_copied_once_while_the_message_is_open() {
+        let ctx = egui::Context::default();
+        let message = MessageId::new();
+        let images = std::collections::BTreeMap::from([("logo@a".to_owned(), std::sync::Arc::from(&[1_u8, 2, 3][..]))]);
+        let parts = |images: &std::collections::BTreeMap<String, std::sync::Arc<[u8]>>| {
+            let mut parts = None;
+            ctx.run_ui(egui::RawInput::default(), |ui| parts = Some(reading_images::parts(ui.ctx(), message, images)))
+                .textures_delta
+                .clear();
+            parts.unwrap()
+        };
+        let first = parts(&images);
+        assert!(first.find("cid:logo@a").is_some());
+        assert!(std::sync::Arc::ptr_eq(&first, &parts(&images.clone())), "the same ones in the next frame");
+        // Other bytes under the same name are other pictures.
+        let changed = std::collections::BTreeMap::from([("logo@a".to_owned(), std::sync::Arc::from(&[4_u8, 5, 6][..]))]);
+        assert_eq!(parts(&changed).find("cid:logo@a").unwrap().1.data.as_slice(), [4, 5, 6]);
+    }
+
+    #[test]
+    fn the_menu_of_an_open_message_hides_its_images() {
+        use vietmail_core_types::{DisplayBlock, ImageBlock, ImageSource, ImageState};
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx, false);
+        let summary = MessageSummary {
+            id: MessageId::new(),
+            subject: "Bản tin".into(),
+            from: "Shop <shop@a.example>".into(),
+            from_addr: "shop@a.example".into(),
+            to: "ban@b.example".into(),
+            at: crate::texts::parse_local_time("17/12/2026 10:00").unwrap(),
+            pinned: false,
+            flagged: false,
+            important: false,
+            junk: false,
+            seen: true,
+        };
+        let mut view = view();
+        view.remote_images.status = vietmail_engine::RemoteImagesStatus::Shown;
+        view.blocks.push(DisplayBlock::Image(ImageBlock {
+            source: ImageSource::Remote { url: "https://a.example/x.png".into() },
+            alt: None,
+            state: ImageState::RemoteAllowed,
+        }));
+        let context = ReadContext::default();
+        let bar = |events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 800.0))),
+                events,
+                ..Default::default()
+            };
+            let mut intent = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                intent = action_bar(ui, &summary, Some(&view), &context);
+            });
+            out.textures_delta.clear();
+            let words: Vec<(String, egui::Rect)> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.visual_bounding_rect())),
+                    _ => None,
+                })
+                .collect();
+            (intent, words)
+        };
+        let click = |pos| {
+            [true, false].map(|pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            })
+        };
+        bar(Vec::new());
+        // "Thêm" is the last button of the bar: found by trying along it.
+        let words = (0..90).rev().map(|n| egui::pos2(n as f32 * 10.0, 20.0)).find_map(|pos| {
+            bar(vec![egui::Event::PointerMoved(pos)]);
+            let [down, up] = click(pos);
+            bar(vec![down]);
+            bar(vec![up]);
+            bar(Vec::new());
+            let words = bar(Vec::new()).1;
+            words.iter().any(|(w, _)| w == "Ẩn ảnh trong thư này").then_some(words)
+        });
+        let words = words.expect("the menu has the image items");
+        let never = words.iter().find(|(w, _)| w == "Không bao giờ hiện ảnh từ người gửi này").expect("and the sender's").1;
+        bar(vec![egui::Event::PointerMoved(never.center())]);
+        let [down, up] = click(never.center());
+        bar(vec![down]);
+        let (intent, _) = bar(vec![up]);
+        assert!(matches!(intent, Some((id, ReadIntent::SenderImages { allow: false })) if id == summary.id), "{intent:?}");
     }
 
     fn view() -> MessageView {

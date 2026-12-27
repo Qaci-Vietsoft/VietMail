@@ -167,6 +167,50 @@ async fn smtp_starttls_upgrades_before_auth_and_submission() {
     assert!(secure.contains("AUTH PLAIN") && secure.contains("..leading dot"), "{secure}");
 }
 
+/// A large message on a slow line: sending takes longer than the timeout, but data keeps moving.
+#[tokio::test]
+async fn a_large_message_outlasts_the_timeout_on_a_slow_line() {
+    // Windows needs about two seconds to give up on `localhost` over IPv6.
+    const TIMEOUT: Duration = Duration::from_secs(4);
+    let pki = Pki::new();
+    let acceptor = pki.acceptor(&[]);
+    // A small receive buffer, or the system would take the whole message at once.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(32 * 1024).unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = socket.listen(1).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        let t = Transcript::default();
+        write(&mut tls, "220 mail.company.example ESMTP\r\n").await;
+        while read_line(&mut tls, &t).await.unwrap() != "DATA" {
+            write(&mut tls, "250 OK\r\n").await;
+        }
+        write(&mut tls, "354 go ahead\r\n").await;
+        let started = std::time::Instant::now();
+        let (mut body, mut buf) = (Vec::new(), vec![0_u8; 16 * 1024]);
+        while !body.ends_with(b"\r\n.\r\n") {
+            let n = tls.read(&mut buf).await.unwrap();
+            assert!(n > 0, "the client gave up after {} bytes", body.len());
+            body.extend_from_slice(&buf[..n]);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        write(&mut tls, "250 2.0.0 queued\r\n").await;
+        (body.len(), started.elapsed())
+    });
+    let tls = client_config(&pki.trust(), &[]).unwrap();
+    let mut smtp = SmtpClient::connect(&ep(port, Security::ImplicitTls), tls, TIMEOUT).await.unwrap();
+    let from = EmailAddress::new("me@company.example");
+    let to = [EmailAddress::new("you@company.example")];
+    let message = ["Subject: big\r\n\r\n".to_owned(), format!("{}\r\n", "A".repeat(76)).repeat(60_000)].concat();
+    smtp.submit(&from, &to, message.as_bytes(), None).await.unwrap();
+    let (received, took) = server.await.unwrap();
+    assert!(received >= message.len());
+    assert!(took > TIMEOUT, "the line was not slow enough to tell: {took:?}");
+}
+
 struct StaticToken;
 
 #[async_trait]

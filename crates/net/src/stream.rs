@@ -52,6 +52,9 @@ impl std::fmt::Debug for Conn {
     }
 }
 
+/// How much [`Conn::send`] writes under one timeout.
+const WRITE_PART: usize = 16 * 1024;
+
 fn net_err(_: std::io::Error) -> ErrorCode {
     ErrorCode::NetworkUnavailable
 }
@@ -104,21 +107,22 @@ impl Conn {
         }
     }
 
-    /// Writes over TLS. Refuses while the connection is plaintext.
+    /// Writes over TLS. Refuses while the connection is plaintext. The timeout is for each part
+    /// written, not the whole: a large message on a slow line takes as long as it needs, and only
+    /// a connection that stops taking data fails.
     ///
     /// # Errors
     /// `starttls_refused` on a plaintext connection, `network_unavailable` on I/O failure.
     pub async fn send(&mut self, bytes: &[u8]) -> Result<(), ErrorCode> {
-        let fut = async {
-            match &mut self.inner {
-                Inner::Tls(s) => {
-                    s.write_all(bytes).await.map_err(net_err)?;
-                    s.flush().await.map_err(net_err)
-                }
-                Inner::Plain(_) | Inner::Gone => Err(ErrorCode::StarttlsRefused),
-            }
-        };
-        tokio::time::timeout(self.timeout, fut).await.map_err(|_| ErrorCode::NetworkUnavailable)?
+        let Inner::Tls(s) = &mut self.inner else { return Err(ErrorCode::StarttlsRefused) };
+        for part in bytes.chunks(WRITE_PART) {
+            let write = async {
+                s.write_all(part).await?;
+                s.flush().await
+            };
+            tokio::time::timeout(self.timeout, write).await.map_err(|_| ErrorCode::NetworkUnavailable)?.map_err(net_err)?;
+        }
+        Ok(())
     }
 
     /// Writes a pre-TLS negotiation command (`CAPABILITY`, `EHLO`, `STARTTLS`).

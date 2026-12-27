@@ -2448,8 +2448,11 @@ impl DesktopApp {
             (Tag::QuickSteps(account), Done::Query(QueryResult::QuickSteps { steps }))
                 if Some(account) == self.account =>
             {
+                // Every reload (each sync) asks again: once the settings window has its copy, that
+                // copy is the user's, with edits not saved yet.
                 if let Some(st) = &mut self.settings
                     && st.account == account
+                    && st.quick_steps.is_none()
                 {
                     st.set_quick_steps(&steps);
                 }
@@ -6367,6 +6370,15 @@ impl DesktopApp {
 impl eframe::App for DesktopApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.draw(ui);
+        self.open_clicked_links(&ctx);
+    }
+}
+
+impl DesktopApp {
+    /// Draws the window's content: the first-run screen or the mailbox, and the windows over it.
+    fn draw(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         self.handle(&ctx);
         if let Some(command) = self.desktop_close(ctx.input(|i| i.viewport().close_requested())) {
             ctx.send_viewport_cmd(command);
@@ -6414,9 +6426,27 @@ impl eframe::App for DesktopApp {
         }
         self.windows(&ctx);
     }
-}
 
-impl DesktopApp {
+    /// Opens the links clicked in this frame (`Ui::hyperlink_to`) in the system browser. eframe
+    /// would only do so with its `links` feature, which is off here: without this they do nothing.
+    fn open_clicked_links(&mut self, ctx: &egui::Context) {
+        let mut urls = Vec::new();
+        ctx.output_mut(|o| {
+            o.commands.retain(|command| match command {
+                egui::OutputCommand::OpenUrl(open) => {
+                    urls.push(open.url.clone());
+                    false
+                }
+                _ => true,
+            });
+        });
+        for url in urls {
+            if let Err(e) = open_url(&url) {
+                self.toast(texts::error(&e), true);
+            }
+        }
+    }
+
     /// The header, the sidebar (docked or slide-over drawer), the conversation list and the
     /// reading pane.
     fn mailbox_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -7681,6 +7711,61 @@ mod tests {
             panic!()
         };
         accounts
+    }
+
+    /// Every sync asks for the quick actions again: the answer must not replace what is being
+    /// edited in Cài đặt.
+    #[test]
+    fn a_sync_keeps_the_quick_action_being_edited() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        rig.app.open_settings();
+        let account = rig.account;
+        let answer = |rig: &mut Rig| {
+            rig.app.on_done(Tag::QuickSteps(account), Done::Query(QueryResult::QuickSteps { steps: Vec::new() }));
+        };
+        answer(&mut rig);
+        let edited = vietmail_model::QuickStep {
+            name: "Thao tác 1".into(),
+            actions: vec![vietmail_model::QuickAction::MarkRead],
+        };
+        let st = rig.app.settings.as_mut().unwrap();
+        assert_eq!(st.quick_steps, Some(Vec::new()), "the saved ones fill the window once");
+        st.quick_steps.as_mut().unwrap().push(edited.clone());
+        answer(&mut rig);
+        assert_eq!(rig.app.settings.as_ref().unwrap().quick_steps, Some(vec![edited]));
+    }
+
+    /// egui only asks for a clicked link to be opened: the app takes the request and answers
+    /// for it (here an address that is refused, so that no browser opens).
+    #[test]
+    fn a_clicked_link_is_opened_by_the_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        rig.app.toasts.clear();
+        let mut link = egui::Rect::NOTHING;
+        let mut frame = |rig: &mut Rig, events: Vec<egui::Event>| {
+            let mut out = rig.ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                link = ui.hyperlink_to("Mở cài đặt Gmail", "file:///khong-mo").rect;
+                rig.app.open_clicked_links(ui.ctx());
+            });
+            out.textures_delta.clear();
+            assert!(!out.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::OpenUrl(_))));
+            link.center()
+        };
+        let _ = frame(&mut rig, Vec::new());
+        let at = frame(&mut rig, Vec::new());
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = frame(&mut rig, vec![egui::Event::PointerMoved(at)]);
+        let _ = frame(&mut rig, vec![button(true)]);
+        assert!(rig.app.toasts.is_empty(), "nothing clicked yet");
+        let _ = frame(&mut rig, vec![button(false)]);
+        assert!(matches!(rig.app.toasts.as_slice(), [t] if t.error), "the click reached the app");
     }
 
     /// Ngắt kết nối through the confirmation: nothing happens before "Xác nhận"; then the

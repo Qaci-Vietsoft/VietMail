@@ -1867,6 +1867,26 @@ impl Compose {
     }
 }
 
+/// One part of a time of day, `0..end`: − and + change it by `step` (round the clock), and the
+/// number between them can be typed. No list to unfold: egui keeps one popup open at a time, so
+/// a list inside the "Gửi sau" menu would close the menu.
+fn time_part(ui: &mut egui::Ui, value: &mut u32, end: u32, step: u32, unit: &str) -> bool {
+    let before = *value;
+    ui.spacing_mut().item_spacing.x = 3.0;
+    if ui.button("−").on_hover_text(format!("Giảm {step} {unit}")).clicked() {
+        *value = (*value + end - step) % end;
+    }
+    let number = egui::DragValue::new(value)
+        .range(0..=end - 1)
+        .speed(0.1)
+        .custom_formatter(|n, _| format!("{n:02.0}"));
+    ui.add(number).on_hover_text(format!("Bấm để gõ {unit}"));
+    if ui.button("+").on_hover_text(format!("Tăng {step} {unit}")).clicked() {
+        *value = (*value + step) % end;
+    }
+    *value != before
+}
+
 /// The month calendar and hour / minute of "Chọn ngày giờ…"; `Some(true)` when the `action`
 /// button ("Hẹn gửi", "Tạm ẩn") was pressed, `Some(false)` when something changed.
 pub(crate) fn calendar(ui: &mut egui::Ui, picker: &mut Picker, now: UtcTimestamp, action: &str) -> Option<bool> {
@@ -1916,20 +1936,9 @@ pub(crate) fn calendar(ui: &mut egui::Ui, picker: &mut Picker, now: UtcTimestamp
     });
     ui.horizontal(|ui| {
         ui.label("Lúc");
-        egui::ComboBox::from_id_salt("compose-hour").width(52.0).selected_text(format!("{:02}", picker.hour)).show_ui(ui, |ui| {
-            for h in 0..24 {
-                changed |= ui.selectable_value(&mut picker.hour, h, format!("{h:02}")).changed();
-            }
-        });
+        changed |= time_part(ui, &mut picker.hour, 24, 1, "giờ");
         ui.label(":");
-        egui::ComboBox::from_id_salt("compose-minute")
-            .width(52.0)
-            .selected_text(format!("{:02}", picker.minute))
-            .show_ui(ui, |ui| {
-                for m in (0..60).step_by(5) {
-                    changed |= ui.selectable_value(&mut picker.minute, m, format!("{m:02}")).changed();
-                }
-            });
+        changed |= time_part(ui, &mut picker.minute, 60, 5, "phút");
     });
     // The month changed under a day it does not have (31 → 30).
     if send_later::at_local(picker.year, picker.month, picker.day, 0, 0).is_none() {
@@ -2338,6 +2347,64 @@ mod tests {
         c.text = "Kính gửi Thầy/Cô Bình,\n\nEm là Nguyễn Văn An.".into();
         assert_eq!(c.try_send(ComposeIntent::Send { acknowledge: false }), Some(ComposeIntent::Send { acknowledge: false }));
         assert!(c.unfilled.is_none() && c.pending_send.is_none());
+    }
+
+    /// "Gửi sau" › "Chọn ngày giờ…": the hour and minute change without closing the menu.
+    #[test]
+    fn the_hour_and_minute_of_a_scheduled_send_can_be_changed() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx, false);
+        let now = UtcTimestamp::from_millis(1_800_000_000_000);
+        let mut picker = Picker::starting(now);
+        let mut menu_open = false;
+        let mut draw = |picker: &mut Picker, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(900.0, 800.0))),
+                events,
+                ..Default::default()
+            };
+            menu_open = false;
+            let mut out = ctx.run_ui(input, |ui| {
+                sticky_menu(ui, "Gửi sau", |ui| {
+                    menu_open = true;
+                    calendar(ui, picker, now, "Hẹn gửi");
+                });
+            });
+            out.textures_delta.clear();
+            let texts: Vec<(String, Rect)> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.visual_bounding_rect())),
+                    _ => None,
+                })
+                .collect();
+            (menu_open, texts)
+        };
+        // Clicks the `nth` text equal to `label`.
+        let mut click = |picker: &mut Picker, label: &str, nth: usize| {
+            let _ = draw(picker, Vec::new());
+            let (_, texts) = draw(picker, Vec::new());
+            let found = texts.iter().filter(|(t, _)| t == label).nth(nth);
+            let at = found.unwrap_or_else(|| panic!("no {label}: {texts:?}")).1.center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let _ = draw(picker, vec![egui::Event::PointerMoved(at)]);
+            let _ = draw(picker, vec![button(true)]);
+            let _ = draw(picker, vec![button(false)]);
+            draw(picker, Vec::new()).0
+        };
+        assert!(click(&mut picker, "Gửi sau", 0), "the menu opens");
+        assert_eq!((picker.hour, picker.minute), (8, 0));
+        assert!(click(&mut picker, "+", 0), "the menu stays open");
+        assert!(click(&mut picker, "+", 1));
+        assert_eq!((picker.hour, picker.minute), (9, 5));
+        assert!(click(&mut picker, "−", 1) && click(&mut picker, "−", 1));
+        assert_eq!((picker.hour, picker.minute), (9, 55), "round the clock");
     }
 
     #[test]

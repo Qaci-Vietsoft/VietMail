@@ -12,7 +12,7 @@ use vietmail_engine::CalendarSync;
 pub const ICT_OFFSET_MINUTES: i64 = 7 * 60;
 
 /// The toast after "In ngay": Windows opened the print page; the user picks the printer there.
-pub const PRINT_HANDED_OVER: &str = "Đã mở hộp thoại In.";
+pub const PRINT_HANDED_OVER: &str = "Đã mở bản in trong trình duyệt. Bấm Ctrl+P để in hoặc lưu PDF.";
 
 /// The toast after answering a meeting invitation. The iMIP reply waits in Hộp thư đi until
 /// the outbox sends it, so it is "queued", never "sent", at this point.
@@ -490,6 +490,9 @@ pub fn phishing(w: &PhishingWarning) -> String {
         PhishingWarning::DisplayNameAddressMismatch { shown, actual } => {
             format!("Tên hiển thị ghi \"{shown}\" nhưng địa chỉ gửi thật là \"{actual}\".")
         }
+        PhishingWarning::KnownNameOtherAddress { name, known, actual } => {
+            format!("Có thể giả mạo \"{name}\": bạn biết tên này từ \"{known}\", còn thư này gửi từ \"{actual}\".")
+        }
         PhishingWarning::LinkDomainMismatch { shown_domain, actual_domain } => {
             format!("Liên kết ghi \"{shown_domain}\" nhưng thực tế dẫn tới \"{actual_domain}\".")
         }
@@ -502,9 +505,6 @@ pub fn phishing(w: &PhishingWarning) -> String {
 pub fn auth(w: &AuthWarning) -> String {
     match w {
         AuthWarning::DmarcFail => "Không xác minh được người gửi (DMARC).".into(),
-        PhishingWarning::KnownNameOtherAddress { name, known, actual } => {
-            format!("Có thể giả mạo \"{name}\": bạn biết tên này từ \"{known}\", còn thư này gửi từ \"{actual}\".")
-        }
         AuthWarning::SpfFail => "Không xác minh được người gửi (SPF).".into(),
         other => code(other),
     }
@@ -867,7 +867,7 @@ pub mod compose {
     pub const SPELLING: &str = "Kiểm tra chính tả";
     pub const SPELLING_IGNORE: &str = "Bỏ qua";
     pub const SPELLING_NO_SUGGESTION: &str = "Không có gợi ý";
-    pub const SPELLING_NONE: &str = "Không thấy lỗi chính tả.";
+    pub const SPELLING_NONE: &str = "Không thấy từ viết sai. Từ có thật nhưng dùng nhầm (\"bao cáo\") thì không phát hiện được.";
 
     /// The tooltip of a word underlined in red.
     #[must_use]

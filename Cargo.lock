@@ -3054,7 +3054,7 @@ dependencies = [
 
 [[package]]
 name = "mailcraft-html"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mailcraft-link",
  "mailcraft-names",
@@ -3065,7 +3065,7 @@ dependencies = [
 
 [[package]]
 name = "mailcraft-link"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mailcraft-names",
  "proptest",
@@ -3073,7 +3073,7 @@ dependencies = [
 
 [[package]]
 name = "mailcraft-names"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proptest",
 ]

@@ -2109,6 +2109,9 @@ impl DesktopApp {
             (Tag::ImmersiveReader(account, message), Done::Query(QueryResult::ImmersiveReader { document })) => {
                 self.open_immersive_reader(account, message, document);
             }
+            (Tag::OpenVietCalendar, Done::VietCalendar { on_event: false }) => {
+                self.toast(texts::VIETCALENDAR_WITHOUT_EVENT, false);
+            }
             (Tag::ReadAloud, Done::Query(QueryResult::ReadAloudStatus { status })) => self.update_read_aloud(status),
             (Tag::DictationStarted(draft), Done::Command(CommandResult::Done)) => self.dictation_ready(draft, false),
             (Tag::DictationPaused(draft), Done::Command(CommandResult::Done)) => self.dictation_ready(draft, true),
@@ -2712,8 +2715,7 @@ impl DesktopApp {
                 self.request_ai_settings(account);
             }
             Tag::AiRun { request } => self.ai_answered(request, Err(e)),
-            Tag::OpenVietCalendar => self
-                .toast("Không mở được VietCalendar.", true),
+            Tag::OpenVietCalendar => self.toast(texts::vietcalendar_failed(e), true),
             Tag::ReadAloud => self.read_aloud_error(e),
             Tag::DictationPaused(draft) | Tag::DictationPoll(draft) => {
                 if self.speech.dictation.as_ref().is_some_and(|s| s.draft == draft) {
@@ -3341,8 +3343,7 @@ impl DesktopApp {
                     .map(|invitation| invitation.event.clone())
                 {
                     self.bridge.run(Tag::OpenVietCalendar, move |host| async move {
-                        host.open_in_vietcalendar(account, &event)?;
-                        Ok(Done::Command(CommandResult::Done))
+                        Ok(Done::VietCalendar { on_event: host.open_in_vietcalendar(account, &event)? })
                     });
                 }
             }

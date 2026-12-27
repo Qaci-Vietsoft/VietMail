@@ -427,7 +427,7 @@ fn successful(response: HttpResponse) -> Result<Vec<u8>, ErrorCode> {
     }
 }
 
-fn launch_failed() -> ErrorCode {
+pub(crate) fn launch_failed() -> ErrorCode {
     ErrorCode::PlatformFailure { service: PlatformService::Browser }
 }
 

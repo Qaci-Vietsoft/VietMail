@@ -465,6 +465,18 @@ pub fn block_reason(reason: &AttachmentBlockReason) -> String {
     }
 }
 
+/// "Mở trong VietCalendar" started the application without the event.
+pub const VIETCALENDAR_WITHOUT_EVENT: &str = "Đã mở VietCalendar. Lời mời chưa tự thêm vào lịch, hãy thêm sự kiện ở đó.";
+
+/// Why "Mở trong VietCalendar" did not work.
+#[must_use]
+pub fn vietcalendar_failed(e: &ErrorCode) -> String {
+    match e {
+        ErrorCode::CapabilityMissing { .. } => "Máy chưa có VietCalendar. Cài từ V-Launcher rồi thử lại.".into(),
+        _ => "Không mở được VietCalendar.".into(),
+    }
+}
+
 /// A sender or link warning.
 #[must_use]
 pub fn phishing(w: &PhishingWarning) -> String {

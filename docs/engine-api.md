@@ -242,9 +242,11 @@ Trợ lý AI dùng port bất đồng bộ `vietmail_ports::AiProvider` (`summar
 
 Engine chỉ trích xuất tệp an toàn từ thư không mã hóa đã tải thân. Mỗi tệp tối đa 10 MiB, với ngân sách trích xuất 500 ms, giới hạn giải nén 16 MiB và tối đa 256 Ki ký tự đầu ra. Lỗi `limit_exceeded {text_extraction}` hoặc `invalid_input {attachment_text}` khiến engine bỏ qua nội dung tệp. Chỉ mục lấy tối đa 2 MiB văn bản đính kèm mỗi thư. Văn bản trích xuất và chỉ mục được giữ trong bộ nhớ.
 
-Bộ cài VietSoft ghi `suite-apps.json` cạnh kho dữ liệu để ánh xạ ứng dụng tới đường dẫn tuyệt đối của tệp `.exe`. Tệp mở bằng ứng dụng Suite được chép (kèm `Zone.Identifier`, `ZoneId=3`) vào `open-attachments/` trong thư mục dữ liệu.
+Ứng dụng Suite được tìm trong `state.json` của V-Launcher (`<launcher>/apps/<id>/<version>/<entry>`), đọc lại mỗi lần mở tệp. Tệp `suite-apps.json` cạnh kho dữ liệu là tùy chọn và được ưu tiên: tệp này ánh xạ ứng dụng tới đường dẫn tuyệt đối của tệp `.exe`. Tệp mở bằng ứng dụng Suite được chép (kèm `Zone.Identifier`, `ZoneId=3`) vào `open-attachments/` trong thư mục dữ liệu.
 
 ### VietCalendar
+
+Khi chưa có cấu hình bàn giao, "Mở trong VietCalendar" chỉ khởi động VietCalendar đã cài và không chuyển sự kiện.
 
 Bộ cài có thể ghi `<data-dir>/calendar-bridge.json` với một đường dẫn tuyệt đối đến thư mục tiếp nhận riêng của VietCalendar.
 

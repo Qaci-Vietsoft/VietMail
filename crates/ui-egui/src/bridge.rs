@@ -26,6 +26,8 @@ pub enum Done {
     /// An account's AI set-up (`Query::AiSettings`) and whether the build can link Gemini
     /// (`Host::gemini_available`).
     AiSettings { result: QueryResult, gemini_available: bool },
+    /// VietCalendar was opened, on the event itself or not (`Host::open_in_vietcalendar`).
+    VietCalendar { on_event: bool },
 }
 
 /// Delivered to the UI.

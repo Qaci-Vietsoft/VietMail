@@ -332,25 +332,32 @@ impl Host {
     }
 
     /// Opens the linked event or the VietCalendar application when an event ID is unavailable.
-    /// `false`: only the installed application was started, which knows nothing of the event (no
-    /// bridge is configured, or its link did not open).
+    /// `Some`: only the installed application was started, which knows nothing of the event (no
+    /// bridge is configured, or its link did not open); the event is in this `.ics` file, in the
+    /// user's downloads, for VietCalendar to import.
     ///
     /// # Errors
     /// Without an installed VietCalendar: the bridge is unconfigured, stored links cannot be
     /// read, or the application could not be launched.
-    pub fn open_in_vietcalendar(&self, account: AccountId, event: &vietmail_core_types::CalendarEvent) -> Result<bool, ErrorCode> {
+    pub fn open_in_vietcalendar(&self, account: AccountId, event: &vietmail_core_types::CalendarEvent) -> Result<Option<PathBuf>, ErrorCode> {
         let linked = match &self.calendar {
             Some(calendar) => calendar.open(account, event),
             None => Err(ErrorCode::CapabilityMissing {
                 capability: vietmail_core_types::RequiredCapability::CalendarBridge,
             }),
         };
-        let Err(error) = linked else { return Ok(true) };
+        let Err(error) = linked else { return Ok(None) };
         let launcher = launcher_apps::LauncherApps::for_data_dir(&self.data_dir);
         let programs = std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("Programs"));
         let program =
             launcher_apps::LauncherApps::vietcalendar(launcher.as_ref(), programs.as_deref()).ok_or(error)?;
-        launcher_apps::start(&program, None).map(|()| false).map_err(|_| calendar_bridge::launch_failed())
+        #[cfg(windows)]
+        let downloads = vietmail_platform_win::folders::downloads();
+        #[cfg(not(windows))]
+        let downloads = std::env::home_dir().map(|home| home.join("Downloads")).filter(|dir| dir.is_dir());
+        let file = calendar_bridge::save_event(&downloads.unwrap_or_else(|| self.data_dir.clone()), event)?;
+        launcher_apps::start(&program, None).map_err(|_| calendar_bridge::launch_failed())?;
+        Ok(Some(file))
     }
 
     /// Accounts left unconnected at start-up.

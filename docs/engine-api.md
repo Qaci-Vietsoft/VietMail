@@ -52,7 +52,7 @@ Thao tác trên thư được ghi cục bộ trước và đưa vào hàng đợ
 | Thư | `set_keyword`, `move_message`, `delete_message`, `add_label`, `remove_label`, `set_pinned`, `archive_message`, `unarchive_message` (hoàn tác lưu trữ: về Inbox), `report_message {kind: spam\|phishing}`, `unreport_message {mailboxes, notjunk}` (hoàn tác báo cáo: bỏ `$junk`, về lại các thư mục cũ), `mark_not_junk` (đặt `$notjunk`, bỏ `$junk`, Junk → Inbox; chạy được ngoại tuyến), `unsubscribe`, `set_workflow` (hộp thư dùng chung) | `done` / `conflict` |
 | Tải | `load_body`, `open_server_hit` | `body` / `message` |
 | Đọc | `read_message` (giải mã, xác minh chữ ký, hiển thị an toàn EFAIL) | `reading {view: MessageView}` |
-| In | `export_print` (không cần dịch vụ in), `print_message` (qua `PrintService`) | `print {document, html}` |
+| In | `export_print` (không cần dịch vụ in), `print_message` (qua `PrintService`; trên Windows, trang mở trong trình duyệt và tự hiện hộp thoại In) | `print {document, html}` |
 | Đọc to | `start_read_aloud {account, message, locale?, rate?}`, `pause_read_aloud`, `resume_read_aloud`, `stop_read_aloud` | `done` |
 | Đọc chính tả | `start_dictation {locale?}`, `pause_dictation`, `stop_dictation`, `poll_dictation`, `apply_dictation {account, draft, target, cursor_char, text, is_final}` | `done`, `dictation_events {events}`, `dictation_applied {text, cursor_char}` |
 | Thư mục | `create_folder`, `rename_folder`, `move_folder`, `delete_folder` | `mailbox` / `done` |
@@ -246,7 +246,7 @@ Engine chỉ trích xuất tệp an toàn từ thư không mã hóa đã tải t
 
 ### VietCalendar
 
-Khi chưa có cấu hình bàn giao, "Mở trong VietCalendar" chỉ khởi động VietCalendar đã cài và không chuyển sự kiện.
+Khi chưa có cấu hình bàn giao, "Mở trong VietCalendar" lưu sự kiện thành tệp `.ics` trong thư mục Tải xuống rồi khởi động VietCalendar đã cài; người dùng nhập tệp đó ở "Nhập / xuất .ics".
 
 Bộ cài có thể ghi `<data-dir>/calendar-bridge.json` với một đường dẫn tuyệt đối đến thư mục tiếp nhận riêng của VietCalendar.
 

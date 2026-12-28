@@ -15,6 +15,7 @@
 //! block justified by a `// SAFETY:` comment.
 #![deny(unsafe_code)]
 
+pub mod folders;
 pub mod gpg_agent;
 pub mod token_vault;
 

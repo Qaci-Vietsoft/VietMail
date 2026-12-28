@@ -12,7 +12,7 @@ use vietmail_engine::CalendarSync;
 pub const ICT_OFFSET_MINUTES: i64 = 7 * 60;
 
 /// The toast after "In ngay": Windows opened the print page; the user picks the printer there.
-pub const PRINT_HANDED_OVER: &str = "Đã mở bản in trong trình duyệt. Bấm Ctrl+P để in hoặc lưu PDF.";
+pub const PRINT_HANDED_OVER: &str = "Đang mở hộp thoại In trong trình duyệt.";
 
 /// The toast after answering a meeting invitation. The iMIP reply waits in Hộp thư đi until
 /// the outbox sends it, so it is "queued", never "sent", at this point.
@@ -21,7 +21,7 @@ pub fn rsvp_queued(calendar: &CalendarSync) -> (String, bool) {
     const QUEUED: &str = "Đã xếp hàng phản hồi, sẽ gửi khi có mạng";
     match calendar {
         CalendarSync::Synced => (format!("{QUEUED}; đã cập nhật VietCalendar."), false),
-        CalendarSync::Missing => (format!("{QUEUED}. Máy chưa có VietCalendar nên chưa thêm vào lịch."), false),
+        CalendarSync::Missing => (format!("{QUEUED}. Bấm \"Mở trong VietCalendar\" để thêm vào lịch."), false),
         CalendarSync::Failed { error } => {
             (format!("{QUEUED}, nhưng VietCalendar báo lỗi: {}", self::error(error)), true)
         }
@@ -465,8 +465,13 @@ pub fn block_reason(reason: &AttachmentBlockReason) -> String {
     }
 }
 
-/// "Mở trong VietCalendar" started the application without the event.
-pub const VIETCALENDAR_WITHOUT_EVENT: &str = "Đã mở VietCalendar. Lời mời chưa tự thêm vào lịch, hãy thêm sự kiện ở đó.";
+/// "Mở trong VietCalendar" started the application without the event, which waits in `file`.
+#[must_use]
+pub fn vietcalendar_import(file: &std::path::Path) -> String {
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let folder = file.parent().and_then(std::path::Path::file_name).unwrap_or_default().to_string_lossy();
+    format!("Đã lưu \"{name}\" vào thư mục {folder}. Trong VietCalendar, chọn Cài đặt › Nhập / xuất .ics rồi chọn tệp này.")
+}
 
 /// Why "Mở trong VietCalendar" did not work.
 #[must_use]
@@ -1409,7 +1414,7 @@ mod tests {
             assert!(text.starts_with("Đã xếp hàng phản hồi"), "{text}");
             assert!(!text.contains("Đã gửi"), "{text}");
         }
-        assert!(rsvp_queued(&CalendarSync::Missing).0.contains("chưa có VietCalendar"));
+        assert!(rsvp_queued(&CalendarSync::Missing).0.contains("Mở trong VietCalendar"));
         assert!(
             rsvp_queued(&CalendarSync::Failed { error: ErrorCode::NetworkUnavailable }).1,
             "a calendar failure is an error toast"

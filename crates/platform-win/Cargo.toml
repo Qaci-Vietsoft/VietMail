@@ -26,6 +26,8 @@ windows = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+base64.workspace = true
+sha2.workspace = true
 p256.workspace = true
 rcgen.workspace = true
 tempfile.workspace = true

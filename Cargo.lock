@@ -6020,10 +6020,12 @@ name = "vietmail-platform-win"
 version = "0.2.0"
 dependencies = [
  "aes-gcm 0.11.1",
+ "base64 0.22.1",
  "getrandom 0.4.4",
  "p256",
  "pgp",
  "rcgen",
+ "sha2",
  "tempfile",
  "unicode-normalization",
  "url",

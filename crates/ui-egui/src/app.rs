@@ -2126,8 +2126,8 @@ impl DesktopApp {
             (Tag::ImmersiveReader(account, message), Done::Query(QueryResult::ImmersiveReader { document })) => {
                 self.open_immersive_reader(account, message, document);
             }
-            (Tag::OpenVietCalendar, Done::VietCalendar { on_event: false }) => {
-                self.toast(texts::VIETCALENDAR_WITHOUT_EVENT, false);
+            (Tag::OpenVietCalendar, Done::VietCalendar { to_import: Some(file) }) => {
+                self.toast(texts::vietcalendar_import(&file), false);
             }
             (Tag::ReadAloud, Done::Query(QueryResult::ReadAloudStatus { status })) => self.update_read_aloud(status),
             (Tag::DictationStarted(draft), Done::Command(CommandResult::Done)) => self.dictation_ready(draft, false),
@@ -3371,7 +3371,7 @@ impl DesktopApp {
                     .map(|invitation| invitation.event.clone())
                 {
                     self.bridge.run(Tag::OpenVietCalendar, move |host| async move {
-                        Ok(Done::VietCalendar { on_event: host.open_in_vietcalendar(account, &event)? })
+                        Ok(Done::VietCalendar { to_import: host.open_in_vietcalendar(account, &event)? })
                     });
                 }
             }

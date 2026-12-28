@@ -466,10 +466,17 @@ pub fn block_reason(reason: &AttachmentBlockReason) -> String {
 }
 
 /// "Mở trong VietCalendar" started the application without the event, which waits in `file`.
+/// An invitation to a `gmail` address also reaches VietCalendar through Google Calendar once it is
+/// connected there; importing the file as well would show the meeting twice.
 #[must_use]
-pub fn vietcalendar_import(file: &std::path::Path) -> String {
+pub fn vietcalendar_import(file: &std::path::Path, gmail: bool) -> String {
     let name = file.file_name().unwrap_or_default().to_string_lossy();
     let folder = file.parent().and_then(std::path::Path::file_name).unwrap_or_default().to_string_lossy();
+    if gmail {
+        return format!(
+            "Đã mở VietCalendar. Nếu ở đó đã nối Google, cuộc họp tự hiện sau khi đồng bộ. Nếu chưa, vào Cài đặt › Nhập / xuất .ics và chọn \"{name}\" trong thư mục {folder}."
+        );
+    }
     format!("Đã lưu \"{name}\" vào thư mục {folder}. Trong VietCalendar, chọn Cài đặt › Nhập / xuất .ics rồi chọn tệp này.")
 }
 
@@ -1431,6 +1438,18 @@ mod tests {
             rsvp_queued(&CalendarSync::Failed { error: ErrorCode::NetworkUnavailable }).1,
             "a calendar failure is an error toast"
         );
+    }
+
+    #[test]
+    fn a_gmail_invitation_need_not_be_imported_when_google_is_connected() {
+        let file = std::path::Path::new("Downloads").join("Lời mời - Họp.ics");
+        let gmail = vietcalendar_import(&file, true);
+        assert!(gmail.contains("Nếu ở đó đã nối Google, cuộc họp tự hiện"), "{gmail}");
+        let other = vietcalendar_import(&file, false);
+        assert!(!other.contains("Google"), "{other}");
+        for text in [gmail, other] {
+            assert!(text.contains("\"Lời mời - Họp.ics\"") && text.contains("thư mục Downloads"), "{text}");
+        }
     }
 
     #[test]

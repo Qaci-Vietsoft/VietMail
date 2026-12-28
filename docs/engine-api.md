@@ -246,7 +246,7 @@ Engine chỉ trích xuất tệp an toàn từ thư không mã hóa đã tải t
 
 ### VietCalendar
 
-Khi chưa có cấu hình bàn giao, "Mở trong VietCalendar" lưu sự kiện thành tệp `.ics` trong thư mục Tải xuống rồi khởi động VietCalendar đã cài; người dùng nhập tệp đó ở "Nhập / xuất .ics".
+Khi chưa có cấu hình bàn giao, "Mở trong VietCalendar" lưu sự kiện thành tệp `.ics` trong thư mục Tải xuống rồi khởi động VietCalendar đã cài; người dùng nhập tệp đó ở "Nhập / xuất .ics". Với tài khoản Gmail, người đã nối Google trong VietCalendar không cần nhập: cuộc họp đến qua Google Calendar.
 
 Bộ cài có thể ghi `<data-dir>/calendar-bridge.json` với một đường dẫn tuyệt đối đến thư mục tiếp nhận riêng của VietCalendar.
 

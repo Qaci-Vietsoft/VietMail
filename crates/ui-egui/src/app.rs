@@ -168,7 +168,8 @@ pub enum Tag {
     Files(MessageId),
     /// An answered invitation (re-read afterwards).
     Answered(MessageId),
-    OpenVietCalendar,
+    /// VietCalendar was asked for from a message; `gmail`: of a Gmail account.
+    OpenVietCalendar { gmail: bool },
     /// Answers for the settings window.
     Settings,
     /// A settings change: the note to show when it worked, and whether open messages are shown
@@ -2126,8 +2127,8 @@ impl DesktopApp {
             (Tag::ImmersiveReader(account, message), Done::Query(QueryResult::ImmersiveReader { document })) => {
                 self.open_immersive_reader(account, message, document);
             }
-            (Tag::OpenVietCalendar, Done::VietCalendar { to_import: Some(file) }) => {
-                self.toast(texts::vietcalendar_import(&file), false);
+            (Tag::OpenVietCalendar { gmail }, Done::VietCalendar { to_import: Some(file) }) => {
+                self.toast(texts::vietcalendar_import(&file, gmail), false);
             }
             (Tag::ReadAloud, Done::Query(QueryResult::ReadAloudStatus { status })) => self.update_read_aloud(status),
             (Tag::DictationStarted(draft), Done::Command(CommandResult::Done)) => self.dictation_ready(draft, false),
@@ -2743,7 +2744,7 @@ impl DesktopApp {
                 self.request_ai_settings(account);
             }
             Tag::AiRun { request } => self.ai_answered(request, Err(e)),
-            Tag::OpenVietCalendar => self.toast(texts::vietcalendar_failed(e), true),
+            Tag::OpenVietCalendar { .. } => self.toast(texts::vietcalendar_failed(e), true),
             Tag::ReadAloud => self.read_aloud_error(e),
             Tag::DictationPaused(draft) | Tag::DictationPoll(draft) => {
                 if self.speech.dictation.as_ref().is_some_and(|s| s.draft == draft) {
@@ -3370,7 +3371,10 @@ impl DesktopApp {
                     .and_then(|view| view.invitation.as_ref())
                     .map(|invitation| invitation.event.clone())
                 {
-                    self.bridge.run(Tag::OpenVietCalendar, move |host| async move {
+                    let gmail = self.accounts.iter().any(|a| {
+                        a.record.id == account && a.record.provider == vietmail_core_types::ProviderKind::Gmail
+                    });
+                    self.bridge.run(Tag::OpenVietCalendar { gmail }, move |host| async move {
                         Ok(Done::VietCalendar { to_import: host.open_in_vietcalendar(account, &event)? })
                     });
                 }

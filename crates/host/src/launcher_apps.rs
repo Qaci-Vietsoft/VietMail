@@ -46,6 +46,13 @@ impl LauncherApps {
         (path.is_absolute() && path.is_file() && is_program(&path)).then_some(path)
     }
 
+    /// The data directory V-Launcher gives `program`, when it is one of the applications it
+    /// installed.
+    fn data_dir_of(&self, program: &Path) -> Option<PathBuf> {
+        let id = program.strip_prefix(self.root.join("apps")).ok()?.components().next()?;
+        Some(self.root.join("appdata").join(id))
+    }
+
     /// The installed VietCalendar. The launcher only holds its installer, which must not be run
     /// from here; the program itself is under `programs` (`%LOCALAPPDATA%\Programs`).
     pub(crate) fn vietcalendar(launcher: Option<&Self>, programs: Option<&Path>) -> Option<PathBuf> {
@@ -56,9 +63,14 @@ impl LauncherApps {
     }
 }
 
-/// Starts another application, on `file` if given, without the launcher variables meant for
-/// VietMail (its sign-in code, its data directory).
-pub(crate) fn start(program: &Path, file: Option<&Path>) -> std::io::Result<()> {
+/// Starts another application, on `file` if given. One that `launcher` installed opens on the data
+/// it has when V-Launcher starts it; without that it would show an empty profile of its own.
+pub(crate) fn start(launcher: Option<&LauncherApps>, program: &Path, file: Option<&Path>) -> std::io::Result<()> {
+    command(launcher, program, file).spawn().map(drop)
+}
+
+/// The launcher variables meant for VietMail (its sign-in code, its data directory) are left out.
+fn command(launcher: Option<&LauncherApps>, program: &Path, file: Option<&Path>) -> Command {
     let mut command = Command::new(program);
     command.args(file).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     for (name, _) in std::env::vars_os() {
@@ -66,7 +78,10 @@ pub(crate) fn start(program: &Path, file: Option<&Path>) -> std::io::Result<()> 
             command.env_remove(name);
         }
     }
-    command.spawn().map(drop)
+    if let Some(dir) = launcher.and_then(|l| l.data_dir_of(program)) {
+        command.env("FECO_APP_DATA_DIR", dir);
+    }
+    command
 }
 
 #[cfg(test)]
@@ -124,6 +139,22 @@ pub(crate) mod tests {
         assert_eq!(apps.executable("vietmail"), None, "not listed");
         std::fs::remove_file(apps.executable("vietword").unwrap()).unwrap();
         assert_eq!(apps.executable("vietword"), None, "removed from the disk");
+    }
+
+    #[test]
+    fn an_application_of_the_launcher_opens_on_the_data_it_has_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        install(&root, &[("vietcell", "0.3.0", "VietCell/vietcell.exe")]);
+        let apps = LauncherApps { root: root.clone() };
+        let data_dir = |launcher: Option<&LauncherApps>, program: &Path| {
+            let command = command(launcher, program, None);
+            command.get_envs().find(|(name, _)| *name == "FECO_APP_DATA_DIR").and_then(|(_, dir)| dir.map(PathBuf::from))
+        };
+        let cell = apps.executable("vietcell").unwrap();
+        assert_eq!(data_dir(Some(&apps), &cell), Some(root.join("appdata").join("vietcell")));
+        assert_eq!(data_dir(Some(&apps), &root.join("VietCell.exe")), None, "installed by something else");
+        assert_eq!(data_dir(None, &cell), None);
     }
 
     #[test]

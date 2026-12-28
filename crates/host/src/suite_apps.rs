@@ -79,7 +79,7 @@ impl SuiteAppLauncher for ProcessSuiteLauncher {
 
     fn open(&self, app: SuiteApp, path: &Path) -> Result<(), ErrorCode> {
         let exe = self.executable(app).ok_or(ErrorCode::CapabilityMissing { capability: RequiredCapability::SuiteApp { app } })?;
-        start(&exe, Some(path)).map_err(|_| ErrorCode::PlatformFailure { service: PlatformService::SuiteApp })
+        start(self.launcher.as_ref(), &exe, Some(path)).map_err(|_| ErrorCode::PlatformFailure { service: PlatformService::SuiteApp })
     }
 }
 

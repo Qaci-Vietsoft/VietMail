@@ -356,7 +356,7 @@ impl Host {
         #[cfg(not(windows))]
         let downloads = std::env::home_dir().map(|home| home.join("Downloads")).filter(|dir| dir.is_dir());
         let file = calendar_bridge::save_event(&downloads.unwrap_or_else(|| self.data_dir.clone()), event)?;
-        launcher_apps::start(&program, None).map_err(|_| calendar_bridge::launch_failed())?;
+        launcher_apps::start(launcher.as_ref(), &program, None).map_err(|_| calendar_bridge::launch_failed())?;
         Ok(Some(file))
     }
 

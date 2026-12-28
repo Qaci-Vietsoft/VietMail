@@ -16,7 +16,7 @@ Phân hệ **Email Core (Windows-first, pure Rust, UI-agnostic)** kết hợp ma
 
 ## Hướng dẫn sử dụng
 
-Dành cho người dùng VietMail 0.2.0 trên Windows. Phần sau mục này dành cho nhà phát triển.
+Dành cho người dùng VietMail 0.2.1 trên Windows. Phần sau mục này dành cho nhà phát triển.
 
 - [1. Cài đặt](#1-cài-đặt)
 - [2. Thêm tài khoản Gmail](#2-thêm-tài-khoản-gmail)
@@ -30,7 +30,7 @@ Dành cho người dùng VietMail 0.2.0 trên Windows. Phần sau mục này dà
 
 ### 1. Cài đặt
 
-1. Mở trang [Releases](https://github.com/Qaci-Vietsoft/VietMail/releases), tải `VietMail-v0.2.0-windows-x64.zip`.
+1. Mở trang [Releases](https://github.com/Qaci-Vietsoft/VietMail/releases), tải `VietMail-v0.2.1-windows-x64.zip`.
 2. Giải nén vào một thư mục, ví dụ `C:\VietMail`.
 3. Bấm đúp `vietmail-desktop.exe`.
 
@@ -66,10 +66,15 @@ Muốn xem trước mà chưa đăng nhập? Chọn **Xem thử hộp thư mẫu
 - **Dọn thư:** xóa nhanh thư của một người gửi trong thư mục đang mở: xóa tất cả, chỉ giữ thư mới
   nhất, hoặc xóa cả thư sau này. VietMail báo số thư sẽ bị ảnh hưởng trước khi làm.
 - **Đọc tập trung:** mở thư toàn màn hình, dễ đọc thư dài.
-- **Lời mời họp:** trả lời **Chấp nhận** / **Từ chối** ngay trong thư; nếu máy có VietCalendar, lịch được cập nhật.
+- **Lời mời họp:** trả lời **Chấp nhận** / **Từ chối** ngay trong thư. Để cuộc họp của Gmail tự hiện trong VietCalendar:
+  mở VietCalendar, chọn **+ Thêm lịch** › **Google** và đăng nhập cùng địa chỉ Gmail (trong giai đoạn thử nghiệm,
+  địa chỉ này phải nằm trong danh sách người dùng thử của VietCalendar). Chưa nối Google thì bấm
+  **Mở trong VietCalendar** rồi nhập tệp `.ics` vừa lưu; đã nối thì không nhập, để cuộc họp không bị trùng.
+- **Ảnh từ xa:** được ẩn để người gửi không biết bạn đã mở thư. Bấm **Hiện ảnh** khi cần.
+- **Tệp Office và PDF:** mở bằng VietWord, VietCell, VietSlide, VietPDF nếu đã cài từ V-Launcher.
 - **Cảnh báo an toàn:** VietMail cảnh báo người gửi giả mạo, liên kết đáng ngờ và chặn tệp nguy hiểm
   (.exe, tệp có macro…). Dấu **Quan trọng** của Gmail chỉ để xem; gắn cờ không đổi dấu này.
-- **In:** **Xuất bản in (HTML)…** rồi in từ trình duyệt.
+- **In:** chọn **In ngay**, hoặc **Xuất bản in (HTML)…** rồi in từ trình duyệt.
 - **Đồng bộ:** trạng thái ở thanh trên (**Đã đồng bộ**, **Mất kết nối**, **Cần đăng nhập lại**…).
   Nhấn **F5** để làm mới.
 
@@ -77,8 +82,9 @@ Muốn xem trước mà chưa đăng nhập? Chọn **Xem thử hộp thư mẫu
 
 - Bấm **Soạn thư**. Thư nháp tự lưu (**Đã lưu nháp**). Đóng cửa sổ bằng **Lưu và đóng**; mở lại
   trong **Thư nháp** › **Sửa bản nháp**.
-- **Đính kèm:** kéo thả tệp vào cửa sổ soạn, hoặc **Đính kèm tệp** / **Đính kèm ảnh**. Thư tối đa
-  25 MB. Nếu thư nhắc "đính kèm" mà chưa có tệp, VietMail hỏi lại trước khi gửi.
+- **Đính kèm:** kéo thả tệp vào cửa sổ soạn, hoặc **Đính kèm tệp** / **Đính kèm ảnh**. Thư Gmail tối đa
+  25 MB; tệp lớn hơn có thể thay bằng liên kết tải về, ví dụ từ Google Drive.
+  Nếu thư nhắc "đính kèm" mà chưa có tệp, VietMail hỏi lại trước khi gửi.
 - **Hoàn tác:** sau khi bấm **Gửi**, thư chờ vài giây trong Hộp thư đi; bấm **Hoàn tác** để sửa tiếp.
 - **Hẹn giờ gửi:** bấm mũi tên cạnh **Gửi**, chọn một mốc có sẵn (ví dụ **Sáng mai**) hoặc
   **Chọn ngày giờ…** rồi **Hẹn gửi**. Với Gmail, thư chỉ
@@ -242,7 +248,7 @@ giữ nguyên hành vi. Không dùng tính năng này cho bản phát hành.
 ## Đóng gói phát hành Windows x64 cho V-Launcher (F-Eco)
 
 Bản phát hành cho V-Launcher (F-Eco) dùng manifest [`f-app.toml`](f-app.toml) (`id = "vietmail"`,
-`version = "0.2.0"`, nền tảng `windows-x64`, `entry = "vietmail-desktop.exe"`) và **bản dựng thường**
+`version = "0.2.1"`, nền tảng `windows-x64`, `entry = "vietmail-desktop.exe"`) và **bản dựng thường**
 (không bật `preview-profile`) để ứng dụng nhận `FECO_APP_DATA_DIR`, hiển thị tiêu đề cửa sổ
 `VietMail` và trao đổi mã khởi chạy `FECO_LAUNCH_CODE` ở nền.
 

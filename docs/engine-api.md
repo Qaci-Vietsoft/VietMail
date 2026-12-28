@@ -114,7 +114,7 @@ Quy tắc Frontend phải tôn trọng:
 | `search_server {…, page}` | `server_hits` | Phần server tìm thêm, trừ kết quả đã có cục bộ |
 | `security_policy {account}` | `security_policy` | |
 | `student_templates` | `student_templates` | 4 mẫu thư sinh viên dựng sẵn |
-| `spell_check {account, draft}` | `spell_check {subject, body}` | `capability_missing {spell_checker}` khi chưa có `vs-proof-vi` |
+| `spell_check {account, draft}` | `spell_check {subject, body}` | `capability_missing {spell_checker}` khi chưa có bộ kiểm tra. Kết quả gồm cả từ có thật nhưng dùng nhầm (`bao cáo`) theo danh sách cụm từ của engine |
 | `salutation_check {account, draft}` | `salutation {missing}` | |
 | `message_text {account, message}` | `message_text {text}` | Văn bản sạch, **không giải mã**; `null` nếu thư có bất kỳ phần mã hóa nào. Dành cho agent / AI |
 | `immersive_reader {account, message}` | `immersive_reader {document: {text, config}}` | Chế độ đọc tập trung dùng nội dung thư đã tải. `config` có `font_scale_percent` và `line_spacing_percent` |
@@ -161,7 +161,7 @@ Mã không phụ thuộc ngôn ngữ; Frontend tự dịch. Nhóm chính:
 
 ## 7. AccountCapabilities
 
-`sieve`, `vacation_sieve` (trả lời tự động trên server), `delayed_send {max_seconds}`, `sharing`, `label_model` (`gmail_labels` / `imap_keywords` / `jmap_multi_mailbox`), `server_threading`, `push_mode`, `cloud_upload_limit`. UI ẩn hoặc làm mờ tính năng theo bảng này thay vì đoán theo nhà cung cấp.
+`sieve`, `vacation_sieve` (trả lời tự động trên server), `delayed_send {max_seconds}`, `sharing`, `label_model` (`gmail_labels` / `imap_keywords` / `jmap_multi_mailbox`), `server_threading`, `push_mode`, `cloud_upload_limit`, `max_message_size` (byte của thư sau mã hóa mà máy chủ nhận, không có khi máy chủ không báo). UI ẩn hoặc làm mờ tính năng theo bảng này thay vì đoán theo nhà cung cấp.
 
 ## 8. `vietmail-cli` — CLI headless
 

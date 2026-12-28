@@ -872,7 +872,7 @@ pub mod compose {
     pub const SPELLING: &str = "Kiểm tra chính tả";
     pub const SPELLING_IGNORE: &str = "Bỏ qua";
     pub const SPELLING_NO_SUGGESTION: &str = "Không có gợi ý";
-    pub const SPELLING_NONE: &str = "Không thấy từ viết sai. Từ có thật nhưng dùng nhầm (\"bao cáo\") thì không phát hiện được.";
+    pub const SPELLING_NONE: &str = "Không thấy lỗi chính tả.";
 
     /// The tooltip of a word underlined in red.
     #[must_use]
@@ -915,6 +915,18 @@ pub mod compose {
     pub const SEND_ANYWAY: &str = "Vẫn gửi không có tệp";
     pub const BACK_TO_ATTACH: &str = "Quay lại đính kèm";
     pub const AS_LINKS: &str = "Gửi tệp lớn dạng liên kết";
+    pub const DRIVE_LINK: &str = "Gửi bằng liên kết Google Drive…";
+    pub const OPEN_DRIVE: &str = "Mở Google Drive";
+    pub const PASTE_LINK: &str = "2. Dán liên kết chia sẻ:";
+    pub const USE_LINK: &str = "Thay tệp bằng liên kết";
+    pub const BAD_FILE_LINK: &str = "Liên kết phải bắt đầu bằng https://";
+    pub const REMOVE_LINK: &str = "Bỏ liên kết này";
+
+    /// The first step of sending a file too large as a link.
+    #[must_use]
+    pub fn upload_step(filename: &str) -> String {
+        format!("1. Tải \"{filename}\" lên Drive, chia sẻ cho \"Bất kỳ ai có đường liên kết\".")
+    }
     pub const DISMISS: &str = "Ẩn";
     pub const TEMPLATE_USED: &str = "Đã dùng mẫu thư.";
 
@@ -930,15 +942,15 @@ pub mod compose {
         format!("Địa chỉ \"{addr}\" chưa đúng: sửa hoặc xóa thẻ màu đỏ.")
     }
 
-    /// Gửi refused: the message is over 25 MB once encoded. Says how large, what to leave out
+    /// Gửi refused: the message is over the server's limit once encoded. Says how large, what to leave out
     /// and, when the account can upload (`links`), that large files may go as links.
     #[must_use]
     pub fn too_large(over: &crate::compose::Oversize, links: bool) -> String {
-        use crate::compose::{ATTACHMENT_LIMIT, size_label};
+        use crate::compose::size_label;
         let mut text = format!(
             "{TOO_LARGE} khoảng {} khi gửi, tối đa {} MB.",
             size_label(over.encoded),
-            ATTACHMENT_LIMIT / (1024 * 1024)
+            over.limit / (1024 * 1024)
         );
         if over.leave_out.is_empty() {
             text.push_str(" Rút ngắn nội dung thư rồi gửi lại.");

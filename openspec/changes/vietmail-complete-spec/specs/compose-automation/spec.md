@@ -47,6 +47,12 @@
 - **THEN** hệ thống SHALL trả về danh sách chẩn đoán có tọa độ vị trí (`span`), cấp độ tầng (`Typo` / `ToneDiacritic` / `GrammarStyle`) và danh sách gợi ý sửa
 - **AND** nếu mô-đun kiểm tra chính tả không khả dụng, hệ thống SHALL trả về kết quả rỗng hoặc `CapabilityMissing` mà MUST NOT cản trở thao tác lưu hay gửi thư
 
+#### Scenario: Từ có thật nhưng dùng nhầm
+- **GIVEN** bản nháp chứa "bao cáo", "sữa chữa" và bộ kiểm tra từng âm tiết không coi các âm tiết đó là lỗi
+- **WHEN** lớp giao diện gửi yêu cầu kiểm tra chính tả cho bản nháp
+- **THEN** hệ thống SHALL trả thêm chẩn đoán cho cả cụm với gợi ý "báo cáo", "sửa chữa"
+- **AND** một cụm viết đúng theo nghĩa khác ("báo cao", "sửa chưa") MUST NOT bị báo lỗi
+
 ### Requirement: Large Attachment Cloud Link Offloading
 `[MVP]` Khi tổng kích thước tệp đính kèm trong bản nháp vượt ngưỡng cấu hình (mặc định 20 MiB) trên tài khoản có năng lực lưu trữ cloud (`capabilities.cloud_upload_limit`), hệ thống SHALL hỗ trợ tải tệp lớn lên máy chủ lưu trữ tổ chức/VietSoft và chèn liên kết tải về có thời hạn vào nội dung thư thay vì nhúng trực tiếp vào MIME; nếu máy chủ không hỗ trợ upload cloud, hệ thống SHALL báo lỗi vượt giới hạn kích thước rõ ràng.
 
@@ -55,6 +61,12 @@
 - **WHEN** người dùng chọn chế độ chuyển thành link cloud để gửi
 - **THEN** hệ thống SHALL tải tệp qua kết nối HTTPS có xác thực, nhận liên kết chia sẻ kèm ngày hết hạn và chèn khối liên kết rõ ràng vào cả phần plain text lẫn HTML của thư
 - **AND** tệp 45 MiB gốc MUST NOT bị nhúng nguyên khối vào gói MIME gửi qua SMTP/JMAP
+
+#### Scenario: Thay tệp quá lớn bằng liên kết người dùng dán
+- **GIVEN** tài khoản Gmail không có lưu trữ cloud và bản nháp có tệp 45 MiB, vượt mức máy chủ công bố (`SIZE`, hoặc 25 MiB sau mã hóa khi máy chủ không công bố)
+- **WHEN** người dùng dán liên kết chia sẻ `https://` của tệp
+- **THEN** hệ thống SHALL bỏ tệp khỏi thư và chèn tên tệp, liên kết, dung lượng vào nội dung, không ghi ngày hết hạn
+- **AND** liên kết không phải `https://` MUST bị từ chối và tệp vẫn còn trong bản nháp
 
 ### Requirement: Outbox State Machine for Undo Send and Local Scheduled Send
 `[MVP]` Hệ thống SHALL triển khai **Hoàn tác gửi (Undo Send)** (khoảng trễ cấu hình 5–30 giây) và **Hẹn giờ gửi cục bộ (Send Later fallback)** trên một máy trạng thái Outbox tường minh (`Pending { send_at }` → `Dispatching` → `Sent` | `FailedRetryable` | `UncertainNeedsReview`), bảo đảm vừa không âm thầm gửi trùng (*at-most-once*) vừa không bao giờ làm mất thư khi crash.

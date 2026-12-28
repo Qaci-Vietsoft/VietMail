@@ -1019,14 +1019,17 @@ pub struct SnoozedView {
     pub wake_at: UtcTimestamp,
 }
 
-/// An attachment uploaded to cloud storage instead of travelling inside the message.
+/// A file in cloud storage instead of inside the message: uploaded by the engine, or by the user
+/// who gave its link.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudLink {
     pub filename: String,
     pub size: u64,
     /// `https://` only.
     pub url: String,
-    pub expires_at: UtcTimestamp,
+    /// `None`: not known (a link the user gave).
+    #[serde(default)]
+    pub expires_at: Option<UtcTimestamp>,
 }
 
 /// A file attached to a draft (content stored with [`Command::PutAttachment`]).

@@ -137,6 +137,11 @@ impl Session {
             push_mode,
             // No JMAP capability announces organisation file storage yet.
             cloud_upload_limit: None,
+            max_message_size: caps
+                .and_then(|c| c.get(MAIL))
+                .and_then(|m| m.get("maxSizeAttachmentsPerEmail"))
+                .and_then(Value::as_u64)
+                .filter(|&m| m > 0),
             vacation_sieve: caps
                 .and_then(|c| c.get(SIEVE))
                 .and_then(|s| s.get("sieveExtensions"))

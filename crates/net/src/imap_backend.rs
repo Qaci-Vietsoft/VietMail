@@ -655,13 +655,14 @@ impl ImapSmtpBackend {
 impl MailBackend for ImapSmtpBackend {
     async fn capabilities(&self) -> Result<AccountCapabilities, ErrorCode> {
         let caps = self.with(|_, s| Box::pin(async move { Ok(s.client.capabilities().clone()) })).await?;
-        let delayed_send = match SmtpClient::connect(&self.cfg.smtp, self.cfg.tls.clone(), self.cfg.timeout).await {
+        let (delayed_send, max_message_size) = match SmtpClient::connect(&self.cfg.smtp, self.cfg.tls.clone(), self.cfg.timeout).await {
             Ok(smtp) => {
-                let fr = smtp.capabilities().future_release;
+                let (fr, size) = (smtp.capabilities().future_release, smtp.capabilities().size);
                 smtp.quit().await;
-                fr.map(|f| DelayedSendCapability { max_seconds: f.max_interval_secs })
+                // RFC 1870: `SIZE 0` means no fixed limit.
+                (fr.map(|f| DelayedSendCapability { max_seconds: f.max_interval_secs }), size.filter(|&s| s > 0))
             }
-            Err(_) => None,
+            Err(_) => (None, None),
         };
         let gmail = caps.gmail();
         Ok(AccountCapabilities {
@@ -672,6 +673,7 @@ impl MailBackend for ImapSmtpBackend {
             server_threading: gmail,
             push_mode: if caps.has("IDLE") { PushMode::ImapIdle } else { PushMode::None },
             cloud_upload_limit: None,
+            max_message_size,
             // ManageSieve servers announce `vacation` only once connected; a script the server
             // cannot run is refused when installed.
             vacation_sieve: self.cfg.managesieve.is_some(),

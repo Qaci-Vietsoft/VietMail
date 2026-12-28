@@ -23,6 +23,9 @@ pub struct AccountCapabilities {
     /// travel inside the message only).
     #[serde(default)]
     pub cloud_upload_limit: Option<u64>,
+    /// Largest message, in bytes as sent (files base64-encoded), the server announces it takes.
+    #[serde(default)]
+    pub max_message_size: Option<u64>,
     /// Server-side automatic replies: Sieve with the `vacation` extension.
     #[serde(default)]
     pub vacation_sieve: bool,
@@ -39,6 +42,7 @@ impl Default for AccountCapabilities {
             server_threading: false,
             push_mode: PushMode::None,
             cloud_upload_limit: None,
+            max_message_size: None,
             vacation_sieve: false,
         }
     }

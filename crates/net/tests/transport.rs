@@ -939,7 +939,7 @@ async fn imap_namespace_shares_become_their_own_read_only_accounts() {
             let (tcp, _) = smtp_listener.accept().await.unwrap();
             let mut tls = smtp_tls.accept(tcp).await.unwrap();
             write(&mut tls, "220 stand-in ESMTP\r\n").await;
-            serve_smtp(&mut tls, "250-smtp\r\n250-AUTH PLAIN\r\n250 FUTURERELEASE 86400 2099-01-01T00:00:00Z\r\n",
+            serve_smtp(&mut tls, "250-smtp\r\n250-AUTH PLAIN\r\n250-SIZE 35882577\r\n250 FUTURERELEASE 86400 2099-01-01T00:00:00Z\r\n",
                 "235 authenticated\r\n", &log).await.unwrap();
         }
     });
@@ -947,6 +947,7 @@ async fn imap_namespace_shares_become_their_own_read_only_accounts() {
     let caps = main.capabilities().await.unwrap();
     assert!(caps.sharing);
     assert_eq!(caps.delayed_send.unwrap().max_seconds, 86400);
+    assert_eq!(caps.max_message_size, Some(35_882_577));
     let own: Vec<String> = main.list_mailboxes().await.unwrap().into_iter().map(|m| m.name).collect();
     assert_eq!(own, ["INBOX", "Sent"]);
     let shared = main.shared_accounts().await.unwrap();
@@ -970,7 +971,7 @@ async fn imap_namespace_shares_become_their_own_read_only_accounts() {
     smtp_task.await.unwrap();
     let smtp = smtp_wire.text();
     assert_eq!(smtp.matches("AUTH PLAIN").count(), 1, "{smtp}");
-    assert!(smtp.contains(&format!("MAIL FROM:<me@company.example> HOLDUNTIL={}\r\n", at.to_rfc3339())), "{smtp}");
+    assert!(smtp.contains(&format!("MAIL FROM:<me@company.example> SIZE=37 HOLDUNTIL={}\r\n", at.to_rfc3339())), "{smtp}");
     assert!(smtp.contains("Hold this message"));
 }
 

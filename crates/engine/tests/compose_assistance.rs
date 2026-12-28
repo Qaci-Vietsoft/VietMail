@@ -14,7 +14,7 @@ use vietmail_core_types::{
     UtcTimestamp,
 };
 use vietmail_engine::{
-    Command, CommandResult, Draft, DraftAttachment, DraftContent, DraftKind, Query, QueryResult, SendSchedule,
+    CloudLink, Command, CommandResult, Draft, DraftAttachment, DraftContent, DraftKind, Query, QueryResult, SendSchedule,
 };
 use vietmail_mime_codec::{ParseLimits, parse};
 use vietmail_model::SalutationPart;
@@ -281,6 +281,21 @@ async fn spell_check_reports_three_tiers_with_spans_and_suggestions() {
     assert_eq!(&"Nhờ ngừoi xem"[subject[0].span.start..subject[0].span.end], "ngừoi");
 }
 
+/// A real word in the wrong place is reported besides what the checker found, never twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn spell_check_adds_real_words_in_the_wrong_place() {
+    let h = Harness::with_adapters(Adapters { spell_checker: Some(Arc::new(ThreeTierProof)), ..Adapters::default() });
+    let (_server, a) = setup(&h, Flavor::Jmap, "sv.an@truong.edu.vn", None).await;
+    let text = "Gửi bao cáo cho ngừoi quản lý. Em quyêt định sữa chữa.";
+    let id = draft_with(&h, a, to_teacher("Bao cáo tuần", text)).await;
+    let QueryResult::SpellCheck { subject, body } = h.query(Query::SpellCheck { account: a, draft: id }).await else {
+        panic!()
+    };
+    let found: Vec<_> = body.iter().map(|d| (&text[d.span.start..d.span.end], d.suggestions[0].as_str())).collect();
+    assert_eq!(found, [("bao cáo", "báo cáo"), ("ngừoi", "người"), ("quyêt", "quyết"), ("sữa chữa", "sửa chữa")]);
+    assert_eq!(subject[0].suggestions, ["Báo cáo"]);
+}
+
 /// compose-automation › (same scenario): without the module, checking degrades and saving and
 /// sending go on.
 #[tokio::test(flavor = "multi_thread")]
@@ -338,6 +353,32 @@ async fn a_45_mib_attachment_is_sent_as_a_cloud_link_never_inside_the_mime() {
     assert!(html.contains(expiry));
     let attached: Vec<_> = sent.attachments.iter().filter_map(|x| x.filename.as_deref()).collect();
     assert_eq!(attached, ["muc_luc.txt"]);
+}
+
+/// A link the user gave has no known expiry: only its size is written. Drafts stored before the
+/// expiry became optional still open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_given_by_the_user_is_sent_without_an_expiry() {
+    let h = Harness::new();
+    let (server, a) = setup(&h, Flavor::Gmail, "an@gmail.com", None).await;
+    let link = CloudLink {
+        filename: "bai_giang.mp4".into(),
+        size: 45 * MIB as u64,
+        url: "https://drive.google.com/file/d/abc/view?usp=sharing".into(),
+        expires_at: None,
+    };
+    let mut content = to_teacher("Video", "Em gửi video.");
+    content.cloud_links.push(link.clone());
+    let id = draft_with(&h, a, content).await;
+    assert_eq!(draft(&h, a, id).await.content.cloud_links, [link]);
+    let CommandResult::Outbox { .. } = h.exec(send(a, id, false)).await else { panic!() };
+    h.exec(Command::ProcessOutbox { account: a }).await;
+    let sent = parse(&server.st().submitted[0].raw.clone(), &ParseLimits::default()).unwrap();
+    let text = sent.text_body.unwrap();
+    assert!(text.contains("- bai_giang.mp4: https://drive.google.com/file/d/abc/view?usp=sharing (45 MiB)"), "{text}");
+
+    let old = r#"{"filename":"a.pdf","size":1,"url":"https://x.example/a","expires_at":1800000000000}"#;
+    assert_eq!(serde_json::from_str::<CloudLink>(old).unwrap().expires_at, Some(UtcTimestamp::from_millis(1_800_000_000_000)));
 }
 
 /// compose-automation › (same scenario): no storage, a non-HTTPS link or a file over the limit

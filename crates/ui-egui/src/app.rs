@@ -3695,11 +3695,9 @@ impl DesktopApp {
             c.assist.offer(ready, &mut c.text);
         }
         // "Gửi sau" says whether the server holds the message or VietMail must stay open.
-        c.server_schedule = self
-            .accounts
-            .iter()
-            .find(|a| a.record.id == c.account)
-            .and_then(|a| a.record.capabilities.delayed_send.as_ref().map(|d| d.max_seconds));
+        let caps = self.accounts.iter().find(|a| a.record.id == c.account).map(|a| &a.record.capabilities);
+        c.server_schedule = caps.and_then(|caps| caps.delayed_send.as_ref().map(|d| d.max_seconds));
+        c.size_limit = caps.and_then(|caps| caps.max_message_size).unwrap_or(crate::compose::ATTACHMENT_LIMIT);
         if c.pending() || c.queued_intent.is_some() {
             return;
         }

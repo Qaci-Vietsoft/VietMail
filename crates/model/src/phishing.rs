@@ -21,7 +21,12 @@ pub struct KnownCorrespondents {
     people: HashMap<String, Vec<EmailAddress>>,
     /// [`name_key`] → the addresses, on a domain of their own, that wrote under that name.
     senders: HashMap<String, Vec<EmailAddress>>,
+    /// [`name_key`] → the public mailboxes that wrote under that name, and how many messages.
+    public_senders: HashMap<String, Vec<(EmailAddress, u32)>>,
 }
+
+/// Messages after which the owner of a public mailbox is somebody the user knows.
+const FAMILIAR_AFTER: u32 = 3;
 
 impl KnownCorrespondents {
     /// An empty set.
@@ -55,13 +60,21 @@ impl KnownCorrespondents {
         }
     }
 
-    /// Learns the display name of a sender of received mail. A public mailbox proves nothing
-    /// about a name, so only senders on another domain count.
+    /// Learns the display name of the sender of one received message. A public mailbox proves
+    /// nothing about a name, so its owner counts only after [`FAMILIAR_AFTER`] messages, under
+    /// a name of more than one word.
     pub fn add_sender(&mut self, address: &EmailAddress) {
-        if address.domain().is_none_or(|d| is_public_mailbox(&d)) {
-            return;
-        }
-        if let Some(key) = address.name.as_deref().map(name_key).filter(|k| !k.is_empty()) {
+        let Some(domain) = address.domain() else { return };
+        let Some(key) = address.name.as_deref().map(name_key).filter(|k| !k.is_empty()) else { return };
+        if is_public_mailbox(&domain) {
+            if key.contains(' ') {
+                let known = self.public_senders.entry(key).or_default();
+                match known.iter_mut().find(|(a, _)| a.same_mailbox(address)) {
+                    Some((_, messages)) => *messages = messages.saturating_add(1),
+                    None => known.push((address.clone(), 1)),
+                }
+            }
+        } else {
             remember(self.senders.entry(key).or_default(), address);
         }
     }
@@ -81,7 +94,16 @@ impl KnownCorrespondents {
         };
         // Companies write from several domains: their name is suspect on a public mailbox only.
         let senders = self.senders.get(&key).filter(|_| public);
-        [self.people.get(&key), senders].into_iter().flatten().find(|known| elsewhere(known))?.first()
+        let known = [self.people.get(&key), senders].into_iter().flatten().find(|known| elsewhere(known));
+        if let Some(known) = known {
+            return known.first();
+        }
+        let familiar = |(_, messages): &&(EmailAddress, u32)| *messages >= FAMILIAR_AFTER;
+        let regulars = self.public_senders.get(&key)?;
+        if regulars.iter().filter(familiar).any(|(a, _)| a.same_mailbox(from)) {
+            return None;
+        }
+        regulars.iter().find(familiar).map(|(a, _)| a)
     }
 
     /// Builds the set from addresses.
@@ -356,6 +378,35 @@ mod tests {
         // A name only known from a public mailbox proves nothing.
         assert!(warnings("Shop A", "shop.b@gmail.com").is_empty());
         assert!(warnings("Người lạ", "someone@gmail.com").is_empty());
+    }
+
+    #[test]
+    fn the_name_of_somebody_who_often_writes_from_a_public_mailbox_is_flagged() {
+        let mut known = KnownCorrespondents::new();
+        let friend = EmailAddress::with_name("Nguyễn Tuấn Anh", "tuananh@gmail.com");
+        let fake = EmailAddress::with_name("nguyễn tuấn anh", "tuananh.2@gmail.com");
+        known.add_sender(&fake);
+        for _ in 1..FAMILIAR_AFTER {
+            known.add_sender(&friend);
+        }
+        assert!(check_sender(&fake, &known).is_empty(), "two messages do not make somebody known");
+        known.add_sender(&friend);
+        assert!(matches!(
+            check_sender(&fake, &known).as_slice(),
+            [PhishingWarning::KnownNameOtherAddress { known, .. }] if known == "tuananh@gmail.com"
+        ));
+        assert_eq!(check_sender(&EmailAddress::with_name("Nguyễn Tuấn Anh", "x@la.example"), &known).len(), 1);
+        assert!(check_sender(&friend, &known).is_empty());
+        // Somebody else of the same name who writes as often is known too.
+        for _ in 1..FAMILIAR_AFTER {
+            known.add_sender(&fake);
+        }
+        assert!(check_sender(&fake, &known).is_empty() && check_sender(&friend, &known).is_empty());
+        // One word is shared by too many people.
+        for _ in 0..FAMILIAR_AFTER {
+            known.add_sender(&EmailAddress::with_name("Hoa", "hoa@gmail.com"));
+        }
+        assert!(check_sender(&EmailAddress::with_name("Hoa", "hoa.2@gmail.com"), &known).is_empty());
     }
 
     #[test]

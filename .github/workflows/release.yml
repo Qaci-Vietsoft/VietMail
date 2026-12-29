@@ -1,0 +1,85 @@
+# Builds the Windows and macOS packages and publishes them on the tag's GitHub release (a pre-release),
+# with SHA256SUMS.txt. To release: set the version in Cargo.toml and f-app.toml, add its section to
+# CHANGELOG.md (it becomes the release notes), then push the tag v<version>.
+# Run by hand (Actions > Release > Run workflow), it only builds the packages and publishes nothing.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Read the version and check the tag and the changelog
+        id: read
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
+            exit 1
+          fi
+          grep -q "^## $version " CHANGELOG.md || { echo "::error::CHANGELOG.md has no section for $version"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  macos:
+    needs: version
+    uses: ./.github/workflows/macos.yml
+
+  windows:
+    needs: version
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install --profile minimal --no-self-update
+      - name: Build and check the Windows package
+        shell: powershell
+        run: ./scripts/package-launcher.ps1 -Online -Jobs 4 -OutDir "$env:RUNNER_TEMP\package"
+      - name: Name the package after its version
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          mkdir release
+          cp "$RUNNER_TEMP/package/dist/windows-x64.zip" "release/VietMail-v$VERSION-windows-x64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VietMail-windows-x64
+          path: release/*.zip
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [version, macos, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: VietMail-*
+          merge-multiple: true
+          path: packages
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          cd packages
+          sha256sum --check SHA256SUMS-macos.txt
+          sha256sum "VietMail-v$VERSION-windows-x64.zip" "VietMail-v$VERSION-macos-universal.zip" | tee SHA256SUMS.txt
+          awk -v heading="## $VERSION " 'index($0, heading) == 1 { on = 1; next } on && /^## / { exit } on' ../CHANGELOG.md > notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease \
+            --title "VietMail v$VERSION — Windows và macOS" --notes-file notes.md \
+            "VietMail-v$VERSION-windows-x64.zip" "VietMail-v$VERSION-macos-universal.zip" SHA256SUMS.txt

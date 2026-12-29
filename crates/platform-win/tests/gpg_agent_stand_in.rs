@@ -1,10 +1,11 @@
-//! `GpgAgent` against an in-process stand-in for `gpg-agent`: the same Windows transport (socket
-//! file with port + nonce on 127.0.0.1) and Assuan dialogue as GnuPG 2.4, with throw-away test
+//! `GpgAgent` against an in-process stand-in for `gpg-agent`: the same transports (Windows: a socket
+//! file with port + nonce on 127.0.0.1; Unix: a socket, or a file naming one) and the same Assuan
+//! dialogue as GnuPG 2.4, with throw-away test
 //! keys from `testdata/crypto/pgp`. The PGP/MIME round trip runs through `vietmail-openpgp`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 
 use pgp::composed::{Deserializable, PlainSessionKey, SignedSecretKey};
@@ -75,16 +76,20 @@ struct StandIn {
     keys: Vec<SignedSecretKey>,
     transcript: Arc<Mutex<Vec<String>>>,
     ask_passphrase: bool,
-    nonce: [u8; 16],
+    /// What the client must send first; nothing over a Unix socket.
+    nonce: Option<[u8; 16]>,
 }
 
+type Reader = BufReader<Box<dyn Read>>;
+
 impl StandIn {
-    fn serve(self: Arc<Self>, stream: TcpStream) {
-        let mut writer = stream.try_clone().unwrap();
-        let mut reader = BufReader::new(stream);
-        let mut nonce = [0u8; 16];
-        if reader.read_exact(&mut nonce).is_err() || nonce != self.nonce {
-            return; // wrong nonce: hang up, as the real agent does
+    fn serve(self: Arc<Self>, reader: impl Read + 'static, mut writer: impl Write) {
+        let mut reader: Reader = BufReader::new(Box::new(reader));
+        if let Some(expected) = self.nonce {
+            let mut nonce = [0u8; 16];
+            if reader.read_exact(&mut nonce).is_err() || nonce != expected {
+                return; // wrong nonce: hang up, as the real agent does
+            }
         }
         writer.write_all(b"OK Pleased to meet you\n").unwrap();
         let (mut grip, mut digest) = (String::new(), Vec::new());
@@ -97,7 +102,7 @@ impl StandIn {
             self.transcript.lock().unwrap().push(line.clone());
             let mut send = |s: &[u8]| writer.write_all(s).unwrap();
             // Client lines may carry binary data (`D` lines): read bytes, log them lossily.
-            let read_client = |reader: &mut BufReader<TcpStream>| {
+            let read_client = |reader: &mut Reader| {
                 let mut l = Vec::new();
                 reader.read_until(b'\n', &mut l).unwrap();
                 l.pop();
@@ -212,23 +217,59 @@ struct Agent {
     _dir: tempfile::TempDir,
 }
 
-fn start(names: &[&str], ask_passphrase: bool, corrupt_nonce: bool) -> Agent {
+/// How the client reaches the stand-in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Transport {
+    Tcp,
+    TcpWithWrongNonce,
+    #[cfg(unix)]
+    Socket,
+    #[cfg(unix)]
+    RedirectedSocket,
+}
+
+/// Every transport of this system over which the agent serves.
+const TRANSPORTS: &[Transport] = &[
+    Transport::Tcp,
+    #[cfg(unix)]
+    Transport::Socket,
+    #[cfg(unix)]
+    Transport::RedirectedSocket,
+];
+
+fn start(names: &[&str], ask_passphrase: bool, transport: Transport) -> Agent {
     let keys = names.iter().map(|n| SignedSecretKey::from_reader_single(fx(&format!("{n}.sec.asc")).as_slice()).unwrap().0).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("S.gpg-agent");
     let nonce = [0x5A; 16];
+    let tcp = matches!(transport, Transport::Tcp | Transport::TcpWithWrongNonce);
     let transcript = Arc::new(Mutex::new(Vec::new()));
-    let stand_in = Arc::new(StandIn { keys, transcript: Arc::clone(&transcript), ask_passphrase, nonce });
+    let stand_in = Arc::new(StandIn { keys, transcript: Arc::clone(&transcript), ask_passphrase, nonce: tcp.then_some(nonce) });
+    #[cfg(unix)]
+    if !tcp {
+        let socket = if transport == Transport::Socket { path.clone() } else { dir.path().join("elsewhere") };
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        if socket != path {
+            std::fs::write(&path, format!("%Assuan%\nsocket={}\n", socket.display())).unwrap();
+        }
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let s = Arc::clone(&stand_in);
+                std::thread::spawn(move || s.serve(stream.try_clone().unwrap(), stream));
+            }
+        });
+        return Agent { agent: GpgAgent::new(path), transcript, _dir: dir };
+    }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let s = Arc::clone(&stand_in);
-            std::thread::spawn(move || s.serve(stream));
+            std::thread::spawn(move || s.serve(stream.try_clone().unwrap(), stream));
         }
     });
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("S.gpg-agent");
     let mut file = format!("{port}\n").into_bytes();
-    file.extend_from_slice(&if corrupt_nonce { [0; 16] } else { nonce });
+    file.extend_from_slice(&if transport == Transport::TcpWithWrongNonce { [0; 16] } else { nonce });
     std::fs::write(&path, file).unwrap();
     Agent { agent: GpgAgent::new(path), transcript, _dir: dir }
 }
@@ -244,7 +285,13 @@ fn handles(name: &str) -> (KeyHandle, KeyHandle) {
 
 #[test]
 fn pgp_mime_sign_encrypt_and_decrypt_go_through_the_agent_without_any_pin() {
-    let a = start(&["alice", "bob"], false, false);
+    for transport in TRANSPORTS {
+        round_trip(*transport);
+    }
+}
+
+fn round_trip(transport: Transport) {
+    let a = start(&["alice", "bob"], false, transport);
     let (alice_pub, bob_pub) = (fx("alice.pub.asc"), fx("bob.pub.asc"));
     let ((a_sign, a_dec), (b_sign, b_dec)) = (handles("alice"), handles("bob"));
     let alice = OwnKey { provider: &a.agent, certificate: &alice_pub, signing: &a_sign, decryption: &a_dec };
@@ -292,30 +339,36 @@ fn pgp_mime_sign_encrypt_and_decrypt_go_through_the_agent_without_any_pin() {
 
 #[test]
 fn a_pin_inquiry_is_cancelled_never_answered() {
-    let a = start(&["alice"], true, false);
-    let (sign, _) = handles("alice");
-    assert_eq!(
-        a.agent.sign_digest(&sign, SignatureAlgorithm::Ed25519, &[7; 32]),
-        Err(ErrorCode::PlatformFailure { service: PlatformService::GpgAgent })
-    );
-    assert!(a.transcript.lock().unwrap().iter().any(|l| l == "CAN"));
+    for transport in TRANSPORTS {
+        let a = start(&["alice"], true, *transport);
+        let (sign, _) = handles("alice");
+        assert_eq!(
+            a.agent.sign_digest(&sign, SignatureAlgorithm::Ed25519, &[7; 32]),
+            Err(ErrorCode::PlatformFailure { service: PlatformService::GpgAgent }),
+            "{transport:?}"
+        );
+        assert!(a.transcript.lock().unwrap().iter().any(|l| l == "CAN"), "{transport:?}");
+    }
 }
 
 #[test]
 fn agent_keys_are_listed_and_unknown_keygrips_are_reported() {
-    let a = start(&["alice"], false, false);
-    let keys = a.agent.list_keys().unwrap();
-    let (sign, dec) = handles("alice");
-    assert!(keys.iter().any(|k| k.handle == sign) && keys.iter().any(|k| k.handle == dec), "{keys:?}");
-    assert_eq!(
-        a.agent.sign_digest(&KeyHandle("0".repeat(40)), SignatureAlgorithm::Ed25519, &[7; 32]),
-        Err(ErrorCode::CryptoIdentityMissing)
-    );
+    for transport in TRANSPORTS {
+        let a = start(&["alice"], false, *transport);
+        let keys = a.agent.list_keys().unwrap();
+        let (sign, dec) = handles("alice");
+        assert!(keys.iter().any(|k| k.handle == sign) && keys.iter().any(|k| k.handle == dec), "{transport:?} {keys:?}");
+        assert_eq!(
+            a.agent.sign_digest(&KeyHandle("0".repeat(40)), SignatureAlgorithm::Ed25519, &[7; 32]),
+            Err(ErrorCode::CryptoIdentityMissing),
+            "{transport:?}"
+        );
+    }
 }
 
 #[test]
 fn a_socket_file_with_the_wrong_nonce_gets_no_service() {
-    let a = start(&["alice"], false, true);
+    let a = start(&["alice"], false, Transport::TcpWithWrongNonce);
     assert_eq!(a.agent.list_keys(), Err(ErrorCode::PlatformFailure { service: PlatformService::GpgAgent }));
     assert!(a.transcript.lock().unwrap().is_empty());
 }

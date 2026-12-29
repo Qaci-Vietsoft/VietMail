@@ -1,7 +1,9 @@
 //! `KeyProvider` over `gpg-agent` (Gpg4win / GnuPG 2.4) through the Assuan protocol.
 //!
 //! On Windows the agent listens on `127.0.0.1`; its socket file (`S.gpg-agent`) holds the port
-//! as decimal text, a line feed and a 16-byte nonce that the client sends first. Then:
+//! as decimal text, a line feed and a 16-byte nonce that the client sends first. On macOS and
+//! other Unix systems `S.gpg-agent` is a Unix socket, or a file that names one, and there is no
+//! nonce: access to the socket file is the protection. Then, the same everywhere:
 //!
 //! - signing: `SIGKEY <keygrip>`, `SETHASH <algo> <hex digest>`, `PKSIGN` → `(sig-val …)`;
 //! - unwrapping: `SETKEY <keygrip>`, `PKDECRYPT`, answering `INQUIRE CIPHERTEXT` with
@@ -43,6 +45,26 @@ fn parse_socket_file(bytes: &[u8]) -> Option<(u16, [u8; 16])> {
     let port: u16 = std::str::from_utf8(port).ok()?.trim().parse().ok().filter(|p| *p != 0)?;
     let nonce: [u8; 16] = rest.get(1..)?.try_into().ok()?;
     Some((port, nonce))
+}
+
+/// The socket named by a libassuan redirect file (`%Assuan%`, then `socket=<path>`). `${NAME}` in
+/// the path is a variable looked up with `env`. Only an absolute path is accepted.
+#[cfg(any(unix, test))]
+fn parse_redirect_file(bytes: &[u8], env: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let mut lines = std::str::from_utf8(bytes).ok()?.lines();
+    if lines.next()? != "%Assuan%" {
+        return None;
+    }
+    let mut rest = lines.find_map(|line| line.strip_prefix("socket="))?;
+    let mut path = String::new();
+    while let Some((before, after)) = rest.split_once("${") {
+        let (name, after) = after.split_once('}')?;
+        path.push_str(before);
+        path.push_str(&env(name)?);
+        rest = after;
+    }
+    path.push_str(rest);
+    path.starts_with('/').then_some(path)
 }
 
 /// A keygrip: exactly 40 hex digits (nothing else may reach an Assuan command line).
@@ -156,11 +178,32 @@ struct Reply {
 
 /// One Assuan connection.
 struct Session {
-    reader: BufReader<TcpStream>,
-    writer: TcpStream,
+    reader: BufReader<Box<dyn Read>>,
+    writer: Box<dyn Write>,
 }
 
 impl Session {
+    /// The Windows transport: a local TCP port that wants the nonce of the socket file first.
+    fn over_tcp(socket_file: &Path) -> Result<Self, ErrorCode> {
+        let file = std::fs::read(socket_file).map_err(|_| agent_failure())?;
+        let (port, nonce) = parse_socket_file(&file).ok_or_else(agent_failure)?;
+        let mut stream = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), Duration::from_secs(5))
+            .map_err(|_| agent_failure())?;
+        stream.set_read_timeout(Some(TIMEOUT)).map_err(|_| agent_failure())?;
+        stream.write_all(&nonce).map_err(|_| agent_failure())?;
+        let writer = stream.try_clone().map_err(|_| agent_failure())?;
+        Ok(Self { reader: BufReader::new(Box::new(stream)), writer: Box::new(writer) })
+    }
+
+    /// The Unix transport.
+    #[cfg(unix)]
+    fn over_socket(socket: &Path) -> Result<Self, ErrorCode> {
+        let stream = std::os::unix::net::UnixStream::connect(socket).map_err(|_| agent_failure())?;
+        stream.set_read_timeout(Some(TIMEOUT)).map_err(|_| agent_failure())?;
+        let writer = stream.try_clone().map_err(|_| agent_failure())?;
+        Ok(Self { reader: BufReader::new(Box::new(stream)), writer: Box::new(writer) })
+    }
+
     fn line(&mut self) -> Result<Zeroizing<Vec<u8>>, ErrorCode> {
         let mut line = Zeroizing::new(Vec::new());
         (&mut self.reader).take(MAX_LINE).read_until(b'\n', &mut line).map_err(|_| agent_failure())?;
@@ -227,7 +270,7 @@ impl Session {
     }
 }
 
-/// `gpg-agent` reached through its Windows Assuan socket file.
+/// `gpg-agent` reached through its Assuan socket file.
 #[derive(Debug, Clone)]
 pub struct GpgAgent {
     socket_file: PathBuf,
@@ -239,8 +282,26 @@ impl GpgAgent {
         Self { socket_file }
     }
 
+    /// The agent of the GnuPG home (`$GNUPGHOME`, else `~/.gnupg`), if its socket exists. An app
+    /// opened from the Dock has only the variables of the login session, so `GNUPGHOME` counts
+    /// when it is set there or in the terminal that started VietMail.
+    #[cfg(unix)]
+    #[must_use]
+    pub fn discover() -> Option<Self> {
+        Self::discover_in(std::env::var_os("GNUPGHOME").map(PathBuf::from), std::env::home_dir())
+    }
+
+    #[cfg(unix)]
+    fn discover_in(gnupg_home: Option<PathBuf>, home: Option<PathBuf>) -> Option<Self> {
+        let dir = gnupg_home.filter(|d| d.is_absolute()).or_else(|| Some(home?.join(".gnupg")))?;
+        let socket = dir.join("S.gpg-agent");
+        // Anything but a folder: a socket is not a regular file, a redirect is.
+        std::fs::metadata(&socket).is_ok_and(|m| !m.is_dir()).then(|| Self::new(socket))
+    }
+
     /// The agent of the default GnuPG home (`%LOCALAPPDATA%\gnupg` or `%APPDATA%\gnupg`, where
     /// Gpg4win puts `S.gpg-agent`), if its socket file exists.
+    #[cfg(not(unix))]
     #[must_use]
     pub fn discover() -> Option<Self> {
         ["LOCALAPPDATA", "APPDATA"]
@@ -252,19 +313,31 @@ impl GpgAgent {
     }
 
     fn connect(&self) -> Result<Session, ErrorCode> {
-        let file = std::fs::read(&self.socket_file).map_err(|_| agent_failure())?;
-        let (port, nonce) = parse_socket_file(&file).ok_or_else(agent_failure)?;
-        let mut stream = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), Duration::from_secs(5))
-            .map_err(|_| agent_failure())?;
-        stream.set_read_timeout(Some(TIMEOUT)).map_err(|_| agent_failure())?;
-        stream.write_all(&nonce).map_err(|_| agent_failure())?;
-        let writer = stream.try_clone().map_err(|_| agent_failure())?;
-        let mut session = Session { reader: BufReader::new(stream), writer };
+        #[cfg(unix)]
+        let opened = match self.unix_socket() {
+            Some(socket) => Session::over_socket(&socket),
+            None => Session::over_tcp(&self.socket_file),
+        };
+        #[cfg(not(unix))]
+        let opened = Session::over_tcp(&self.socket_file);
+        let mut session = opened?;
         // Greeting: "OK Pleased to meet you".
         if !session.line()?.starts_with(b"OK") {
             return Err(agent_failure());
         }
         Ok(session)
+    }
+
+    /// The Unix socket behind the socket file: the file itself or the one a redirect names.
+    #[cfg(unix)]
+    fn unix_socket(&self) -> Option<PathBuf> {
+        use std::os::unix::fs::FileTypeExt;
+
+        if std::fs::metadata(&self.socket_file).ok()?.file_type().is_socket() {
+            return Some(self.socket_file.clone());
+        }
+        let file = std::fs::read(&self.socket_file).ok()?;
+        parse_redirect_file(&file, |name| std::env::var(name).ok()).map(PathBuf::from)
     }
 }
 
@@ -398,6 +471,46 @@ mod tests {
         let mut zero = b"0\n".to_vec();
         zero.extend_from_slice(&[0; 16]);
         assert_eq!(parse_socket_file(&zero), None);
+    }
+
+    #[test]
+    fn a_redirect_file_names_an_absolute_socket() {
+        let env = |name: &str| (name == "HOME").then(|| "/Users/alice".to_owned());
+        assert_eq!(parse_redirect_file(b"%Assuan%\nsocket=/tmp/S.gpg-agent\n", env).as_deref(), Some("/tmp/S.gpg-agent"));
+        assert_eq!(
+            parse_redirect_file(b"%Assuan%\nsocket=${HOME}/run/S.gpg-agent", env).as_deref(),
+            Some("/Users/alice/run/S.gpg-agent")
+        );
+        for bad in [
+            &b"%Assuan%\nsocket=S.gpg-agent\n"[..],
+            b"%Assuan%\nsocket=${MISSING}/S.gpg-agent\n",
+            b"%Assuan%\nsocket=${HOME/S.gpg-agent\n",
+            b"%Assuan%\n",
+            b"socket=/tmp/S.gpg-agent\n",
+            b"52731\n0123456789abcdef",
+        ] {
+            assert_eq!(parse_redirect_file(bad, env), None);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_agent_is_looked_for_in_the_gnupg_home_then_in_the_default_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (custom, home) = (dir.path().join("custom"), dir.path().join("home"));
+        let found = |gnupg_home: Option<&Path>| {
+            GpgAgent::discover_in(gnupg_home.map(Path::to_owned), Some(home.clone())).map(|a| a.socket_file)
+        };
+        std::fs::create_dir_all(home.join(".gnupg")).unwrap();
+        std::fs::create_dir(&custom).unwrap();
+        assert_eq!(found(None), None, "no agent has run yet");
+        let default = home.join(".gnupg/S.gpg-agent");
+        let _default = std::os::unix::net::UnixListener::bind(&default).unwrap();
+        assert_eq!(found(None).as_ref(), Some(&default));
+        // Another home was chosen: the default one belongs to other keys.
+        assert_eq!(found(Some(&custom)), None);
+        std::fs::write(custom.join("S.gpg-agent"), "%Assuan%\nsocket=/tmp/x\n").unwrap();
+        assert_eq!(found(Some(&custom)), Some(custom.join("S.gpg-agent")));
     }
 
     #[test]

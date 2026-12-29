@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
-# Puts a release build of vietmail-desktop into dist/VietMail.app and zips it.
-# Usage (on macOS, after `cargo build --release -p vietmail-ui-egui`): scripts/package-macos.sh
+# Joins the Apple silicon and Intel release builds into dist/VietMail.app and zips it, with the CLI
+# and the MCP gateway beside the desktop app as in the Windows package.
+# Usage, on macOS:
+#   cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin \
+#     -p vietmail-ui-egui -p vietmail-cli -p vietmail-mcp
+#   scripts/package-macos.sh
 #
 # The app is signed ad hoc only (no Apple Developer ID, not notarised): a downloaded copy must be
 # allowed once in System Settings > Privacy & Security.
@@ -8,14 +12,17 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
-arch=$(uname -m)
 app=dist/VietMail.app
-zip="dist/VietMail-v$version-macos-$arch.zip"
+zip="VietMail-v$version-macos-universal.zip"
 
-rm -rf "$app" "$zip"
+rm -rf "$app" "dist/$zip"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp target/release/vietmail-desktop "$app/Contents/MacOS/"
-cp crates/ui-egui/assets/fonts/OFL-be-vietnam-pro.txt "$app/Contents/Resources/"
+for name in vietmail-desktop vietmail-cli vietmail-mcp; do
+    program="$app/Contents/MacOS/$name"
+    lipo -create -output "$program" "target/aarch64-apple-darwin/release/$name" "target/x86_64-apple-darwin/release/$name"
+    lipo "$program" -verify_arch arm64 x86_64
+done
+cp crates/ui-egui/assets/fonts/OFL-be-vietnam-pro.txt THIRD-PARTY-NOTICES.md "$app/Contents/Resources/"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -36,7 +43,9 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 plutil -lint "$app/Contents/Info.plist"
+codesign --force --sign - "$app/Contents/MacOS/vietmail-cli" "$app/Contents/MacOS/vietmail-mcp"
 codesign --force --sign - "$app"
-codesign --verify --strict "$app"
-ditto -c -k --keepParent "$app" "$zip"
-shasum -a 256 "$zip"
+codesign --verify --strict --deep "$app"
+cd dist
+ditto -c -k --keepParent VietMail.app "$zip"
+shasum -a 256 "$zip" | tee SHA256SUMS-macos.txt

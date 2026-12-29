@@ -1,19 +1,14 @@
-//! Hand a static print page to the Windows HTML viewer, which opens its print dialog (preview,
+//! Hand a static print page to the system's HTML viewer (the browser), which opens its print dialog (preview,
 //! printer, save as PDF) by itself.
 #![allow(unsafe_code)]
 
 use std::io::Write;
-use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::ptr;
 use std::sync::Mutex;
 
 use tempfile::{Builder, TempDir, TempPath};
 use vietmail_core_types::{ErrorCode, PlatformService, PrintDocument};
 use vietmail_ports::PrintService;
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize};
-use windows_sys::Win32::UI::Shell::ShellExecuteW;
-use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 /// Opens the print dialog once the page and its pictures are there.
 const PRINT_SCRIPT: &str = r#"addEventListener("load",()=>print())"#;
@@ -33,13 +28,13 @@ fn printing_failed() -> ErrorCode {
 }
 
 /// Keeps previews in a dedicated, randomly named folder until the host closes. The viewer
-/// may asynchronously open a file after Windows accepts the request.
+/// may asynchronously open a file after the system accepts the request.
 #[derive(Debug, Default)]
-pub struct WindowsPrintService {
+pub struct PagePrintService {
     directory: Mutex<Option<TempDir>>,
 }
 
-impl WindowsPrintService {
+impl PagePrintService {
     fn write_page(&self, html: &str) -> Result<TempPath, ErrorCode> {
         let mut directory = self.directory.lock().map_err(|_| printing_failed())?;
         if directory.is_none() {
@@ -56,7 +51,20 @@ impl WindowsPrintService {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn preview(path: &Path) -> Result<(), ErrorCode> {
+    // The path is absolute (a temporary file we just created), so `open` cannot read it as an option.
+    let opened = std::process::Command::new("/usr/bin/open").arg(path).stdin(std::process::Stdio::null()).status();
+    if opened.is_ok_and(|status| status.success()) { Ok(()) } else { Err(printing_failed()) }
+}
+
+#[cfg(windows)]
+fn preview(path: &Path) -> Result<(), ErrorCode> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize};
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     let verb: Vec<u16> = "open".encode_utf16().chain([0]).collect();
     let file: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     // SAFETY: the reserved pointer is null. Initialize the calling thread for shell handlers
@@ -77,7 +85,7 @@ fn preview(path: &Path) -> Result<(), ErrorCode> {
     Ok(())
 }
 
-impl PrintService for WindowsPrintService {
+impl PrintService for PagePrintService {
     fn print(&self, _document: &PrintDocument, html: &str) -> Result<(), ErrorCode> {
         // The port supplies the engine's static, CSP-protected render, never the original mail.
         let file = self.write_page(&with_print_dialog(html))?;
@@ -98,7 +106,7 @@ mod tests {
 
     #[test]
     fn previews_keep_the_static_render_and_use_generated_paths() {
-        let print = WindowsPrintService::default();
+        let print = PagePrintService::default();
         let doc = PrintDocument {
             subject: "..\\..\\Báo giá <script>alert(1)</script> & calc.exe".into(),
             from: vec![],

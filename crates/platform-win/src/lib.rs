@@ -8,16 +8,17 @@
 //! - [`gpg_agent::GpgAgent`]: OpenPGP `KeyProvider` over `gpg-agent` (Assuan, TCP + nonce).
 //! - [`browser::SystemBrowser`]: `BrowserLauncher` (http/https only).
 //! - [`notifier::ToastNotifier`]: `Notifier` as toasts.
-//! - [`print::WindowsPrintService`]: safe HTML preview for printing.
+//! - [`print::PagePrintService`]: safe HTML preview for printing.
 //! - [`spell::WindowsSpellChecker`]: `SpellChecker` on the Windows spell checker (vi-VN).
 //!
-//! macOS shares the browser launcher and the attachment writer and adds `keychain::Keychain`, the
+//! macOS shares the browser launcher, the attachment writer and the print service and adds `keychain::Keychain`, the
 //! `SecretStore` on the login Keychain; the other adapters exist on Windows only.
 //!
 //! `unsafe` is denied crate-wide; only the FFI modules opt in with `#[allow(unsafe_code)]`, each
 //! block justified by a `// SAFETY:` comment.
 #![deny(unsafe_code)]
 
+#[cfg(windows)]
 pub mod folders;
 pub mod gpg_agent;
 pub mod token_vault;
@@ -38,7 +39,7 @@ pub mod motw;
 pub mod instance;
 #[cfg(windows)]
 pub mod notifier;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod print;
 #[cfg(windows)]
 pub mod speech;

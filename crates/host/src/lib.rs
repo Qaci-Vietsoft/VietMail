@@ -224,12 +224,14 @@ impl Host {
             let render = Arc::new(render_notification);
             Arc::new(ToastNotifier::new(vietmail_platform_win::notifier::APP_ID, render)) as Arc<dyn vietmail_ports::Notifier>
         });
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let print_service = background.then(|| {
-            Arc::new(vietmail_platform_win::print::WindowsPrintService::default()) as Arc<dyn vietmail_ports::PrintService>
+            Arc::new(vietmail_platform_win::print::PagePrintService::default()) as Arc<dyn vietmail_ports::PrintService>
         });
         #[cfg(not(windows))]
-        let (notifier, print_service) = (None, None);
+        let notifier = None;
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let print_service = None;
         let ai_cli = Arc::new(ai_cli::AiCli::default());
         let router = Arc::new(ai_cli::AiRouter::new(Arc::clone(&ai), Arc::clone(&ai_cli)));
         let engine = EngineFacade::new(

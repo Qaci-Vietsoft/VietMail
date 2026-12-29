@@ -115,7 +115,7 @@ pub fn error_text(e: &ErrorCode, expected: Option<&str>) -> String {
         },
         ErrorCode::InvalidInput { field: InputField::Server } => google::NOT_PACKAGED.to_owned(),
         ErrorCode::PlatformFailure { service: PlatformService::Browser } => {
-            "Windows không mở được trình duyệt mặc định. Kiểm tra trình duyệt mặc định rồi bấm \"Thử lại\".".to_owned()
+            "Không mở được trình duyệt mặc định. Kiểm tra trình duyệt mặc định rồi bấm \"Thử lại\".".to_owned()
         }
         ErrorCode::OAuthFailed { reason: OAuthFailure::AccessDenied } => {
             "Bạn đã hủy hoặc từ chối cấp quyền trên trang Google. Bấm \"Thử lại\" khi sẵn sàng.".to_owned()

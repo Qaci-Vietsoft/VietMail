@@ -16,7 +16,7 @@ Phân hệ **Email Core (Windows-first, pure Rust, UI-agnostic)** kết hợp ma
 
 ## Hướng dẫn sử dụng
 
-Dành cho người dùng VietMail 0.2.1 trên Windows. Phần sau mục này dành cho nhà phát triển.
+Dành cho người dùng VietMail 0.2.1 trên Windows và macOS. Phần sau mục này dành cho nhà phát triển.
 
 - [1. Cài đặt](#1-cài-đặt)
 - [2. Thêm tài khoản Gmail](#2-thêm-tài-khoản-gmail)
@@ -30,12 +30,24 @@ Dành cho người dùng VietMail 0.2.1 trên Windows. Phần sau mục này dà
 
 ### 1. Cài đặt
 
+**Windows**
+
 1. Mở trang [Releases](https://github.com/Qaci-Vietsoft/VietMail/releases), tải `VietMail-v0.2.1-windows-x64.zip`.
 2. Giải nén vào một thư mục, ví dụ `C:\VietMail`.
 3. Bấm đúp `vietmail-desktop.exe`.
 
 Bản thử nghiệm chưa ký số nên Windows có thể hiện cảnh báo SmartScreen. Chọn **Thông tin thêm** › **Vẫn chạy**.
 Không cần cài thêm gì. Máy không có GPU hoặc đang dùng Remote Desktop vẫn chạy được.
+
+**macOS** (11 trở lên, Apple Silicon hoặc Intel)
+
+1. Mở trang [Releases](https://github.com/Qaci-Vietsoft/VietMail/releases), tải `VietMail-v0.2.1-macos-universal.zip`.
+2. Giải nén, kéo **VietMail** vào thư mục **Applications**, rồi mở.
+3. Bản thử nghiệm chưa có chữ ký Apple Developer nên macOS chặn lần mở đầu. Vào **System Settings** ›
+   **Privacy & Security**, bấm **Open Anyway** ở dòng VietMail, rồi mở lại.
+
+Bản macOS chưa có: thông báo thư mới, kiểm tra chính tả, đọc thư thành tiếng, đọc chính tả bằng giọng nói,
+S/MIME và OpenPGP. Trong hướng dẫn này, phím **Ctrl** là **⌘** trên máy Mac.
 
 ### 2. Thêm tài khoản Gmail
 
@@ -149,14 +161,14 @@ Với Gmail, **Bộ lọc** chỉ chạy khi VietMail đang mở và chỉ với
 | Thư hẹn giờ chưa đi | Với Gmail, VietMail phải đang mở. Thư lỡ giờ được gửi khi mở lại. |
 | AI báo **Chưa bật Trợ lý AI** | Bật trong **Cài đặt** › **Trợ lý AI**. |
 | AI báo khóa không hợp lệ | Kiểm tra khóa API và số dư tài khoản API của bạn. |
-| Cửa sổ trắng hoặc không mở | Chạy `vietmail-desktop.exe --renderer glow`. |
+| Cửa sổ trắng hoặc không mở | Chạy `vietmail-desktop.exe --renderer glow` (macOS: `/Applications/VietMail.app/Contents/MacOS/vietmail-desktop --renderer glow` trong Terminal). |
 
 Vẫn chưa được? Gửi cho nhóm phát triển: ảnh chụp màn hình, các bước đã làm và nội dung trong mục **Chi tiết** của thông báo lỗi.
 
 ### 9. Dữ liệu và quyền riêng tư
 
-- Thư, thư nháp và cài đặt lưu trên máy tại `%LOCALAPPDATA%\VietMail`.
-- Mật khẩu ứng dụng và khóa API lưu trong Windows Credential Manager, không lưu dạng chữ thường.
+- Thư, thư nháp và cài đặt lưu trên máy tại `%LOCALAPPDATA%\VietMail` (macOS: `~/Library/Application Support/VietMail`).
+- Mật khẩu ứng dụng và khóa API lưu trong Windows Credential Manager (macOS: Keychain), không lưu dạng chữ thường.
 - VietMail kết nối trực tiếp tới Gmail; không có máy chủ trung gian nào đọc thư của bạn.
 - Gỡ tài khoản trong **Cài đặt** › **Tài khoản**. Để thu hồi quyền phía Google, xóa mật khẩu ứng dụng
   tại [myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords).
@@ -324,6 +336,12 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo xtask layers          # phụ thuộc chỉ trỏ xuống layer thấp hơn + L0–L4 có #![forbid(unsafe_code)]
 cargo deny check            # cài: cargo install cargo-deny --locked
 ```
+
+## Đóng gói bản macOS
+
+Workflow [`macos.yml`](.github/workflows/macos.yml) dựng, đóng gói và chạy thử trên máy Mac của GitHub mỗi khi
+`main` thay đổi; gói `VietMail-v<phiên bản>-macos-universal.zip` nằm trong mục Artifacts của lượt chạy. Tự đóng gói
+trên máy Mac: xem đầu tệp [`scripts/package-macos.sh`](scripts/package-macos.sh). Gói chỉ ký ad hoc, chưa notarize.
 
 ## Kiểm tra Spec với OpenSpec CLI
 

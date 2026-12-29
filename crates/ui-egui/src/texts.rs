@@ -28,7 +28,16 @@ pub fn rsvp_queued(calendar: &CalendarSync) -> (String, bool) {
     }
 }
 
+/// A sentence about a Windows service, naming the system VietMail runs on.
+fn on_this_system(text: &str) -> String {
+    if cfg!(target_os = "macos") { text.replace("Windows", "macOS") } else { text.to_owned() }
+}
+
+/// Spell checking refused: the macOS build has no checker of its own.
+#[cfg(target_os = "macos")]
+pub const SPELL_NO_DICTIONARY: &str = "VietMail trên macOS chưa có kiểm tra chính tả tiếng Việt.";
 /// Spell checking refused: Windows has no Vietnamese dictionary yet (and no `vs-proof-vi`).
+#[cfg(not(target_os = "macos"))]
 pub const SPELL_NO_DICTIONARY: &str = "Máy chưa có từ điển tiếng Việt để soát chính tả. Vào Cài đặt Windows › Thời gian \
      và ngôn ngữ › Ngôn ngữ và vùng › Thêm ngôn ngữ › Tiếng Việt, rồi thử lại.";
 
@@ -76,8 +85,8 @@ pub fn capability(c: &RequiredCapability) -> String {
         RequiredCapability::SuiteApp { app } => app.name().into(),
         RequiredCapability::AttachmentWriter => "dịch vụ lưu tệp đính kèm".into(),
         RequiredCapability::AiAssistant => "Trợ lý AI".into(),
-        RequiredCapability::SpeechRecognition => "nhận dạng giọng nói của Windows".into(),
-        RequiredCapability::TextToSpeech => "giọng đọc của Windows".into(),
+        RequiredCapability::SpeechRecognition => on_this_system("nhận dạng giọng nói của Windows"),
+        RequiredCapability::TextToSpeech => on_this_system("giọng đọc của Windows"),
     }
 }
 
@@ -227,10 +236,19 @@ pub fn event_span(start: &CalendarTime, end: Option<&CalendarTime>) -> String {
 /// Đọc chính tả found no recognizer. VietMail dictates in Vietnamese (`vi-VN`) through the
 /// Windows desktop speech recognizer (SAPI), which Windows does not offer in Vietnamese; Windows 11
 /// voice typing (Windows + H) lists Vietnamese among its languages.
+#[cfg(not(target_os = "macos"))]
 pub const DICTATION_NO_VIETNAMESE: &str = "Windows không cung cấp tiếng Việt cho Đọc chính tả. \
      Hãy bấm vào ô nội dung thư rồi nhấn Windows + H.";
 
+/// Đọc chính tả found no recognizer: the macOS build has none.
+#[cfg(target_os = "macos")]
+pub const DICTATION_NO_VIETNAMESE: &str = "VietMail trên macOS chưa có Đọc chính tả.";
+
+/// The tooltip of the disabled "Đọc chính tả" on macOS.
+#[cfg(target_os = "macos")]
+pub const DICTATION_UNAVAILABLE: &str = DICTATION_NO_VIETNAMESE;
 /// The tooltip of the disabled "Đọc chính tả" once Windows said it has no Vietnamese recognizer.
+#[cfg(not(target_os = "macos"))]
 pub const DICTATION_UNAVAILABLE: &str =
     "Windows không có nhận dạng giọng nói tiếng Việt cho tính năng này. Thử phím Windows + H trong ô nội dung thư.";
 
@@ -239,12 +257,16 @@ pub const DICTATION_UNAVAILABLE: &str =
 pub fn error(e: &ErrorCode) -> String {
     match e {
         ErrorCode::StoreLocked => "Dữ liệu đang được một tiến trình VietMail khác sử dụng.".into(),
-        ErrorCode::MicrophonePermissionDenied => "Windows chưa cấp quyền dùng micrô. Kiểm tra quyền micrô trong Cài đặt.".into(),
+        ErrorCode::MicrophonePermissionDenied => on_this_system("Windows chưa cấp quyền dùng micrô. Kiểm tra quyền micrô trong Cài đặt."),
         ErrorCode::CapabilityMissing { capability: vietmail_core_types::RequiredCapability::SpeechRecognition } => {
             DICTATION_NO_VIETNAMESE.into()
         }
         ErrorCode::CapabilityMissing { capability: vietmail_core_types::RequiredCapability::TextToSpeech } => {
-            "Windows chưa có giọng đọc cho ngôn ngữ này.".into()
+            if cfg!(target_os = "macos") {
+                "VietMail trên macOS chưa có đọc thư thành tiếng.".into()
+            } else {
+                "Windows chưa có giọng đọc cho ngôn ngữ này.".into()
+            }
         }
         ErrorCode::AuthRequired { .. } => "Máy chủ từ chối đăng nhập: kiểm tra tên đăng nhập / mật khẩu ứng dụng.".into(),
         ErrorCode::OAuthFailed { reason } => oauth_failure(*reason).into(),
@@ -304,7 +326,7 @@ pub fn error(e: &ErrorCode) -> String {
         ErrorCode::CryptoMalformed => "Chứng thư, chữ ký hoặc khối mã hóa bị hỏng, không đọc được.".into(),
         ErrorCode::StorageIo { kind: IoKind::StorageFull } => "Ổ đĩa đã đầy: giải phóng dung lượng rồi thử lại.".into(),
         ErrorCode::StorageIo { kind: IoKind::PermissionDenied } => {
-            "Windows không cho VietMail ghi vào thư mục dữ liệu: kiểm tra quyền thư mục.".into()
+            on_this_system("Windows không cho VietMail ghi vào thư mục dữ liệu: kiểm tra quyền thư mục.")
         }
         ErrorCode::StorageIo { .. } => "Đọc / ghi dữ liệu trên máy này thất bại: thử lại.".into(),
         ErrorCode::StorageCorrupted => "Một mục dữ liệu trên máy bị hỏng và đã được bỏ qua.".into(),
@@ -404,7 +426,7 @@ pub fn error_detail(e: &ErrorCode) -> String {
 /// An operating-system service that failed, with what still works and what to do next.
 #[must_use]
 pub fn platform_failure(service: PlatformService) -> String {
-    match service {
+    on_this_system(match service {
         PlatformService::GpgAgent => {
             "Không kết nối được Gpg4win (gpg-agent): thư OpenPGP tạm thời chưa ký / giải mã được. \
              S/MIME vẫn hoạt động độc lập. Mở Kleopatra (hoặc chạy gpg-agent) rồi thử lại."
@@ -434,8 +456,7 @@ pub fn platform_failure(service: PlatformService) -> String {
         PlatformService::SpellChecker => {
             "Kiểm tra chính tả gặp lỗi. Hãy thử lại sau."
         }
-    }
-    .into()
+    })
 }
 
 /// A smart-card / USB-token problem the user can fix.
@@ -559,7 +580,10 @@ pub mod ai {
     pub const LINK_SHORT: &str = "Mở trình duyệt để đăng nhập Google. Không cần khóa API.";
     pub const LINK_ROUTE: &str = "Liên kết Google";
     pub const KEY_LABEL: &str = "Khóa API";
+    #[cfg(not(target_os = "macos"))]
     pub const KEY_WHERE: &str = "Lưu trong Windows Credential Manager.";
+    #[cfg(target_os = "macos")]
+    pub const KEY_WHERE: &str = "Lưu trong Keychain của macOS.";
     pub const SERVICE: &str = "Dịch vụ AI";
     pub const LINK_NOT_PACKAGED: &str = "Bản VietMail này chưa kèm cấu hình liên kết Gemini (OAuth): dùng API key bên \
          dưới, hoặc cài bản phát hành có liên kết Gemini.";
@@ -567,7 +591,7 @@ pub mod ai {
     pub const LINK_FINISHING: &str = "Google đã trả lời: đang lưu liên kết…";
     pub const LINKED: &str = "Đã liên kết Google Gemini cho tài khoản này.";
     pub const KEY_NOTE: &str = "Chỉ dùng địa chỉ chính thức của nhà cung cấp, không dùng máy chủ khác hay mô hình chạy \
-         trên máy. Khóa được lưu trong Windows Credential Manager và không bao giờ hiện lại.";
+         trên máy. Khóa được lưu trong kho mật khẩu của hệ điều hành và không bao giờ hiện lại.";
     pub const GEMINI_KEY: &str = "API key lấy từ Google AI Studio; phí và hạn mức tính theo dự án Google của bạn.";
     pub const OPENAI_LIMIT: &str = "Đăng nhập bằng tài khoản ChatGPT cần quyền đối tác của OpenAI mà VietMail chưa có, \
          nên chỉ dùng được API key của OpenAI Platform (tính phí theo tài khoản API, không dùng gói ChatGPT).";
@@ -1305,6 +1329,7 @@ mod tests {
         assert!(rules_where(None, "an@gmail.com").contains("Sieve"));
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn missing_dictation_says_windows_has_no_vietnamese_recognizer_and_points_to_voice_typing() {
         use vietmail_core_types::RequiredCapability;
@@ -1362,7 +1387,7 @@ mod tests {
     #[test]
     fn missing_services_are_named_in_plain_vietnamese() {
         for (capability, name) in [
-            (RequiredCapability::SpellChecker, "Thêm ngôn ngữ › Tiếng Việt"),
+            (RequiredCapability::SpellChecker, if cfg!(target_os = "macos") { "macOS chưa có" } else { "Thêm ngôn ngữ › Tiếng Việt" }),
             (RequiredCapability::PrintService, "dịch vụ in hệ thống"),
             (RequiredCapability::CloudUpload, "lưu trữ đám mây"),
         ] {

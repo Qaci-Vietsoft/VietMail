@@ -7,7 +7,9 @@
 #   scripts/package-macos.sh
 #
 # The app is signed ad hoc only (no Apple Developer ID, not notarised): a downloaded copy must be
-# allowed once in System Settings > Privacy & Security.
+# allowed once in System Settings > Privacy & Security. Without the hardened runtime the microphone
+# needs only its usage text in Info.plist; with it (`codesign --options runtime`, for notarisation)
+# also the entitlement com.apple.security.device.audio-input.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -42,6 +44,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
     <key>LSMinimumSystemVersion</key><string>${MACOSX_DEPLOYMENT_TARGET:-11.0}</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSMicrophoneUsageDescription</key><string>VietMail dùng micrô khi bạn bật Đọc chính tả để viết thư bằng giọng nói.</string>
+    <key>NSSpeechRecognitionUsageDescription</key><string>VietMail chuyển lời bạn đọc thành chữ trong thư. Nếu máy Mac không tự nhận dạng được, giọng nói của bạn được gửi đến máy chủ của Apple.</string>
 </dict>
 </plist>
 PLIST

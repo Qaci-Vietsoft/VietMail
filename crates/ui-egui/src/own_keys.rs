@@ -57,7 +57,7 @@ pub fn keys_view(result: QueryResult) -> Option<KeysView> {
 /// Why the store could not be listed, for the user.
 fn store_problem(e: &ErrorCode) -> String {
     match e {
-        ErrorCode::CryptoIdentityMissing => "Máy này chưa có dịch vụ chứng thư của Windows cho VietMail.".to_owned(),
+        ErrorCode::CryptoIdentityMissing => texts::on_this_system("Máy này chưa có dịch vụ chứng thư của Windows cho VietMail."),
         other => texts::error(other),
     }
 }
@@ -178,7 +178,7 @@ impl OwnKeys {
             None => ui.label(RichText::new("Chưa chọn chứng thư S/MIME cho tài khoản này.").weak()),
         };
         ui.add_enabled_ui(!self.busy(), |ui| {
-            if ui.button("Chọn chứng thư có sẵn trong Windows / USB Token…").clicked() {
+            if ui.button(texts::on_this_system("Chọn chứng thư có sẵn trong Windows / USB Token…")).clicked() {
                 self.choosing = !self.choosing;
                 self.refresh();
             }
@@ -190,10 +190,10 @@ impl OwnKeys {
             ui.label(RichText::new(why).weak());
         } else if view.candidates.is_empty() {
             ui.label(
-                RichText::new(
+                RichText::new(texts::on_this_system(
                     "Kho chứng thư cá nhân của Windows chưa có chứng thư kèm khóa riêng. Cắm USB Token (đã cài trình \
                      điều khiển của nhà cung cấp) hoặc nhập tệp .pfx, rồi bấm lại.",
-                )
+                ))
                 .weak(),
             );
         }
@@ -231,8 +231,10 @@ impl OwnKeys {
             None => ui.label(RichText::new("Chưa đặt khóa OpenPGP của bạn: chưa ký và giải mã được.").weak()),
         };
         let clicked = ui
-            .add_enabled(!self.busy(), egui::Button::new("Chọn khóa của bạn (tệp .asc xuất từ Kleopatra)…"))
-            .on_hover_text("Trong Kleopatra: chuột phải vào khóa của bạn › Xuất… Khóa riêng vẫn ở trong Gpg4win.")
+            .add_enabled(!self.busy(), egui::Button::new(texts::on_this_system("Chọn khóa của bạn (tệp .asc xuất từ Kleopatra)…")))
+            .on_hover_text(texts::on_this_system(
+                "Trong Kleopatra: chuột phải vào khóa của bạn › Xuất… Khóa riêng vẫn ở trong Gpg4win.",
+            ))
             .clicked();
         if clicked
             && let Some(path) = rfd::FileDialog::new()
@@ -266,11 +268,13 @@ pub fn group_fingerprint(fingerprint: &str) -> String {
 #[must_use]
 pub fn own_key_error(e: &ErrorCode) -> String {
     match e {
-        ErrorCode::CryptoIdentityMissing => "Gpg4win (hoặc kho chứng thư) không có khóa riêng của khóa này: hãy chọn khóa \
-             của chính bạn, đã có trong Kleopatra."
-            .to_owned(),
-        ErrorCode::PlatformFailure { .. } => "Không kết nối được gpg-agent: cài Gpg4win, mở Kleopatra một lần rồi thử lại."
-            .to_owned(),
+        ErrorCode::CryptoIdentityMissing => texts::on_this_system(
+            "Gpg4win (hoặc kho chứng thư) không có khóa riêng của khóa này: hãy chọn khóa \
+             của chính bạn, đã có trong Kleopatra.",
+        ),
+        ErrorCode::PlatformFailure { .. } => {
+            texts::on_this_system("Không kết nối được gpg-agent: cài Gpg4win, mở Kleopatra một lần rồi thử lại.")
+        }
         ErrorCode::CryptoMalformed => "Tệp không phải khóa OpenPGP đọc được.".to_owned(),
         other => texts::error(other),
     }
@@ -314,7 +318,7 @@ mod tests {
             store_error: Some(ErrorCode::CryptoIdentityMissing),
         })
         .unwrap();
-        assert!(failed.store_error.unwrap().contains("Windows"));
+        assert!(failed.store_error.unwrap().contains(&texts::on_this_system("Windows")));
         assert!(keys_view(QueryResult::Rules { rules: Vec::new() }).is_none());
     }
 
@@ -335,7 +339,7 @@ mod tests {
         keys.settle(Ok(KeysReply::Set("Đã đặt".into())));
         assert_eq!(keys.note, Some(("Đã đặt".into(), false)));
         keys.settle(Err(ErrorCode::CryptoIdentityMissing));
-        assert!(keys.note.as_ref().is_some_and(|(n, e)| *e && n.contains("Kleopatra")));
+        assert!(keys.note.as_ref().is_some_and(|(n, e)| *e && n.contains(&texts::on_this_system("Kleopatra"))));
         assert_eq!(group_fingerprint("ABCD1234EF"), "ABCD 1234 EF");
     }
 }

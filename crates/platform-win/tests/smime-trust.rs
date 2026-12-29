@@ -1,5 +1,5 @@
-//! Files configured as S/MIME trust anchors augment the Windows chain engine.
-#![cfg(windows)]
+//! Files configured as S/MIME trust anchors augment the chain engine of the system.
+#![cfg(any(windows, target_os = "macos"))]
 #![allow(clippy::unwrap_used)]
 
 use p256::ecdsa::{Signature, SigningKey, signature::hazmat::PrehashSigner};
@@ -11,7 +11,10 @@ use rcgen::{
 use vietmail_core_types::{
     EmailAddress, ErrorCode, SignatureCoverage, SignatureStatus, UnverifiableReason, UtcTimestamp,
 };
-use vietmail_platform_win::cng::WindowsCertStore;
+#[cfg(target_os = "macos")]
+use vietmail_platform_win::cert_store::KeychainCertStore as SystemCertStore;
+#[cfg(windows)]
+use vietmail_platform_win::cng::WindowsCertStore as SystemCertStore;
 use vietmail_ports::{
     KeyEncryptionAlgorithm, KeyHandle, KeyInfo, KeyProvider, RevocationMode, SecretBytes, SignatureAlgorithm,
 };
@@ -64,7 +67,7 @@ fn a_configured_root_validates_a_three_certificate_chain_with_email_protection()
 
     let dir = tempfile::tempdir().unwrap();
     let local_roots = dir.path().join("trust-anchors");
-    let verifier = WindowsCertStore::with_trust_anchors_dir(local_roots.clone());
+    let verifier = SystemCertStore::with_trust_anchors_dir(local_roots.clone());
     let from = [EmailAddress::new(ADDRESS)];
     let context = VerifyContext {
         from: &from,

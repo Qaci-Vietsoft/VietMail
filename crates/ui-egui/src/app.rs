@@ -1137,6 +1137,11 @@ impl DesktopApp {
         let prefs = Prefs::load(&data_dir);
         theme::set_dark(ctx, prefs.dark());
         let wake_ctx = ctx.clone();
+        #[cfg(target_os = "macos")]
+        {
+            let ctx = ctx.clone();
+            vietmail_platform_win::notifier::on_activation(move || ctx.request_repaint());
+        }
         let bridge = Bridge::new(runtime, host, Arc::new(move || wake_ctx.request_repaint()));
         let mut app = Self {
             bridge,
@@ -1591,7 +1596,7 @@ impl DesktopApp {
 
     /// A notification was clicked: its account's Inbox, and its message when it names one. An
     /// account no longer here leaves the screen as it is.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     fn activate(&mut self, account: AccountId, message: Option<MessageId>) {
         if !self.accounts.iter().any(|a| a.record.id == account) {
             return;
@@ -6461,7 +6466,7 @@ impl DesktopApp {
                 None => {}
             }
         } else if self.accounts_loaded {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             if let Some((account, message)) = vietmail_platform_win::notifier::take_activation() {
                 self.activate(account, message);
             }

@@ -1,5 +1,5 @@
-//! The invoice query uses the same Windows trust anchors configured for S/MIME.
-#![cfg(windows)]
+//! The invoice query uses the same trust anchors configured for S/MIME.
+#![cfg(any(windows, target_os = "macos"))]
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
 use std::sync::Arc;
@@ -104,7 +104,10 @@ async fn invoice_chain_checks_cover_both_signers_custom_roots_expiry_and_invalid
     let old = add(3, &signature(&[&expired, &intermediate_b64]), "");
     drop(store);
 
+    #[cfg(windows)]
     let mut options = HostOptions::windows(dir.path().to_owned(), false);
+    #[cfg(target_os = "macos")]
+    let mut options = HostOptions::macos(dir.path().to_owned(), false);
     options.secrets = Arc::new(MemorySecrets::default());
     let host = Host::open(options).await.unwrap();
     let untrusted = checks(&host, account, good).await;

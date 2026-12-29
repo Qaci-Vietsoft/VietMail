@@ -222,7 +222,7 @@ Hàng rào an toàn (kiểm thử trong `apps/vietmail-mcp/src/tests.rs`):
 
 ## 10. Composition root (`crates/host`)
 
-`Host::open(HostOptions)` mở kho, dựng engine, nối mọi tài khoản trong `servers.json`; `add_account` lưu mật khẩu vào `SecretStore`, ghi cấu hình rồi kết nối (lỗi thì không giữ lại gì); `remove_account` xóa bí mật và cấu hình. `HostOptions::windows(data_dir, background)` luôn nối Credential Manager và CNG/CryptoAPI cho S/MIME. Tác vụ dùng khóa riêng OpenPGP trả `platform_failure {service: gpg_agent}` khi thiếu `gpg-agent` của Gpg4win. Xác minh chữ ký OpenPGP bằng khóa công khai đã lưu vẫn hoạt động khi agent tắt.
+`Host::open(HostOptions)` mở kho, dựng engine, nối mọi tài khoản trong `servers.json`; `add_account` lưu mật khẩu vào `SecretStore`, ghi cấu hình rồi kết nối (lỗi thì không giữ lại gì); `remove_account` xóa bí mật và cấu hình. `HostOptions::windows(data_dir, background)` luôn nối Credential Manager và CNG/CryptoAPI cho S/MIME. Tác vụ dùng khóa riêng OpenPGP trả `platform_failure {service: gpg_agent}` khi thiếu `gpg-agent` của Gpg4win. `HostOptions::macos` nối Keychain cho bí mật và S/MIME, và `gpg-agent` của GnuPG qua socket Unix. Xác minh chữ ký OpenPGP bằng khóa công khai đã lưu vẫn hoạt động khi agent tắt.
 
 `default_data_dir()` ưu tiên `FECO_APP_DATA_DIR` do V-Launcher cấp nếu giá trị không rỗng. Khi chạy độc lập, mặc định là `%LOCALAPPDATA%\VietMail` (hoặc `VietMail` trong thư mục hiện tại nếu biến `LOCALAPPDATA` không tồn tại). Tham số CLI `--data-dir` ưu tiên hơn cả hai biến.
 
@@ -293,9 +293,9 @@ Mở thư qua `read_message` hoặc tải nội dung bằng `load_body` trước
 
 Trong khi đọc chính tả, `poll_dictation` trả các sự kiện `chunk {chunk: {text, is_final}}`, `clear_interim`, `stopped` hoặc `error {error}`. Chọn `subject` hay `body` và truyền vị trí theo số ký tự Unicode, bắt đầu từ 0. Với mỗi lần cập nhật tạm thời, áp dụng lại trên văn bản đã chốt ở cùng vị trí. Khi nhận đoạn chính thức, dùng vị trí trả về cho lần chèn tiếp theo. `apply_dictation` trả giá trị ô soạn thảo mới. Lưu đoạn chính thức cùng nội dung soạn thảo bằng `update_draft`. Vị trí ngoài văn bản trả `invalid_input {field: dictation_cursor}`.
 
-`vietmail_ports::SpeechEngine` được nối tùy chọn qua `EngineDeps.speech`. Windows dùng giọng đọc WinRT và bộ nhận dạng SAPI đã đăng ký trên máy cho ngôn ngữ yêu cầu. Thiếu hỗ trợ trả `capability_missing` với `speech_recognition` hoặc `text_to_speech`. Windows từ chối truy cập micrô trả `microphone_permission_denied`. Lỗi vận hành dịch vụ dùng `platform_failure` với dịch vụ tương ứng. Chế độ đọc tập trung vẫn hoạt động nếu không có adapter giọng nói.
+`vietmail_ports::SpeechEngine` được nối tùy chọn qua `EngineDeps.speech`. Windows dùng giọng đọc WinRT và bộ nhận dạng SAPI đã đăng ký trên máy cho ngôn ngữ yêu cầu. macOS dùng `AVSpeechSynthesizer` và `SFSpeechRecognizer`: nhận dạng trên máy khi hỗ trợ, nếu không thì âm thanh được gửi tới Apple. Thiếu hỗ trợ trả `capability_missing` với `speech_recognition` hoặc `text_to_speech`. Hệ điều hành từ chối truy cập micrô trả `microphone_permission_denied`. Lỗi vận hành dịch vụ dùng `platform_failure` với dịch vụ tương ứng. Chế độ đọc tập trung vẫn hoạt động nếu không có adapter giọng nói.
 
-## 12. Thông báo và cửa sổ trên Windows
+## 12. Thông báo và cửa sổ
 
 Khi đồng bộ tăng dần Hộp thư đến, engine chỉ báo thư vừa lưu lần đầu, chưa đọc và thuộc **Ưu tiên**. Bộ phân loại dùng cùng quy tắc với giao diện, kể cả lựa chọn riêng cho người gửi và người từng trao đổi. Bỏ qua thư của chính tài khoản, thư trong Đã gửi, Nháp, Thư rác và Thùng rác. Lần tải đầu, đồng bộ lại toàn bộ, tải thư cũ và khôi phục nhãn cho thư đã biết không phát thông báo. Ánh xạ máy chủ và con trỏ đồng bộ được lưu trước khi báo. Nếu ứng dụng dừng sau khi lưu nhưng trước khi hiện thông báo, lần sau không báo lại.
 

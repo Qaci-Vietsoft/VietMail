@@ -28,14 +28,20 @@ pub fn rsvp_queued(calendar: &CalendarSync) -> (String, bool) {
     }
 }
 
-/// A sentence about a Windows service, naming the system VietMail runs on.
-fn on_this_system(text: &str) -> String {
-    if cfg!(target_os = "macos") { text.replace("Windows", "macOS") } else { text.to_owned() }
+/// A sentence about a Windows service, naming the system VietMail runs on; for OpenPGP also the
+/// programs that Gpg4win and its Kleopatra are on macOS.
+pub(crate) fn on_this_system(text: &str) -> String {
+    if cfg!(target_os = "macos") {
+        text.replace("Windows", "macOS").replace("Gpg4win", "GPG Suite").replace("Kleopatra", "GPG Keychain")
+    } else {
+        text.to_owned()
+    }
 }
 
-/// Spell checking refused: the macOS build has no checker of its own.
+/// Spell checking refused: macOS has no Vietnamese dictionary (and no `vs-proof-vi`).
 #[cfg(target_os = "macos")]
-pub const SPELL_NO_DICTIONARY: &str = "VietMail trên macOS chưa có kiểm tra chính tả tiếng Việt.";
+pub const SPELL_NO_DICTIONARY: &str = "Máy Mac này chưa có từ điển tiếng Việt để soát chính tả. Xem Cài đặt hệ thống › \
+     Bàn phím › Đầu vào văn bản, rồi thử lại.";
 /// Spell checking refused: Windows has no Vietnamese dictionary yet (and no `vs-proof-vi`).
 #[cfg(not(target_os = "macos"))]
 pub const SPELL_NO_DICTIONARY: &str = "Máy chưa có từ điển tiếng Việt để soát chính tả. Vào Cài đặt Windows › Thời gian \
@@ -240,9 +246,9 @@ pub fn event_span(start: &CalendarTime, end: Option<&CalendarTime>) -> String {
 pub const DICTATION_NO_VIETNAMESE: &str = "Windows không cung cấp tiếng Việt cho Đọc chính tả. \
      Hãy bấm vào ô nội dung thư rồi nhấn Windows + H.";
 
-/// Đọc chính tả found no recognizer: the macOS build has none.
+/// Đọc chính tả found no recognizer: this version of macOS does not know Vietnamese.
 #[cfg(target_os = "macos")]
-pub const DICTATION_NO_VIETNAMESE: &str = "VietMail trên macOS chưa có Đọc chính tả.";
+pub const DICTATION_NO_VIETNAMESE: &str = "Bản macOS này không nhận dạng được giọng nói tiếng Việt.";
 
 /// The tooltip of the disabled "Đọc chính tả" on macOS.
 #[cfg(target_os = "macos")]
@@ -257,13 +263,19 @@ pub const DICTATION_UNAVAILABLE: &str =
 pub fn error(e: &ErrorCode) -> String {
     match e {
         ErrorCode::StoreLocked => "Dữ liệu đang được một tiến trình VietMail khác sử dụng.".into(),
-        ErrorCode::MicrophonePermissionDenied => on_this_system("Windows chưa cấp quyền dùng micrô. Kiểm tra quyền micrô trong Cài đặt."),
+        // macOS asks for the microphone and for speech recognition one after the other.
+        ErrorCode::MicrophonePermissionDenied if cfg!(target_os = "macos") => {
+            "macOS chưa cho VietMail dùng micrô hoặc nhận dạng giọng nói. Bật cả hai trong Cài đặt hệ thống › \
+             Quyền riêng tư & Bảo mật."
+                .into()
+        }
+        ErrorCode::MicrophonePermissionDenied => "Windows chưa cấp quyền dùng micrô. Kiểm tra quyền micrô trong Cài đặt.".into(),
         ErrorCode::CapabilityMissing { capability: vietmail_core_types::RequiredCapability::SpeechRecognition } => {
             DICTATION_NO_VIETNAMESE.into()
         }
         ErrorCode::CapabilityMissing { capability: vietmail_core_types::RequiredCapability::TextToSpeech } => {
             if cfg!(target_os = "macos") {
-                "VietMail trên macOS chưa có đọc thư thành tiếng.".into()
+                "macOS chưa có giọng đọc cho ngôn ngữ này. Tải giọng trong Cài đặt hệ thống › Trợ năng.".into()
             } else {
                 "Windows chưa có giọng đọc cho ngôn ngữ này.".into()
             }
@@ -451,6 +463,9 @@ pub fn platform_failure(service: PlatformService) -> String {
         }
         PlatformService::RandomNumbers => "Windows không cung cấp được số ngẫu nhiên an toàn: thao tác đã dừng.",
         PlatformService::SuiteApp => "Không khởi động được ứng dụng VietSoft Suite: thử mở ứng dụng trước rồi thử lại.",
+        PlatformService::SpeechRecognition if cfg!(target_os = "macos") => {
+            "Nhận dạng giọng nói của macOS gặp lỗi: kiểm tra micrô, mạng và mục Đọc chính tả trong Cài đặt hệ thống › Bàn phím."
+        }
         PlatformService::SpeechRecognition => "Nhận dạng giọng nói của Windows gặp lỗi: thử lại sau.",
         PlatformService::TextToSpeech => "Giọng đọc của Windows gặp lỗi: thử lại sau.",
         PlatformService::SpellChecker => {
@@ -878,7 +893,10 @@ pub mod compose {
     pub const CC_BCC_HINT: &str = "Thêm Cc/Bcc";
     pub const REMOVE_RECIPIENT: &str = "Bỏ người nhận này";
     pub const BODY_HINT: &str = "Nội dung thư";
+    #[cfg(not(target_os = "macos"))]
     pub const BODY_HINT_AI: &str = "Nội dung thư · Ctrl+J để viết cùng AI";
+    #[cfg(target_os = "macos")]
+    pub const BODY_HINT_AI: &str = "Nội dung thư · ⌘J để viết cùng AI";
     pub const SIGNATURE_HINT: &str = "Chữ ký";
     pub const SIGNATURE_TIP: &str = "Chỉ áp dụng cho thư này.";
     pub const SHOW_HISTORY: &str = "Hiện nội dung đã trích dẫn";
@@ -1227,7 +1245,8 @@ pub fn invoice_certificate(
                 Tone::Ok,
                 "hợp lệ",
                 format!(
-                    "Chứng thư {who}được xác minh tới tổ chức cấp tin cậy (kho Windows / NEAC){}.{revocation}",
+                    "Chứng thư {who}được xác minh tới tổ chức cấp tin cậy ({}){}.{revocation}",
+                    on_this_system("kho Windows / NEAC"),
                     until.unwrap_or_default()
                 ),
             )
@@ -1248,7 +1267,10 @@ pub fn invoice_certificate(
         Status::Unavailable => (
             Tone::Wait,
             "chưa kiểm tra",
-            format!("Chưa kiểm tra được chứng thư {who}trên máy này (thiếu dịch vụ chứng thư của Windows)."),
+            format!(
+                "Chưa kiểm tra được chứng thư {who}trên máy này ({}).",
+                on_this_system("thiếu dịch vụ chứng thư của Windows")
+            ),
         ),
         Status::Missing => match role {
             InvoiceSigner::Seller => {
@@ -1343,6 +1365,42 @@ mod tests {
         assert!(DICTATION_UNAVAILABLE.contains("tiếng Việt") && DICTATION_UNAVAILABLE.contains("Windows + H"));
     }
 
+    /// On macOS no sentence names Windows, its programs or its keys.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sentences_on_macos_name_macos() {
+        use vietmail_core_types::RequiredCapability as C;
+        let mut all = vec![
+            DICTATION_UNAVAILABLE.to_owned(),
+            compose::BODY_HINT_AI.to_owned(),
+            crate::ai_compose::MENU.to_owned(),
+            error(&ErrorCode::MicrophonePermissionDenied),
+        ];
+        all.extend([C::SpellChecker, C::SpeechRecognition, C::TextToSpeech].map(|capability| {
+            error(&ErrorCode::CapabilityMissing { capability })
+        }));
+        all.extend(
+            [
+                PlatformService::GpgAgent,
+                PlatformService::KeyStore,
+                PlatformService::CertificateStore,
+                PlatformService::Printing,
+                PlatformService::CredentialStore,
+                PlatformService::Browser,
+                PlatformService::Notifications,
+                PlatformService::RandomNumbers,
+                PlatformService::SpeechRecognition,
+                PlatformService::TextToSpeech,
+            ]
+            .map(platform_failure),
+        );
+        for text in all {
+            for other in ["Windows", "Gpg4win", "Kleopatra", "Ctrl", "VietMail trên macOS chưa"] {
+                assert!(!text.contains(other), "{other:?} in {text}");
+            }
+        }
+    }
+
     #[test]
     fn ai_errors_point_to_the_ai_settings_and_never_to_a_local_model() {
         use vietmail_core_types::{InputField, RequiredCapability};
@@ -1387,7 +1445,7 @@ mod tests {
     #[test]
     fn missing_services_are_named_in_plain_vietnamese() {
         for (capability, name) in [
-            (RequiredCapability::SpellChecker, if cfg!(target_os = "macos") { "macOS chưa có" } else { "Thêm ngôn ngữ › Tiếng Việt" }),
+            (RequiredCapability::SpellChecker, if cfg!(target_os = "macos") { "từ điển tiếng Việt" } else { "Thêm ngôn ngữ › Tiếng Việt" }),
             (RequiredCapability::PrintService, "dịch vụ in hệ thống"),
             (RequiredCapability::CloudUpload, "lưu trữ đám mây"),
         ] {
@@ -1400,7 +1458,7 @@ mod tests {
     #[test]
     fn secure_mail_failures_say_what_still_works_and_what_to_do() {
         let gpg = error(&ErrorCode::PlatformFailure { service: PlatformService::GpgAgent });
-        assert!(gpg.contains("Gpg4win") && gpg.contains("S/MIME vẫn hoạt động"), "{gpg}");
+        assert!(gpg.contains(&on_this_system("Gpg4win")) && gpg.contains("S/MIME vẫn hoạt động"), "{gpg}");
         let chain = error(&ErrorCode::PlatformFailure { service: PlatformService::CertificateStore });
         assert!(chain.contains("trust-anchors") && chain.contains("NEAC"), "{chain}");
         let print = error(&ErrorCode::PlatformFailure { service: PlatformService::Printing });
@@ -1537,8 +1595,10 @@ mod tests {
         assert_eq!((tone, pill.as_str()), (Tone::Ok, "Chữ ký người bán: hợp lệ"));
         assert_eq!(
             detail,
-            "Chứng thư Công ty TNHH Hoa Sen, Chi nhánh 1 được xác minh tới tổ chức cấp tin cậy (kho Windows / NEAC) \
-             (hiệu lực đến 01/01/2027 00:00)."
+            on_this_system(
+                "Chứng thư Công ty TNHH Hoa Sen, Chi nhánh 1 được xác minh tới tổ chức cấp tin cậy (kho Windows / NEAC) \
+                 (hiệu lực đến 01/01/2027 00:00)."
+            )
         );
         assert!(seller(S::Valid, false).2.ends_with("Chưa kiểm tra thu hồi chứng thư (ngoại tuyến)."));
 

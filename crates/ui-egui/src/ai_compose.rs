@@ -22,8 +22,11 @@ use crate::texts;
 use crate::theme::{self, Palette, Tone};
 use crate::widgets::{self, Kind};
 
-/// "…" › this item; Ctrl+J does the same.
+/// "…" › this item; Ctrl+J (⌘J on macOS) does the same.
+#[cfg(not(target_os = "macos"))]
 pub const MENU: &str = "Viết cùng AI (Ctrl+J)";
+#[cfg(target_os = "macos")]
+pub const MENU: &str = "Viết cùng AI (⌘J)";
 const TITLE: &str = "Viết cùng AI";
 const HINT: &str = "Bạn muốn viết gì? Ví dụ: trả lời đồng ý, lịch sự";
 const SELECTION: &str = "Sửa phần bạn đã chọn.";

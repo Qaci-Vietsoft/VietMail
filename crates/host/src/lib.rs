@@ -106,18 +106,28 @@ impl HostOptions {
         }
     }
 
-    /// The macOS set-up: the login Keychain and the OS trust store for TLS. No secure mail and no
-    /// spell checker of its own yet.
+    /// The macOS set-up: the login Keychain for secrets and S/MIME, `gpg-agent` when GnuPG is
+    /// there, the OS trust store for TLS.
     #[cfg(target_os = "macos")]
     #[must_use]
     pub fn macos(data_dir: PathBuf, background: bool) -> Self {
+        use vietmail_platform_win::{cert_store::KeychainCertStore, gpg_agent::GpgAgent};
+        let certs = Arc::new(KeychainCertStore::with_trust_anchors_dir(data_dir.join("trust-anchors")));
+        let crypto = Some(CryptoDeps {
+            smime: Some(vietmail_engine::SmimeDeps {
+                smime_keys: Arc::clone(&certs) as _,
+                chain: certs,
+                revocation: vietmail_ports::RevocationMode::Online,
+            }),
+            pgp: GpgAgent::discover().map(|agent| Arc::new(agent) as _),
+        });
         Self {
             data_dir,
             secrets: Arc::new(vietmail_platform_win::keychain::Keychain::default()),
-            crypto: None,
+            crypto,
             trust: TrustAnchors::Platform,
             background,
-            spell_checker: None,
+            spell_checker: Some(Arc::new(vietmail_platform_win::spell::MacSpellChecker)),
         }
     }
 }
@@ -202,7 +212,7 @@ impl Host {
         let suite_launcher = Arc::new(ProcessSuiteLauncher::for_data_dir(&data_dir)?);
         let calendar = calendar_bridge::CalendarIntegration::load(&data_dir, &trust)?;
         let calendar_bridge = calendar.clone().map(|bridge| bridge as Arc<dyn vietmail_ports::CalendarBridge>);
-        // `vs-proof-vi` when configured, else the platform's checker (Windows: vi-VN dictionary).
+        // `vs-proof-vi` when configured, else the platform's checker (Windows, macOS: its vi dictionary).
         let spell_checker = ProcessSpellChecker::load(&data_dir.join(SPELL_CHECKER_FILE))?
             .map(|checker| Arc::new(checker) as Arc<dyn vietmail_ports::SpellChecker>)
             .or(fallback_spell);
@@ -216,7 +226,10 @@ impl Host {
         #[cfg(windows)]
         let speech: Option<Arc<dyn vietmail_ports::SpeechEngine>> =
             Some(Arc::new(vietmail_platform_win::speech::WindowsSpeech::default()));
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        let speech: Option<Arc<dyn vietmail_ports::SpeechEngine>> =
+            Some(Arc::new(vietmail_platform_win::speech::MacSpeech::default()));
+        #[cfg(not(any(windows, target_os = "macos")))]
         let speech = None;
         #[cfg(windows)]
         let notifier = background.then(|| {
@@ -228,7 +241,12 @@ impl Host {
         let print_service = background.then(|| {
             Arc::new(vietmail_platform_win::print::PagePrintService::default()) as Arc<dyn vietmail_ports::PrintService>
         });
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        let notifier = background.then(|| {
+            let render = Arc::new(render_notification);
+            Arc::new(vietmail_platform_win::notifier::CenterNotifier::new(render)) as Arc<dyn vietmail_ports::Notifier>
+        });
+        #[cfg(not(any(windows, target_os = "macos")))]
         let notifier = None;
         #[cfg(not(any(windows, target_os = "macos")))]
         let print_service = None;
@@ -600,7 +618,7 @@ fn resolve_data_dir(feco_dir: Option<OsString>, local_app_data: Option<OsString>
     local_app_data.map_or_else(|| PathBuf::from("VietMail"), |dir| PathBuf::from(dir).join("VietMail"))
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn render_notification(notice: &vietmail_ports::Notification) -> (String, String) {
     use vietmail_ports::NotificationKind;
     let body = match &notice.kind {

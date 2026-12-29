@@ -494,14 +494,16 @@ impl Settings {
         let mut intent = self.remote_images_section(ui);
         let trust = self.trust.clone();
         section(ui, Icon::ShieldCheck, "Chữ ký số S/MIME", None, |ui| {
-            ui.label("Ký và mã hóa thư bằng chứng thư số trong Windows hoặc USB Token.");
+            ui.label(texts::on_this_system("Ký và mã hóa thư bằng chứng thư số trong Windows hoặc USB Token."));
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label("Mật khẩu tệp .pfx:");
                 ui.add(TextEdit::singleline(&mut self.pfx_password).password(true).desired_width(160.0));
                 if ui
                     .button("Nhập tệp .pfx / .p12…")
-                    .on_hover_text("Khóa riêng được đưa vào kho chứng thư của Windows, không lưu trong VietMail.")
+                    .on_hover_text(texts::on_this_system(
+                        "Khóa riêng được đưa vào kho chứng thư của Windows, không lưu trong VietMail.",
+                    ))
                     .clicked()
                 {
                     intent = Some(SettingsIntent::ImportPkcs12 { password: std::mem::take(&mut self.pfx_password) });
@@ -516,12 +518,15 @@ impl Settings {
                     .show(ui, |ui| anchors_note(ui, trust));
             }
         });
+        let no_gpg = texts::on_this_system("Chưa cài Gpg4win");
         let pgp_badge = trust
             .as_ref()
-            .map(|t| if t.gpg_agent { ("Sẵn sàng", Tone::Ok) } else { ("Chưa cài Gpg4win", Tone::Wait) });
-        section(ui, Icon::Lock, "OpenPGP (Gpg4win)", pgp_badge, |ui| {
+            .map(|t| if t.gpg_agent { ("Sẵn sàng", Tone::Ok) } else { (no_gpg.as_str(), Tone::Wait) });
+        section(ui, Icon::Lock, &texts::on_this_system("OpenPGP (Gpg4win)"), pgp_badge, |ui| {
             if trust.as_ref().is_some_and(|t| !t.gpg_agent) {
-                ui.label("Cài Gpg4win, mở Kleopatra một lần rồi mở lại VietMail để ký và giải mã OpenPGP.");
+                ui.label(texts::on_this_system(
+                    "Cài Gpg4win, mở Kleopatra một lần rồi mở lại VietMail để ký và giải mã OpenPGP.",
+                ));
             }
             self.own_keys.pgp_ui(ui);
             ui.add_space(4.0);

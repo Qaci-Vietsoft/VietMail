@@ -46,8 +46,8 @@ Không cần cài thêm gì. Máy không có GPU hoặc đang dùng Remote Deskt
 3. Bản thử nghiệm chưa có chữ ký Apple Developer nên macOS chặn lần mở đầu. Vào **System Settings** ›
    **Privacy & Security**, bấm **Open Anyway** ở dòng VietMail, rồi mở lại.
 
-Bản macOS chưa có: thông báo thư mới, kiểm tra chính tả, đọc thư thành tiếng, đọc chính tả bằng giọng nói,
-S/MIME và OpenPGP. Trong hướng dẫn này, phím **Ctrl** là **⌘** trên máy Mac.
+Trong hướng dẫn này, phím **Ctrl** là **⌘** trên máy Mac. macOS hỏi quyền khi VietMail cần gửi thông báo, dùng
+micrô hoặc nhận dạng giọng nói. Trên máy Mac, OpenPGP cần GPG Suite; ứng dụng VietSoft khác chưa mở được từ VietMail.
 
 ### 2. Thêm tài khoản Gmail
 
@@ -105,6 +105,7 @@ Muốn xem trước mà chưa đăng nhập? Chọn **Xem thử hộp thư mẫu
   Thời gian và ngôn ngữ › Ngôn ngữ và vùng.
 - **Mẫu thư:** **Lưu thư này làm mẫu**, lần sau chọn **Dùng mẫu**.
 - **Đọc chính tả bằng giọng nói:** bấm vào ô nội dung thư rồi nhấn **Windows + H**.
+  Trên macOS chọn **Đọc chính tả** trong cửa sổ soạn; máy không tự nhận dạng được thì âm thanh được gửi tới Apple.
 - **Viết cùng AI:** nhấn **Ctrl+J** trong ô nội dung (xem mục 6).
 
 ### 5. Hộp thư đi
@@ -157,7 +158,7 @@ Với Gmail, **Bộ lọc** chỉ chạy khi VietMail đang mở và chỉ với
 | --- | --- |
 | **Cần đăng nhập lại** | Gmail: tạo mật khẩu ứng dụng mới, chọn **Nhập mật khẩu ứng dụng mới**. Tài khoản khác: **Cài đặt** › **Tài khoản**. |
 | **Mất kết nối** | Kiểm tra mạng. VietMail tự thử lại; nhấn **F5** để thử ngay. |
-| Không có gạch đỏ chính tả | Thêm Tiếng Việt vào ngôn ngữ của Windows (mục 4). |
+| Không có gạch đỏ chính tả | Thêm Tiếng Việt vào ngôn ngữ của Windows (mục 4). Trên macOS, cần máy có từ điển tiếng Việt. |
 | Thư hẹn giờ chưa đi | Với Gmail, VietMail phải đang mở. Thư lỡ giờ được gửi khi mở lại. |
 | AI báo **Chưa bật Trợ lý AI** | Bật trong **Cài đặt** › **Trợ lý AI**. |
 | AI báo khóa không hợp lệ | Kiểm tra khóa API và số dư tài khoản API của bạn. |

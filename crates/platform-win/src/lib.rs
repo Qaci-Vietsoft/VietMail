@@ -5,14 +5,16 @@
 //!   sealing under a vaulted master key when too large).
 //! - [`motw::MotwFileWriter`]: `AttachmentFileWriter` with Mark-of-the-Web (macOS: quarantine).
 //! - [`cng::WindowsCertStore`]: S/MIME `KeyProvider` (CNG) and `CertChainVerifier` (CryptoAPI).
-//! - [`gpg_agent::GpgAgent`]: OpenPGP `KeyProvider` over `gpg-agent` (Assuan, TCP + nonce).
+//! - [`gpg_agent::GpgAgent`]: OpenPGP `KeyProvider` over `gpg-agent` (Assuan: TCP + nonce on
+//!   Windows, a Unix socket elsewhere).
 //! - [`browser::SystemBrowser`]: `BrowserLauncher` (http/https only).
 //! - [`notifier::ToastNotifier`]: `Notifier` as toasts.
 //! - [`print::PagePrintService`]: safe HTML preview for printing.
 //! - [`spell::WindowsSpellChecker`]: `SpellChecker` on the Windows spell checker (vi-VN).
 //!
-//! macOS shares the browser launcher, the attachment writer and the print service and adds `keychain::Keychain`, the
-//! `SecretStore` on the login Keychain; the other adapters exist on Windows only.
+//! macOS shares the browser launcher, the attachment writer, the print service and the `gpg-agent`
+//! client. The modules under `macos/` are its own: `keychain` (`SecretStore`), `cert_store`
+//! (S/MIME on the Keychain), `notifier`, `speech`, `spell` and `instance`.
 //!
 //! `unsafe` is denied crate-wide; only the FFI modules opt in with `#[allow(unsafe_code)]`, each
 //! block justified by a `// SAFETY:` comment.
@@ -32,16 +34,31 @@ pub mod cng;
 #[cfg(windows)]
 pub mod credential_manager;
 #[cfg(target_os = "macos")]
+#[path = "macos/cert_store.rs"]
+pub mod cert_store;
+#[cfg(target_os = "macos")]
 pub mod keychain;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod motw;
 #[cfg(windows)]
 pub mod instance;
+#[cfg(target_os = "macos")]
+#[path = "macos/instance.rs"]
+pub mod instance;
 #[cfg(windows)]
+pub mod notifier;
+#[cfg(target_os = "macos")]
+#[path = "macos/notifier.rs"]
 pub mod notifier;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod print;
 #[cfg(windows)]
 pub mod speech;
+#[cfg(target_os = "macos")]
+#[path = "macos/speech.rs"]
+pub mod speech;
 #[cfg(windows)]
+pub mod spell;
+#[cfg(target_os = "macos")]
+#[path = "macos/spell.rs"]
 pub mod spell;

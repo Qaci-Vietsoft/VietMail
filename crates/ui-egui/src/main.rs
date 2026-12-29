@@ -50,6 +50,29 @@ const PREVIEW_PROFILE: bool = cfg!(feature = "preview-profile");
 /// `VietMail-Preview-20261214`.
 const PREVIEW_DIR: &str = "VietMail-Preview-20261215-R3";
 
+/// How the start-up messages name this system, its folders and its command line.
+#[cfg(not(target_os = "macos"))]
+mod system {
+    pub const NAME: &str = "Windows";
+    pub const APP_DATA: &str = "%LOCALAPPDATA%";
+    pub const PREVIEW_PARENT: &str = "%LOCALAPPDATA%\\";
+    pub const OPEN_SHELL: &str = "Mở PowerShell trong thư mục chứa vietmail-desktop.exe và";
+    pub const PROGRAM: &str = ".\\vietmail-desktop.exe";
+    pub const TRIAL_DIR: &str = "D:\\VietMail-Thu";
+    pub const NO_OPENGL: &str = "Trên máy ảo hoặc Remote Desktop, VietMail cần OpenGL 2 trở lên: cập nhật trình điều \
+         khiển đồ họa hoặc mở trên máy thật.";
+}
+#[cfg(target_os = "macos")]
+mod system {
+    pub const NAME: &str = "macOS";
+    pub const APP_DATA: &str = "~/Library/Application Support";
+    pub const PREVIEW_PARENT: &str = "~/Library/Application Support/";
+    pub const OPEN_SHELL: &str = "Mở Terminal và";
+    pub const PROGRAM: &str = "/Applications/VietMail.app/Contents/MacOS/vietmail-desktop";
+    pub const TRIAL_DIR: &str = "$HOME/VietMail-Thu";
+    pub const NO_OPENGL: &str = "Trên máy ảo, VietMail cần OpenGL 2 trở lên: hãy mở trên máy thật.";
+}
+
 /// Why VietMail could not start; each says what the user can do about it.
 #[derive(Debug)]
 enum StartupError {
@@ -57,7 +80,7 @@ enum StartupError {
     NoSafeProfile,
     /// A tester build was given `--data-dir` without a folder after it.
     EmptyDataDir,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     Busy,
     CreateDataDir(PathBuf, std::io::Error),
     Runtime(std::io::Error),
@@ -68,23 +91,27 @@ impl StartupError {
     /// The message box text (Vietnamese, no secrets: a folder path and the system's error).
     fn message(&self) -> String {
         let profile = if PREVIEW_PROFILE {
-            format!("Bỏ --data-dir để dùng thư mục thử mặc định %LOCALAPPDATA%\\{PREVIEW_DIR}.")
+            format!("Bỏ --data-dir để dùng thư mục thử mặc định {}{PREVIEW_DIR}.", system::PREVIEW_PARENT)
         } else {
             "Bỏ --data-dir để dùng thư mục mặc định.".to_owned()
         };
         match self {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             Self::Busy => "VietMail đang mở thư mục này nhưng chưa phản hồi. Hãy đợi một lát rồi thử lại. Nếu vẫn không được, hãy đóng cửa sổ VietMail cũ rồi mở lại.".to_owned(),
-            Self::NoSafeProfile => {
-                "Bản thử nghiệm không tìm thấy thư mục %LOCALAPPDATA% nên không mở, để không ghi vào hồ \
-                 sơ VietMail chính.\n\nMở PowerShell trong thư mục chứa vietmail-desktop.exe và chạy:\n\
-                 .\\vietmail-desktop.exe --data-dir \"<thư mục thử riêng>\"\n\nNếu vẫn lỗi, báo người phụ \
-                 trách. Chưa có dữ liệu nào được ghi."
-                    .to_owned()
-            }
+            Self::NoSafeProfile => format!(
+                "Bản thử nghiệm không tìm thấy thư mục {} nên không mở, để không ghi vào hồ \
+                 sơ VietMail chính.\n\n{} chạy:\n\
+                 {} --data-dir \"<thư mục thử riêng>\"\n\nNếu vẫn lỗi, báo người phụ \
+                 trách. Chưa có dữ liệu nào được ghi.",
+                system::APP_DATA,
+                system::OPEN_SHELL,
+                system::PROGRAM
+            ),
             Self::EmptyDataDir => format!(
                 "Thiếu thư mục sau --data-dir nên VietMail không mở.\n\nGhi đường dẫn đầy đủ trong dấu \
-                 ngoặc kép, ví dụ:\n.\\vietmail-desktop.exe --data-dir \"D:\\VietMail-Thu\"\n{profile}"
+                 ngoặc kép, ví dụ:\n{} --data-dir \"{}\"\n{profile}",
+                system::PROGRAM,
+                system::TRIAL_DIR
             ),
             Self::CreateDataDir(dir, e) => format!(
                 "Không tạo được thư mục dữ liệu:\n{}\n\nLỗi hệ thống: {e}\n\nKiểm tra ổ đĩa còn chỗ trống và \
@@ -93,7 +120,8 @@ impl StartupError {
             ),
             Self::Runtime(e) => format!(
                 "Không khởi tạo được phần chạy nền của VietMail.\n\nLỗi hệ thống: {e}\n\nĐóng bớt ứng dụng \
-                 hoặc khởi động lại Windows rồi mở lại. Nếu vẫn lỗi, báo người phụ trách kèm nội dung này."
+                 hoặc khởi động lại {} rồi mở lại. Nếu vẫn lỗi, báo người phụ trách kèm nội dung này.",
+                system::NAME
             ),
             Self::Window(renderer, e) => {
                 let glow = matches!(renderer, eframe::Renderer::Glow);
@@ -108,14 +136,15 @@ impl StartupError {
                 };
                 let retry = other.map_or_else(String::new, |other| {
                     format!(
-                        "Mở PowerShell trong thư mục chứa vietmail-desktop.exe và thử:\n.\\vietmail-desktop.exe \
-                         --renderer {other}\n\n"
+                        "{} thử:\n{} --renderer {other}\n\n",
+                        system::OPEN_SHELL,
+                        system::PROGRAM
                     )
                 });
                 format!(
-                    "Không mở được cửa sổ VietMail với bộ vẽ {used}.\n\nLỗi: {e}\n\n{retry}Trên máy ảo hoặc \
-                     Remote Desktop, VietMail cần OpenGL 2 trở lên: cập nhật trình điều khiển đồ họa hoặc mở trên \
-                     máy thật. Báo người phụ trách kèm nội dung này nếu vẫn lỗi."
+                    "Không mở được cửa sổ VietMail với bộ vẽ {used}.\n\nLỗi: {e}\n\n{retry}{} \
+                     Báo người phụ trách kèm nội dung này nếu vẫn lỗi.",
+                    system::NO_OPENGL
                 )
             }
         }
@@ -144,7 +173,8 @@ fn flag(args: &[String], name: &str) -> Option<Option<String>> {
 
 /// The data directory. Ordinary builds: `--data-dir`, else the host's default (Launcher's
 /// `FECO_APP_DATA_DIR`, else `%LOCALAPPDATA%\VietMail`), as before. Tester builds (`preview`):
-/// a non-empty `--data-dir`, else [`PREVIEW_DIR`] under an absolute `%LOCALAPPDATA%`, else an
+/// a non-empty `--data-dir`, else [`PREVIEW_DIR`] under an absolute `%LOCALAPPDATA%` (macOS:
+/// `~/Library/Application Support`), else an
 /// error, never the main profile.
 fn pick_data_dir(
     dir_arg: Option<Option<String>>,
@@ -168,7 +198,17 @@ fn pick_data_dir(
 
 fn data_dir() -> Result<PathBuf, StartupError> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    pick_data_dir(flag(&args, "--data-dir"), PREVIEW_PROFILE, std::env::var_os("LOCALAPPDATA"), default_data_dir)
+    pick_data_dir(flag(&args, "--data-dir"), PREVIEW_PROFILE, local_app_data(), default_data_dir)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn local_app_data() -> Option<OsString> {
+    std::env::var_os("LOCALAPPDATA")
+}
+
+#[cfg(target_os = "macos")]
+fn local_app_data() -> Option<OsString> {
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Application Support").into_os_string())
 }
 
 /// A Remote Desktop session (`SESSIONNAME` is `RDP-Tcp#n` there, `Console` locally).
@@ -230,7 +270,7 @@ fn main() -> ExitCode {
 fn start() -> Result<(), StartupError> {
     let dir = data_dir()?;
     std::fs::create_dir_all(&dir).map_err(|e| StartupError::CreateDataDir(dir.clone(), e))?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let _profile_guard = {
         use vietmail_platform_win::instance::{Launch, enter};
         match enter(&dir).map_err(|e| StartupError::CreateDataDir(dir.clone(), e))? {
@@ -239,7 +279,7 @@ fn start() -> Result<(), StartupError> {
             Launch::Unavailable => return Err(StartupError::Busy),
         }
     };
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if let Err(e) = vietmail_platform_win::notifier::register() {
         eprintln!("VietMail không đăng ký được thông báo: {e}");
     }
@@ -326,11 +366,11 @@ mod tests {
     fn startup_errors_say_what_to_do() {
         let io = || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "access denied");
         let no_profile = StartupError::NoSafeProfile.message();
-        assert!(no_profile.contains("%LOCALAPPDATA%") && no_profile.contains("--data-dir"));
+        assert!(no_profile.contains(system::APP_DATA) && no_profile.contains("--data-dir"));
         assert!(StartupError::EmptyDataDir.message().contains("dấu ngoặc kép"));
         let folder = StartupError::CreateDataDir(PathBuf::from("D:\\Thu"), io()).message();
         assert!(folder.contains("D:\\Thu") && folder.contains("access denied") && folder.contains("quyền ghi"));
-        assert!(StartupError::Runtime(io()).message().contains("khởi động lại Windows"));
+        assert!(StartupError::Runtime(io()).message().contains(&format!("khởi động lại {}", system::NAME)));
         let window = StartupError::Window(eframe::Renderer::Glow, "no OpenGL".into()).message();
         assert!(window.contains("glow (OpenGL)") && window.contains("no OpenGL"));
         assert_eq!(window.contains("--renderer wgpu"), cfg!(feature = "wgpu"), "only a renderer this build has");

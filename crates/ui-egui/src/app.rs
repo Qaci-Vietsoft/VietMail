@@ -1591,6 +1591,7 @@ impl DesktopApp {
 
     /// A notification was clicked: its account's Inbox, and its message when it names one. An
     /// account no longer here leaves the screen as it is.
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn activate(&mut self, account: AccountId, message: Option<MessageId>) {
         if !self.accounts.iter().any(|a| a.record.id == account) {
             return;

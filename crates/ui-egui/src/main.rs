@@ -260,9 +260,13 @@ fn start() -> Result<(), StartupError> {
     let open_dir = dir.clone();
     let open = move || open_rt.block_on(Host::open_preview(options(open_dir)));
     let renderer = renderer(&runtime);
+    let viewport = eframe::egui::ViewportBuilder::default();
+    // An empty icon keeps the one in VietMail.app; eframe would put its own in the Dock.
+    #[cfg(target_os = "macos")]
+    let viewport = viewport.with_icon(eframe::egui::IconData::default());
     let native = eframe::NativeOptions {
         renderer,
-        viewport: eframe::egui::ViewportBuilder::default()
+        viewport: viewport
             .with_title(if PREVIEW_PROFILE { "VietMail Preview R3 (thử nghiệm)" } else { "VietMail" })
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([960.0, 640.0]),

@@ -22,6 +22,8 @@ for name in vietmail-desktop vietmail-cli vietmail-mcp; do
     lipo -create -output "$program" "target/aarch64-apple-darwin/release/$name" "target/x86_64-apple-darwin/release/$name"
     lipo "$program" -verify_arch arm64 x86_64
 done
+# The icon is the logo that `icons::logo` draws, on Apple's icon grid.
+cp crates/ui-egui/assets/vietmail.icns "$app/Contents/Resources/"
 cp crates/ui-egui/assets/fonts/OFL-be-vietnam-pro.txt THIRD-PARTY-NOTICES.md "$app/Contents/Resources/"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -32,6 +34,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>CFBundleDisplayName</key><string>VietMail</string>
     <key>CFBundleIdentifier</key><string>vn.vietsoft.vietmail</string>
     <key>CFBundleExecutable</key><string>vietmail-desktop</string>
+    <key>CFBundleIconFile</key><string>vietmail</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$version</string>
     <key>CFBundleVersion</key><string>$version</string>

@@ -3054,7 +3054,7 @@ dependencies = [
 
 [[package]]
 name = "mailcraft-html"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "mailcraft-link",
  "mailcraft-names",
@@ -3065,7 +3065,7 @@ dependencies = [
 
 [[package]]
 name = "mailcraft-link"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "mailcraft-names",
  "proptest",
@@ -3073,7 +3073,7 @@ dependencies = [
 
 [[package]]
 name = "mailcraft-names"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "proptest",
 ]
@@ -5967,7 +5967,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vietmail-attachment-text"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "miniz_oxide 0.8.9",
  "proptest",
@@ -5978,7 +5978,7 @@ dependencies = [
 
 [[package]]
 name = "vietmail-cli"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "rcgen",
  "rustls",
@@ -5998,7 +5998,7 @@ dependencies = [
 
 [[package]]
 name = "vietmail-confusables"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "proptest",
  "unicode-security",
@@ -6006,7 +6006,7 @@ dependencies = [
 
 [[package]]
 name = "vietmail-core-types"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "proptest",
  "serde",
@@ -6017,7 +6017,7 @@ dependencies = [
 
 [[package]]
 name = "vietmail-engine"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -6045,7 +6045,7 @@ dependencies = [
 
 [[package]]
 name = "vietmail-host"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -6073,7 +6073,7 @@ dependencies = [
 
 [[package]]
 name = "vietmail-html-blocks"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "html5ever",
  "imagesize",
@@ -6083,7 +6083,7 @@ dependencies = [
 
 [[package]]
 name = "vietmail-link"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "idna",
  "proptest",
@@ -6093,7 +6093,7 @@ dependencies = [
 
 [[package]]
 name = "vietmail-mcp"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -6108,7 +6108,7 @@ dependencies = [
 
 [[package]]
 name = "vietmail-mime-codec"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "mail-builder",
  "mail-parser",
@@ -6118,7 +6118,7 @@ dependencies = [
 
 [[package]]
 name = "vietmail-model"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.22.1",
  "proptest",
@@ -6134,7 +6134,7 @@ dependencies = [
 
 [[package]]
 name = "vietmail-net"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -6161,7 +6161,7 @@ dependencies = [
 
 [[package]]
 name = "vietmail-openpgp"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.22.1",
  "pgp",
@@ -6180,7 +6180,7 @@ dependencies = [
 
 [[package]]
 name = "vietmail-platform-win"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "aes-gcm 0.11.1",
  "base64 0.22.1",
@@ -6216,7 +6216,7 @@ dependencies = [
 
 [[package]]
 name = "vietmail-ports"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "serde",
@@ -6228,7 +6228,7 @@ dependencies = [
 
 [[package]]
 name = "vietmail-proto-imap-smtp"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.22.1",
  "proptest",
@@ -6239,7 +6239,7 @@ dependencies = [
 
 [[package]]
 name = "vietmail-proto-jmap"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -6249,7 +6249,7 @@ dependencies = [
 
 [[package]]
 name = "vietmail-search-index"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "proptest",
  "unicode-normalization",
@@ -6258,7 +6258,7 @@ dependencies = [
 
 [[package]]
 name = "vietmail-smime"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm 0.11.1",
@@ -6283,7 +6283,7 @@ dependencies = [
 
 [[package]]
 name = "vietmail-storage"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "crc32fast",
  "proptest",
@@ -6297,7 +6297,7 @@ dependencies = [
 
 [[package]]
 name = "vietmail-ui-egui"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.22.1",
  "eframe",
@@ -7199,7 +7199,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "serde_json",
  "sha2",

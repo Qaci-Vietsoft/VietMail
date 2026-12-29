@@ -16,7 +16,7 @@ Phân hệ **Email Core (Windows-first, pure Rust, UI-agnostic)** kết hợp ma
 
 ## Hướng dẫn sử dụng
 
-Dành cho người dùng VietMail 0.2.1 trên Windows và macOS. Phần sau mục này dành cho nhà phát triển.
+Dành cho người dùng VietMail 0.2.2 trên Windows và macOS. Phần sau mục này dành cho nhà phát triển.
 
 - [1. Cài đặt](#1-cài-đặt)
 - [2. Thêm tài khoản Gmail](#2-thêm-tài-khoản-gmail)
@@ -32,7 +32,7 @@ Dành cho người dùng VietMail 0.2.1 trên Windows và macOS. Phần sau mụ
 
 **Windows**
 
-1. Mở trang [Releases](https://github.com/Qaci-Vietsoft/VietMail/releases), tải `VietMail-v0.2.1-windows-x64.zip`.
+1. Mở trang [Releases](https://github.com/Qaci-Vietsoft/VietMail/releases), tải `VietMail-v0.2.2-windows-x64.zip`.
 2. Giải nén vào một thư mục, ví dụ `C:\VietMail`.
 3. Bấm đúp `vietmail-desktop.exe`.
 
@@ -41,7 +41,7 @@ Không cần cài thêm gì. Máy không có GPU hoặc đang dùng Remote Deskt
 
 **macOS** (11 trở lên, Apple Silicon hoặc Intel)
 
-1. Mở trang [Releases](https://github.com/Qaci-Vietsoft/VietMail/releases), tải `VietMail-v0.2.1-macos-universal.zip`.
+1. Mở trang [Releases](https://github.com/Qaci-Vietsoft/VietMail/releases), tải `VietMail-v0.2.2-macos-universal.zip`.
 2. Giải nén, kéo **VietMail** vào thư mục **Applications**, rồi mở.
 3. Bản thử nghiệm chưa có chữ ký Apple Developer nên macOS chặn lần mở đầu. Vào **System Settings** ›
    **Privacy & Security**, bấm **Open Anyway** ở dòng VietMail, rồi mở lại.
@@ -261,7 +261,7 @@ giữ nguyên hành vi. Không dùng tính năng này cho bản phát hành.
 ## Đóng gói phát hành Windows x64 cho V-Launcher (F-Eco)
 
 Bản phát hành cho V-Launcher (F-Eco) dùng manifest [`f-app.toml`](f-app.toml) (`id = "vietmail"`,
-`version = "0.2.1"`, nền tảng `windows-x64`, `entry = "vietmail-desktop.exe"`) và **bản dựng thường**
+`version = "0.2.2"`; trên `windows-x64`, `entry = "vietmail-desktop.exe"`) và **bản dựng thường**
 (không bật `preview-profile`) để ứng dụng nhận `FECO_APP_DATA_DIR`, hiển thị tiêu đề cửa sổ
 `VietMail` và trao đổi mã khởi chạy `FECO_LAUNCH_CODE` ở nền.
 
@@ -343,6 +343,13 @@ cargo deny check            # cài: cargo install cargo-deny --locked
 Workflow [`macos.yml`](.github/workflows/macos.yml) dựng, đóng gói và chạy thử trên máy Mac của GitHub mỗi khi
 `main` thay đổi; gói `VietMail-v<phiên bản>-macos-universal.zip` nằm trong mục Artifacts của lượt chạy. Tự đóng gói
 trên máy Mac: xem đầu tệp [`scripts/package-macos.sh`](scripts/package-macos.sh). Gói chỉ ký ad hoc, chưa notarize.
+
+## Phát hành
+
+1. Đổi phiên bản trong `Cargo.toml`, `f-app.toml` và README; chạy `cargo update --workspace` để cập nhật `Cargo.lock`.
+2. Thêm mục `## <phiên bản> (<ngày>)` vào [`CHANGELOG.md`](CHANGELOG.md); mục này thành ghi chú phát hành.
+3. Khi `main` qua CI, đẩy tag `v<phiên bản>`. Workflow [`release.yml`](.github/workflows/release.yml) dựng gói Windows và
+   macOS, chạy test macOS, rồi đăng cả hai gói cùng `SHA256SUMS.txt` lên GitHub Releases dưới dạng bản thử nghiệm.
 
 ## Kiểm tra Spec với OpenSpec CLI
 

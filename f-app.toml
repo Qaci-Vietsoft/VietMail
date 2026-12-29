@@ -1,10 +1,10 @@
 id = "vietmail"
 name = "VietMail"
-version = "0.2.1"
+version = "0.2.2"
 license = "Proprietary"
 privacy_policy = "https://vietsoft.vn/privacy/vietmail"
-summary = "Ứng dụng email Windows thuần Rust, hỗ trợ Gmail qua mật khẩu ứng dụng (IMAP/SMTP), đọc ngoại tuyến và chống lừa đảo"
-description = "VietMail 0.2.1 là ứng dụng email desktop thuần Rust cho Windows, cho phép thêm tài khoản Gmail thủ công bằng mật khẩu ứng dụng (IMAP/SMTP, bật xác minh 2 bước tại myaccount.google.com/apppasswords) và tài khoản IMAP/SMTP khác; nút Đăng nhập với Google một chạm chỉ hiện khi bản dựng có kèm OAuth client. Ứng dụng hỗ trợ đồng bộ hai chiều, đọc và soạn ngoại tuyến, tự lưu nháp, hoàn tác gửi 5 giây, tìm kiếm tiếng Việt không dấu cùng lớp bảo vệ chống lừa đảo và tệp đính kèm nguy hiểm. Trợ lý AI tùy chọn chạy qua Claude Code trên máy hoặc khóa API. Các kết nối Stalwart JMAP, hóa đơn điện tử XML, S/MIME/OpenPGP và cầu nối VietCalendar/VietSoft có sẵn trong lõi nhưng phụ thuộc cấu hình hoặc môi trường đi kèm."
+summary = "Ứng dụng email thuần Rust cho Windows và macOS, hỗ trợ Gmail qua mật khẩu ứng dụng (IMAP/SMTP), đọc ngoại tuyến và chống lừa đảo"
+description = "VietMail 0.2.2 là ứng dụng email desktop thuần Rust cho Windows và macOS, cho phép thêm tài khoản Gmail thủ công bằng mật khẩu ứng dụng (IMAP/SMTP, bật xác minh 2 bước tại myaccount.google.com/apppasswords) và tài khoản IMAP/SMTP khác; nút Đăng nhập với Google một chạm chỉ hiện khi bản dựng có kèm OAuth client. Ứng dụng hỗ trợ đồng bộ hai chiều, đọc và soạn ngoại tuyến, tự lưu nháp, hoàn tác gửi 5 giây, tìm kiếm tiếng Việt không dấu cùng lớp bảo vệ chống lừa đảo và tệp đính kèm nguy hiểm. Trợ lý AI tùy chọn chạy qua Claude Code trên máy hoặc khóa API. Các kết nối Stalwart JMAP, hóa đơn điện tử XML, S/MIME/OpenPGP và cầu nối VietCalendar/VietSoft có sẵn trong lõi nhưng phụ thuộc cấu hình hoặc môi trường đi kèm."
 category = "productivity"
 terminal = false
 website = "https://vietsoft.vn"
@@ -19,12 +19,22 @@ features = [
   "Xem tóm tắt hóa đơn điện tử XML (TT78/NĐ123) và kiểm tra chuỗi chứng thư nhúng (chưa xác minh XMLDSig)",
   "Kèm công cụ dòng lệnh vietmail-cli và cổng vietmail-mcp chỉ đọc/tạo nháp, không tự gửi thư",
 ]
-release_notes = "Phiên bản 0.2.1 (Windows x64): sửa các lỗi tester báo ở bản 0.2.0. Đọc thư: phần đọc mới giữ bố cục, màu và bảng của thư, bôi đen và sao chép được nội dung; ảnh từ xa ẩn cho tới khi bạn bấm Hiện ảnh. Soạn thư: tệp quá lớn thay được bằng liên kết tải về, thư lớn không còn bị ngắt khi mạng chậm, kiểm tra chính tả bắt thêm từ dùng sai chỗ, chọn được giờ và phút khi hẹn gửi. In ngay mở hộp thoại in. Bảo mật: cảnh báo khi tên người quen đến từ địa chỉ lạ, hỏi lại khi liên kết hiển thị một trang khác. Tệp đính kèm Word, Excel, PowerPoint và PDF mở bằng các ứng dụng Viet đã cài từ V-Launcher. Lời mời họp: mở được VietCalendar từ thư; với Gmail, nối Google trong VietCalendar để cuộc họp tự hiện. Bản phát hành vẫn không nhúng Google OAuth client; Gmail thêm bằng mật khẩu ứng dụng như trước."
+release_notes = "Phiên bản 0.2.2 (Windows x64 và macOS): đưa bản macOS lên ngang tính năng với Windows. Mới trên macOS: thông báo thư mới, kiểm tra chính tả, đọc thư thành tiếng, đọc chính tả bằng giọng nói, S/MIME qua Keychain, OpenPGP qua GPG Suite, tìm được Claude, Codex và Gemini CLI khi mở từ Dock, chỉ mở một cửa sổ. Bản Windows không có tính năng mới so với 0.2.1. Bản phát hành vẫn không nhúng Google OAuth client; Gmail thêm bằng mật khẩu ứng dụng như trước."
 
 [[platforms]]
 os = "windows"
 arch = "x64"
 entry = "vietmail-desktop.exe"
+
+[[platforms]]
+os = "macos"
+arch = "arm64"
+entry = "VietMail.app/Contents/MacOS/vietmail-desktop"
+
+[[platforms]]
+os = "macos"
+arch = "x64"
+entry = "VietMail.app/Contents/MacOS/vietmail-desktop"
 
 [scopes.profile]
 required = true

@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::suite_apps::is_program;
+use crate::suite_apps::{can_start, is_bundle};
 
 const STATE_FILE: &str = "state.json";
 
@@ -43,7 +43,7 @@ impl LauncherApps {
                 path.push(part);
             }
         }
-        (path.is_absolute() && path.is_file() && is_program(&path)).then_some(path)
+        (path.is_absolute() && can_start(&path)).then_some(path)
     }
 
     /// The data directory V-Launcher gives `program`, when it is one of the applications it
@@ -66,12 +66,24 @@ impl LauncherApps {
 /// Starts another application, on `file` if given. One that `launcher` installed opens on the data
 /// it has when V-Launcher starts it; without that it would show an empty profile of its own.
 pub(crate) fn start(launcher: Option<&LauncherApps>, program: &Path, file: Option<&Path>) -> std::io::Result<()> {
-    command(launcher, program, file).spawn().map(drop)
+    let mut command = command(launcher, program, file);
+    if !is_bundle(program) {
+        return command.spawn().map(drop);
+    }
+    // `open` returns as soon as the application is starting, and says when it cannot be started.
+    let status = command.status()?;
+    if status.success() { Ok(()) } else { Err(std::io::Error::other("the application did not start")) }
 }
 
 /// The launcher variables meant for VietMail (its sign-in code, its data directory) are left out.
 fn command(launcher: Option<&LauncherApps>, program: &Path, file: Option<&Path>) -> Command {
-    let mut command = Command::new(program);
+    let mut command = if is_bundle(program) {
+        let mut open = Command::new("/usr/bin/open");
+        open.arg("-a").arg(program);
+        open
+    } else {
+        Command::new(program)
+    };
     command.args(file).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     for (name, _) in std::env::vars_os() {
         if name.to_string_lossy().starts_with("FECO_") {
@@ -155,6 +167,20 @@ pub(crate) mod tests {
         assert_eq!(data_dir(Some(&apps), &cell), Some(root.join("appdata").join("vietcell")));
         assert_eq!(data_dir(Some(&apps), &root.join("VietCell.exe")), None, "installed by something else");
         assert_eq!(data_dir(None, &cell), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_bundle_is_started_by_the_system_with_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("VietCell.app");
+        std::fs::create_dir_all(bundle.join("Contents")).unwrap();
+        std::fs::write(bundle.join("Contents/Info.plist"), "<plist/>").unwrap();
+        let file = dir.path().join("a.xlsx");
+        let command = command(None, &bundle, Some(&file));
+        assert_eq!(command.get_program(), "/usr/bin/open");
+        let expected: [&std::ffi::OsStr; 3] = ["-a".as_ref(), bundle.as_ref(), file.as_ref()];
+        assert_eq!(command.get_args().collect::<Vec<_>>(), expected);
     }
 
     #[test]

@@ -15,6 +15,9 @@ use vietmail_net::tls::TrustAnchors;
 use vietmail_ports::{CalendarAction, CalendarBridge, CalendarHandoff, Clock, SecretString, SystemClock};
 use zeroize::Zeroizing;
 
+use crate::launcher_apps::start;
+use crate::suite_apps::{can_start, is_bundle};
+
 /// Optional configuration in the VietMail data directory.
 pub const CALENDAR_BRIDGE_FILE: &str = "calendar-bridge.json";
 const LINKS_FILE: &str = "calendar-links.json";
@@ -281,19 +284,17 @@ impl CalendarIntegration {
 
     pub(crate) fn open(&self, account: AccountId, event: &CalendarEvent) -> Result<(), ErrorCode> {
         let uri = self.uri(account, event)?;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if vietmail_platform_win::browser::open_vietcalendar(&uri).is_ok() {
             return Ok(());
         }
         if let CalendarMode::Http(config) = &self.config.mode
             && let Some(executable) = &config.desktop_executable
-            && executable.is_file()
-            && (!cfg!(windows)
-                || executable
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")))
+            && can_start(executable)
         {
+            if is_bundle(executable) {
+                return start(None, executable, Some(Path::new(&uri))).map_err(|_| launch_failed());
+            }
             return std::process::Command::new(executable).arg(uri).spawn().map(|_| ()).map_err(|_| launch_failed());
         }
         Err(launch_failed())

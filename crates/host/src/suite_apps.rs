@@ -4,8 +4,9 @@
 //! Applications come from V-Launcher ([`LauncherApps`]). An optional `suite-apps.json` names
 //! others, or replaces those: it maps an application to the absolute path of its executable, for
 //! example `{ "viet_word": "C:\\Program Files\\VietSoft\\VietWord\\VietWord.exe" }`. An application
-//! in neither, or whose executable is gone, is "not installed".
-//! The executable is started directly with the file as its only argument: never through a
+//! in neither, or whose executable is gone, is "not installed". On macOS the path may also be an
+//! application bundle (`/Applications/VietWord.app`), which `/usr/bin/open` starts.
+//! An executable is started directly with the file as its only argument: never through a
 //! shell, a script interpreter or a file association.
 
 use std::collections::BTreeMap;
@@ -52,7 +53,7 @@ impl ProcessSuiteLauncher {
 
     /// The executable of `app`, when it is a real, absolute program file.
     fn executable(&self, app: SuiteApp) -> Option<PathBuf> {
-        let named = self.apps.get(&app).filter(|p| p.is_absolute() && p.is_file() && is_program(p)).cloned();
+        let named = self.apps.get(&app).filter(|p| p.is_absolute() && can_start(p)).cloned();
         named.or_else(|| self.launcher.as_ref()?.executable(launcher_id(app)))
     }
 }
@@ -70,6 +71,18 @@ const fn launcher_id(app: SuiteApp) -> &'static str {
 /// Windows: an `.exe` only (a `.bat` / `.cmd` would run through `cmd.exe`).
 pub(crate) fn is_program(path: &Path) -> bool {
     !cfg!(windows) || path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+}
+
+/// macOS: an application bundle (a folder named `.app` with its `Info.plist`).
+pub(crate) fn is_bundle(path: &Path) -> bool {
+    cfg!(target_os = "macos")
+        && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("app"))
+        && path.join("Contents").join("Info.plist").is_file()
+}
+
+/// Whether [`start`] can start `path`: a program file or an application bundle.
+pub(crate) fn can_start(path: &Path) -> bool {
+    is_bundle(path) || (path.is_file() && is_program(path))
 }
 
 impl SuiteAppLauncher for ProcessSuiteLauncher {
@@ -112,6 +125,24 @@ mod tests {
 
         std::fs::write(&file, b"not json").unwrap();
         assert_eq!(ProcessSuiteLauncher::load(&file), Err(ErrorCode::StorageCorrupted));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_application_bundle_is_a_program_and_a_plain_folder_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("VietWord.app");
+        std::fs::create_dir_all(bundle.join("Contents")).unwrap();
+        std::fs::write(bundle.join("Contents/Info.plist"), "<plist/>").unwrap();
+        let empty = dir.path().join("VietPdf.app");
+        std::fs::create_dir(&empty).unwrap();
+        let file = dir.path().join(SUITE_APPS_FILE);
+        let json = serde_json::json!({ "viet_word": bundle, "viet_pdf": empty, "viet_cell": dir.path() });
+        std::fs::write(&file, json.to_string()).unwrap();
+        let launcher = ProcessSuiteLauncher::load(&file).unwrap();
+        assert!(launcher.is_installed(SuiteApp::VietWord));
+        assert!(!launcher.is_installed(SuiteApp::VietPdf), "no Info.plist");
+        assert!(!launcher.is_installed(SuiteApp::VietCell), "a folder");
     }
 
     #[test]

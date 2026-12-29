@@ -15,7 +15,8 @@ cd "$(dirname "$0")/.."
 
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
 app=dist/VietMail.app
-zip="VietMail-v$version-macos-universal.zip"
+# The package name VietSoft uses for every app; this one also runs on Intel.
+zip="vietmail-$version-macos-arm64.zip"
 
 rm -rf "$app" "dist/$zip"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"

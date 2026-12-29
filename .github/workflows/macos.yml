@@ -38,7 +38,7 @@ jobs:
         run: bash scripts/package-macos.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: VietMail-macos-universal
+          name: VietMail-macos
           path: |
             dist/*.zip
             dist/SHA256SUMS-macos.txt

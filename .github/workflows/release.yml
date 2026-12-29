@@ -1,6 +1,7 @@
 # Builds the Windows and macOS packages and publishes them on the tag's GitHub release (a pre-release),
-# with SHA256SUMS.txt. To release: set the version in Cargo.toml and f-app.toml, add its section to
-# CHANGELOG.md (it becomes the release notes), then push the tag v<version>.
+# with SHA256SUMS.txt. The packages are named <app-id>-<version>-<platform>.zip, as for every VietSoft app.
+# To release: set the version in Cargo.toml and f-app.toml, add its section to CHANGELOG.md (it becomes
+# the release notes), then push the tag v<version>.
 # Run by hand (Actions > Release > Run workflow), it only builds the packages and publishes nothing.
 name: Release
 
@@ -51,7 +52,7 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           mkdir release
-          cp "$RUNNER_TEMP/package/dist/windows-x64.zip" "release/VietMail-v$VERSION-windows-x64.zip"
+          cp "$RUNNER_TEMP/package/dist/windows-x64.zip" "release/vietmail-$VERSION-windows-x64.zip"
       - uses: actions/upload-artifact@v4
         with:
           name: VietMail-windows-x64
@@ -78,8 +79,8 @@ jobs:
         run: |
           cd packages
           sha256sum --check SHA256SUMS-macos.txt
-          sha256sum "VietMail-v$VERSION-windows-x64.zip" "VietMail-v$VERSION-macos-universal.zip" | tee SHA256SUMS.txt
+          sha256sum "vietmail-$VERSION-windows-x64.zip" "vietmail-$VERSION-macos-arm64.zip" | tee SHA256SUMS.txt
           awk -v heading="## $VERSION " 'index($0, heading) == 1 { on = 1; next } on && /^## / { exit } on' ../CHANGELOG.md > notes.md
           gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease \
             --title "VietMail v$VERSION — Windows và macOS" --notes-file notes.md \
-            "VietMail-v$VERSION-windows-x64.zip" "VietMail-v$VERSION-macos-universal.zip" SHA256SUMS.txt
+            "vietmail-$VERSION-windows-x64.zip" "vietmail-$VERSION-macos-arm64.zip" SHA256SUMS.txt

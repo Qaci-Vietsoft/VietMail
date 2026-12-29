@@ -32,7 +32,7 @@ Dành cho người dùng VietMail 0.2.2 trên Windows và macOS. Phần sau mụ
 
 **Windows**
 
-1. Mở trang [Releases](https://github.com/Qaci-Vietsoft/VietMail/releases), tải `VietMail-v0.2.2-windows-x64.zip`.
+1. Mở trang [Releases](https://github.com/Qaci-Vietsoft/VietMail/releases), tải `vietmail-0.2.2-windows-x64.zip`.
 2. Giải nén vào một thư mục, ví dụ `C:\VietMail`.
 3. Bấm đúp `vietmail-desktop.exe`.
 
@@ -41,7 +41,7 @@ Không cần cài thêm gì. Máy không có GPU hoặc đang dùng Remote Deskt
 
 **macOS** (11 trở lên, Apple Silicon hoặc Intel)
 
-1. Mở trang [Releases](https://github.com/Qaci-Vietsoft/VietMail/releases), tải `VietMail-v0.2.2-macos-universal.zip`.
+1. Mở trang [Releases](https://github.com/Qaci-Vietsoft/VietMail/releases), tải `vietmail-0.2.2-macos-arm64.zip` (dùng cho cả Mac Intel).
 2. Giải nén, kéo **VietMail** vào thư mục **Applications**, rồi mở.
 3. Bản thử nghiệm chưa có chữ ký Apple Developer nên macOS chặn lần mở đầu. Vào **System Settings** ›
    **Privacy & Security**, bấm **Open Anyway** ở dòng VietMail, rồi mở lại.
@@ -341,7 +341,7 @@ cargo deny check            # cài: cargo install cargo-deny --locked
 ## Đóng gói bản macOS
 
 Workflow [`macos.yml`](.github/workflows/macos.yml) dựng, đóng gói và chạy thử trên máy Mac của GitHub mỗi khi
-`main` thay đổi; gói `VietMail-v<phiên bản>-macos-universal.zip` nằm trong mục Artifacts của lượt chạy. Tự đóng gói
+`main` thay đổi; gói `vietmail-<phiên bản>-macos-arm64.zip` nằm trong mục Artifacts của lượt chạy. Tự đóng gói
 trên máy Mac: xem đầu tệp [`scripts/package-macos.sh`](scripts/package-macos.sh). Gói chỉ ký ad hoc, chưa notarize.
 
 ## Phát hành

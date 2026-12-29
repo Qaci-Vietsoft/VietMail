@@ -17,8 +17,8 @@ Bản thử nghiệm cho Windows x64 và macOS 11 trở lên (Apple Silicon và 
 **Windows:** không có tính năng mới so với 0.2.1.
 
 **Cài đặt**
-- Windows: tải `VietMail-v0.2.2-windows-x64.zip`, giải nén toàn bộ rồi mở `vietmail-desktop.exe`. Nếu SmartScreen cảnh báo, chọn **Thông tin thêm** › **Vẫn chạy**.
-- macOS: tải `VietMail-v0.2.2-macos-universal.zip`, giải nén, kéo **VietMail** vào **Applications** rồi mở. macOS chặn lần mở đầu: vào **System Settings** › **Privacy & Security**, bấm **Open Anyway** ở dòng VietMail, rồi mở lại.
+- Windows: tải `vietmail-0.2.2-windows-x64.zip`, giải nén toàn bộ rồi mở `vietmail-desktop.exe`. Nếu SmartScreen cảnh báo, chọn **Thông tin thêm** › **Vẫn chạy**.
+- macOS: tải `vietmail-0.2.2-macos-arm64.zip` (dùng cho cả Mac Intel), giải nén, kéo **VietMail** vào **Applications** rồi mở. macOS chặn lần mở đầu: vào **System Settings** › **Privacy & Security**, bấm **Open Anyway** ở dòng VietMail, rồi mở lại.
 - Thêm Gmail bằng mật khẩu ứng dụng, hoặc chọn **Xem thử hộp thư mẫu**.
 
 **Cần tester thử trên máy Mac thật**

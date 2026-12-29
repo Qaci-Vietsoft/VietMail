@@ -12,7 +12,7 @@ use vietmail_engine::CalendarSync;
 pub const ICT_OFFSET_MINUTES: i64 = 7 * 60;
 
 /// The toast after "In ngay": Windows opened the print page; the user picks the printer there.
-pub const PRINT_HANDED_OVER: &str = "Đã mở hộp thoại In.";
+pub const PRINT_HANDED_OVER: &str = "Đang mở hộp thoại In trong trình duyệt.";
 
 /// The toast after answering a meeting invitation. The iMIP reply waits in Hộp thư đi until
 /// the outbox sends it, so it is "queued", never "sent", at this point.
@@ -21,7 +21,7 @@ pub fn rsvp_queued(calendar: &CalendarSync) -> (String, bool) {
     const QUEUED: &str = "Đã xếp hàng phản hồi, sẽ gửi khi có mạng";
     match calendar {
         CalendarSync::Synced => (format!("{QUEUED}; đã cập nhật VietCalendar."), false),
-        CalendarSync::Missing => (format!("{QUEUED}. Máy chưa có VietCalendar nên chưa thêm vào lịch."), false),
+        CalendarSync::Missing => (format!("{QUEUED}. Bấm \"Mở trong VietCalendar\" để thêm vào lịch."), false),
         CalendarSync::Failed { error } => {
             (format!("{QUEUED}, nhưng VietCalendar báo lỗi: {}", self::error(error)), true)
         }
@@ -465,6 +465,30 @@ pub fn block_reason(reason: &AttachmentBlockReason) -> String {
     }
 }
 
+/// "Mở trong VietCalendar" started the application without the event, which waits in `file`.
+/// An invitation to a `gmail` address also reaches VietCalendar through Google Calendar once it is
+/// connected there; importing the file as well would show the meeting twice.
+#[must_use]
+pub fn vietcalendar_import(file: &std::path::Path, gmail: bool) -> String {
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let folder = file.parent().and_then(std::path::Path::file_name).unwrap_or_default().to_string_lossy();
+    if gmail {
+        return format!(
+            "Đã mở VietCalendar. Nếu ở đó đã nối Google, cuộc họp tự hiện sau khi đồng bộ. Nếu chưa, vào Cài đặt › Nhập / xuất .ics và chọn \"{name}\" trong thư mục {folder}."
+        );
+    }
+    format!("Đã lưu \"{name}\" vào thư mục {folder}. Trong VietCalendar, chọn Cài đặt › Nhập / xuất .ics rồi chọn tệp này.")
+}
+
+/// Why "Mở trong VietCalendar" did not work.
+#[must_use]
+pub fn vietcalendar_failed(e: &ErrorCode) -> String {
+    match e {
+        ErrorCode::CapabilityMissing { .. } => "Máy chưa có VietCalendar. Cài từ V-Launcher rồi thử lại.".into(),
+        _ => "Không mở được VietCalendar.".into(),
+    }
+}
+
 /// A sender or link warning.
 #[must_use]
 pub fn phishing(w: &PhishingWarning) -> String {
@@ -477,6 +501,9 @@ pub fn phishing(w: &PhishingWarning) -> String {
         }
         PhishingWarning::DisplayNameAddressMismatch { shown, actual } => {
             format!("Tên hiển thị ghi \"{shown}\" nhưng địa chỉ gửi thật là \"{actual}\".")
+        }
+        PhishingWarning::KnownNameOtherAddress { name, known, actual } => {
+            format!("Có thể giả mạo \"{name}\": bạn biết tên này từ \"{known}\", còn thư này gửi từ \"{actual}\".")
         }
         PhishingWarning::LinkDomainMismatch { shown_domain, actual_domain } => {
             format!("Liên kết ghi \"{shown_domain}\" nhưng thực tế dẫn tới \"{actual_domain}\".")
@@ -895,6 +922,18 @@ pub mod compose {
     pub const SEND_ANYWAY: &str = "Vẫn gửi không có tệp";
     pub const BACK_TO_ATTACH: &str = "Quay lại đính kèm";
     pub const AS_LINKS: &str = "Gửi tệp lớn dạng liên kết";
+    pub const DRIVE_LINK: &str = "Gửi bằng liên kết Google Drive…";
+    pub const OPEN_DRIVE: &str = "Mở Google Drive";
+    pub const PASTE_LINK: &str = "2. Dán liên kết chia sẻ:";
+    pub const USE_LINK: &str = "Thay tệp bằng liên kết";
+    pub const BAD_FILE_LINK: &str = "Liên kết phải bắt đầu bằng https://";
+    pub const REMOVE_LINK: &str = "Bỏ liên kết này";
+
+    /// The first step of sending a file too large as a link.
+    #[must_use]
+    pub fn upload_step(filename: &str) -> String {
+        format!("1. Tải \"{filename}\" lên Drive, chia sẻ cho \"Bất kỳ ai có đường liên kết\".")
+    }
     pub const DISMISS: &str = "Ẩn";
     pub const TEMPLATE_USED: &str = "Đã dùng mẫu thư.";
 
@@ -910,15 +949,15 @@ pub mod compose {
         format!("Địa chỉ \"{addr}\" chưa đúng: sửa hoặc xóa thẻ màu đỏ.")
     }
 
-    /// Gửi refused: the message is over 25 MB once encoded. Says how large, what to leave out
+    /// Gửi refused: the message is over the server's limit once encoded. Says how large, what to leave out
     /// and, when the account can upload (`links`), that large files may go as links.
     #[must_use]
     pub fn too_large(over: &crate::compose::Oversize, links: bool) -> String {
-        use crate::compose::{ATTACHMENT_LIMIT, size_label};
+        use crate::compose::size_label;
         let mut text = format!(
             "{TOO_LARGE} khoảng {} khi gửi, tối đa {} MB.",
             size_label(over.encoded),
-            ATTACHMENT_LIMIT / (1024 * 1024)
+            over.limit / (1024 * 1024)
         );
         if over.leave_out.is_empty() {
             text.push_str(" Rút ngắn nội dung thư rồi gửi lại.");
@@ -1394,11 +1433,23 @@ mod tests {
             assert!(text.starts_with("Đã xếp hàng phản hồi"), "{text}");
             assert!(!text.contains("Đã gửi"), "{text}");
         }
-        assert!(rsvp_queued(&CalendarSync::Missing).0.contains("chưa có VietCalendar"));
+        assert!(rsvp_queued(&CalendarSync::Missing).0.contains("Mở trong VietCalendar"));
         assert!(
             rsvp_queued(&CalendarSync::Failed { error: ErrorCode::NetworkUnavailable }).1,
             "a calendar failure is an error toast"
         );
+    }
+
+    #[test]
+    fn a_gmail_invitation_need_not_be_imported_when_google_is_connected() {
+        let file = std::path::Path::new("Downloads").join("Lời mời - Họp.ics");
+        let gmail = vietcalendar_import(&file, true);
+        assert!(gmail.contains("Nếu ở đó đã nối Google, cuộc họp tự hiện"), "{gmail}");
+        let other = vietcalendar_import(&file, false);
+        assert!(!other.contains("Google"), "{other}");
+        for text in [gmail, other] {
+            assert!(text.contains("\"Lời mời - Họp.ics\"") && text.contains("thư mục Downloads"), "{text}");
+        }
     }
 
     #[test]

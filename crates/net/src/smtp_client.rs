@@ -17,6 +17,10 @@ use crate::stream::{Conn, Endpoint, Security};
 const P: Protocol = Protocol::Smtp;
 /// Name announced in `EHLO` (no host name leaks the user's machine).
 const CLIENT_NAME: &str = "vietmail.localhost";
+/// How long the server may take to answer once it has the whole message (it scans and stores it
+/// first). RFC 5321 §4.5.3.2.6 asks for 10 minutes; giving up early leaves the user not knowing
+/// whether the message was sent.
+const ACCEPT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// A connected submission session.
 #[derive(Debug)]
@@ -78,12 +82,20 @@ impl SmtpClient {
     }
 
     async fn read_reply(&mut self) -> Result<Reply, ErrorCode> {
+        self.read_reply_within(None).await
+    }
+
+    /// The next reply; `wait`: how long each read may take (`None`: the connection's timeout).
+    async fn read_reply_within(&mut self, wait: Option<Duration>) -> Result<Reply, ErrorCode> {
         loop {
             if let Some(r) = self.reader.next_reply()? {
                 return Ok(r);
             }
             let mut buf = [0_u8; 8192];
-            let n = self.conn.recv(&mut buf).await?;
+            let n = match wait {
+                Some(wait) => self.conn.recv_within(&mut buf, wait).await?.ok_or(ErrorCode::NetworkUnavailable)?,
+                None => self.conn.recv(&mut buf).await?,
+            };
             self.reader.push(buf.get(..n).unwrap_or_default());
         }
     }
@@ -142,7 +154,8 @@ impl SmtpClient {
         let (mut machine, first) = Submission::start(from, recipients, raw, &self.caps, hold).map_err(before)?;
         self.conn.send(&first).await.map_err(before)?;
         loop {
-            let reply = match self.read_reply().await {
+            let has_message = machine.phase_if_disconnected() == SubmitPhase::AfterTransmissionStarted;
+            let reply = match self.read_reply_within(has_message.then_some(ACCEPT_TIMEOUT)).await {
                 Ok(r) => r,
                 Err(code) => return Err(SubmitError { code, phase: machine.phase_if_disconnected() }),
             };

@@ -21,6 +21,7 @@
 pub mod ai_cli;
 mod calendar_bridge;
 pub mod feco;
+mod launcher_apps;
 mod oauth;
 mod servers;
 mod spell_checker;
@@ -198,7 +199,7 @@ impl Host {
         let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
         // One-click unsubscribe (RFC 8058) is an HTTPS POST through the same TLS trust.
         let unsubscribe = Arc::new(HttpClient::new(&trust, NETWORK_TIMEOUT)?);
-        let suite_launcher = Arc::new(ProcessSuiteLauncher::load(&data_dir.join(SUITE_APPS_FILE))?);
+        let suite_launcher = Arc::new(ProcessSuiteLauncher::for_data_dir(&data_dir)?);
         let calendar = calendar_bridge::CalendarIntegration::load(&data_dir, &trust)?;
         let calendar_bridge = calendar.clone().map(|bridge| bridge as Arc<dyn vietmail_ports::CalendarBridge>);
         // `vs-proof-vi` when configured, else the platform's checker (Windows: vi-VN dictionary).
@@ -346,14 +347,32 @@ impl Host {
     }
 
     /// Opens the linked event or the VietCalendar application when an event ID is unavailable.
+    /// `Some`: only the installed application was started, which knows nothing of the event (no
+    /// bridge is configured, or its link did not open); the event is in this `.ics` file, in the
+    /// user's downloads, for VietCalendar to import.
     ///
     /// # Errors
-    /// The bridge is unconfigured, stored links cannot be read, or the application could not be launched.
-    pub fn open_in_vietcalendar(&self, account: AccountId, event: &vietmail_core_types::CalendarEvent) -> Result<(), ErrorCode> {
-        let calendar = self.calendar.as_ref().ok_or(ErrorCode::CapabilityMissing {
-            capability: vietmail_core_types::RequiredCapability::CalendarBridge,
-        })?;
-        calendar.open(account, event)
+    /// Without an installed VietCalendar: the bridge is unconfigured, stored links cannot be
+    /// read, or the application could not be launched.
+    pub fn open_in_vietcalendar(&self, account: AccountId, event: &vietmail_core_types::CalendarEvent) -> Result<Option<PathBuf>, ErrorCode> {
+        let linked = match &self.calendar {
+            Some(calendar) => calendar.open(account, event),
+            None => Err(ErrorCode::CapabilityMissing {
+                capability: vietmail_core_types::RequiredCapability::CalendarBridge,
+            }),
+        };
+        let Err(error) = linked else { return Ok(None) };
+        let launcher = launcher_apps::LauncherApps::for_data_dir(&self.data_dir);
+        let programs = std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("Programs"));
+        let program =
+            launcher_apps::LauncherApps::vietcalendar(launcher.as_ref(), programs.as_deref()).ok_or(error)?;
+        #[cfg(windows)]
+        let downloads = vietmail_platform_win::folders::downloads();
+        #[cfg(not(windows))]
+        let downloads = std::env::home_dir().map(|home| home.join("Downloads")).filter(|dir| dir.is_dir());
+        let file = calendar_bridge::save_event(&downloads.unwrap_or_else(|| self.data_dir.clone()), event)?;
+        launcher_apps::start(launcher.as_ref(), &program, None).map_err(|_| calendar_bridge::launch_failed())?;
+        Ok(Some(file))
     }
 
     /// Accounts left unconnected at start-up.

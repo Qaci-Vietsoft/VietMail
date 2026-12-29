@@ -29,7 +29,7 @@
 - **AND** client SHALL phát sinh cảnh báo `AuthWarning::DmarcFail`
 
 ### Requirement: External Sender Warning and Phishing Link, Display Name, and Homograph Detection
-`[MVP]` Client SHALL phân tích người gửi và liên kết để trả về cảnh báo có cấu trúc khi phát hiện: tên miền ngoài tổ chức (`ExternalSender`), tên miền giả mạo theo Unicode TR39/Punycode so với tổ chức hoặc liên hệ đã biết (`HomographDomain`), tên hiển thị chứa địa chỉ khác địa chỉ thực (`DisplayNameAddressMismatch`), hoặc liên kết lệch tên miền giữa văn bản hiển thị và `href` (`LinkDomainMismatch`).
+`[MVP]` Client SHALL phân tích người gửi và liên kết để trả về cảnh báo có cấu trúc khi phát hiện: tên miền ngoài tổ chức (`ExternalSender`), tên miền giả mạo theo Unicode TR39/Punycode so với tổ chức hoặc liên hệ đã biết (`HomographDomain`), tên hiển thị chứa địa chỉ khác địa chỉ thực (`DisplayNameAddressMismatch`), tên hiển thị của người đã biết nhưng gửi từ địa chỉ khác (`KnownNameOtherAddress`), hoặc liên kết lệch tên miền giữa văn bản hiển thị và `href` (`LinkDomainMismatch`).
 
 #### Scenario: Cảnh báo người gửi bên ngoài tổ chức
 - **GIVEN** tài khoản `an@company.edu.vn` có tên miền tổ chức `company.edu.vn` và nhận một email từ `partner@gmail.com`

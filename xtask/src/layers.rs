@@ -23,7 +23,10 @@ pub const TABLE: &[(&str, Class)] = &[
     ("vietmail-ports", Class::Layer(0)),
     ("vietmail-link", Class::Layer(0)),
     ("vietmail-confusables", Class::Layer(0)),
+    ("mailcraft-names", Class::Layer(0)),
+    ("mailcraft-link", Class::Layer(0)),
     ("vietmail-model", Class::Layer(1)),
+    ("mailcraft-html", Class::Layer(1)),
     ("vietmail-html-blocks", Class::Layer(1)),
     ("vietmail-search-index", Class::Layer(1)),
     ("vietmail-attachment-text", Class::Layer(1)),
@@ -48,6 +51,7 @@ pub const TABLE: &[(&str, Class)] = &[
 pub const SAME_LAYER_EDGES: &[(&str, &str)] = &[
     ("vietmail-ports", "vietmail-core-types"),
     ("vietmail-link", "vietmail-core-types"),
+    ("mailcraft-link", "mailcraft-names"),
     ("vietmail-confusables", "vietmail-core-types"),
     ("vietmail-smime", "vietmail-mime-codec"),
     ("vietmail-openpgp", "vietmail-mime-codec"),

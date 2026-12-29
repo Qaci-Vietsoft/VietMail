@@ -215,7 +215,7 @@ impl Core {
         // Stored in ASCII form, each once.
         let organization_domains = OrganizationDomains::new(&policy.organization_domains).as_slice().to_vec();
         let authserv_id = policy.authserv_id.map(|a| a.trim().to_ascii_lowercase()).filter(|a| !a.is_empty());
-        let stored = SecurityPolicy { organization_domains, authserv_id };
+        let stored = SecurityPolicy { organization_domains, authserv_id, remote_images: policy.remote_images };
         self.commit(account, vec![put_setting(SECURITY_POLICY.into(), &stored, Vec::new())?])?;
         Ok(CommandResult::Done)
     }
@@ -224,6 +224,26 @@ impl Core {
     pub(crate) fn is_junk(&self, account: AccountId, record: &MessageRecord) -> Result<bool, ErrorCode> {
         let in_junk = self.mailbox_by_role(account, MailboxRole::Junk).is_ok_and(|j| record.mailboxes.contains(&j.id));
         Ok(in_junk || record.keywords.contains(&keyword(Keyword::JUNK)?))
+    }
+
+    /// The people the user wrote to (`Sent`) and the senders of `Inbox`, except `own`.
+    fn learn_correspondents(
+        &self,
+        account: AccountId,
+        own: &EmailAddress,
+        known: &mut KnownCorrespondents,
+    ) -> Result<(), ErrorCode> {
+        if let Ok(sent) = self.mailbox_by_role(account, MailboxRole::Sent) {
+            for m in self.messages_in(account, sent.id)? {
+                m.to.iter().chain(&m.cc).filter(|a| !a.same_mailbox(own)).for_each(|a| known.add_correspondent(a));
+            }
+        }
+        if let Ok(inbox) = self.mailbox_by_role(account, MailboxRole::Inbox) {
+            for m in self.messages_in(account, inbox.id)? {
+                m.from.iter().for_each(|a| known.add_sender(a));
+            }
+        }
+        Ok(())
     }
 
     /// Sender, link and authentication warnings, and the unsubscribe option, of a message.
@@ -240,6 +260,10 @@ impl Core {
         let mut known = KnownCorrespondents::new();
         for d in org.as_slice() {
             known.add_domain(d);
+        }
+        let own = self.record(account)?.address;
+        if record.from.first().is_some_and(|from| !from.same_mailbox(&own)) {
+            self.learn_correspondents(account, &own, &mut known)?;
         }
         let mut warnings = record.from.first().map(|from| analyze_message(from, blocks, &org, &known)).unwrap_or_default();
         let auth_warnings = match &policy.authserv_id {

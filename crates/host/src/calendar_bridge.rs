@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use url::Url;
 use vietmail_core_types::{
-    AccountId, CalendarEvent, ErrorCode, PlatformService, Protocol, RequiredCapability, RsvpResponse,
+    AccountId, CalendarEvent, ErrorCode, PlatformService, Protocol, RequiredCapability, RsvpResponse, SafeFileName,
 };
 use vietmail_net::http::{Auth, HttpClient, HttpResponse};
 use vietmail_net::tls::TrustAnchors;
@@ -427,7 +427,7 @@ fn successful(response: HttpResponse) -> Result<Vec<u8>, ErrorCode> {
     }
 }
 
-fn launch_failed() -> ErrorCode {
+pub(crate) fn launch_failed() -> ErrorCode {
     ErrorCode::PlatformFailure { service: PlatformService::Browser }
 }
 
@@ -454,6 +454,34 @@ impl CalendarBridge for CalendarIntegration {
             }
         }
     }
+}
+
+/// Writes `event` as an `.ics` file in `dir`, beside any file already of that name. The same
+/// event saved again gives the file already there.
+pub(crate) fn save_event(dir: &Path, event: &CalendarEvent) -> Result<PathBuf, ErrorCode> {
+    let ics = vietmail_model::ical::calendar_handoff(event, false, SystemClock::new().now_utc())?;
+    // Only the time it was written differs between two copies.
+    let same = |old: &[u8]| {
+        let lines = |text: &str| text.lines().filter(|l| !l.starts_with("DTSTAMP:")).map(str::to_owned).collect::<Vec<_>>();
+        std::str::from_utf8(old).is_ok_and(|old| lines(old) == lines(&ics))
+    };
+    let title = event.summary.replace(['/', '\\'], "-");
+    let title: String = title.chars().take(80).collect();
+    let name = SafeFileName::sanitize(&format!("Lời mời - {}", if title.trim().is_empty() { "VietMail" } else { title.trim() }));
+    for copy in 1..100 {
+        let suffix = if copy == 1 { String::new() } else { format!(" ({copy})") };
+        let path = dir.join(format!("{}{suffix}.ics", name.as_str()));
+        match write_synced(&path, ics.as_bytes()) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                if read_optional(&path)?.is_some_and(|old| same(&old)) {
+                    return Ok(path);
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(std::io::Error::from(ErrorKind::AlreadyExists).into())
 }
 
 fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, ErrorCode> {
@@ -565,6 +593,28 @@ mod tests {
         assert!(FileCalendarBridge::load(&config).unwrap().is_none());
         fs::write(&config, r#"{"drop_dir":"relative"}"#).unwrap();
         assert!(matches!(FileCalendarBridge::load(&config), Err(ErrorCode::StorageCorrupted)));
+    }
+
+    #[test]
+    fn an_event_for_import_is_saved_once_under_a_safe_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut event = parse_calendar(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\nDTSTART:20261210T140000Z\r\nDTEND:20261210T150000Z\r\n\
+             SUMMARY:Họp dự án A/B: tuần 2?\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+                .as_bytes(),
+        )
+        .unwrap()
+        .events
+        .remove(0);
+        let first = save_event(dir.path(), &event).unwrap();
+        assert_eq!(first, dir.path().join("Lời mời - Họp dự án A-B_ tuần 2_.ics"));
+        assert_eq!(parse_calendar(&fs::read(&first).unwrap()).unwrap().events, [event.clone()]);
+        assert_eq!(save_event(dir.path(), &event).unwrap(), first, "no second copy");
+        // Another meeting of the same name does not replace the first.
+        event.uid = "u2".into();
+        let second = save_event(dir.path(), &event).unwrap();
+        assert_eq!(second, dir.path().join("Lời mời - Họp dự án A-B_ tuần 2_ (2).ics"));
+        assert_eq!(parse_calendar(&fs::read(&first).unwrap()).unwrap().events[0].uid, "u1");
     }
 
     #[test]

@@ -40,6 +40,16 @@ pub enum PhishingWarning {
         /// The address the message really comes from.
         actual: String,
     },
+    /// The display name is one the user knows from another address (a person written to, or a
+    /// company whose mail now seems to come from a public mailbox).
+    KnownNameOtherAddress {
+        /// The display name, as written.
+        name: String,
+        /// The address that name is known from.
+        known: String,
+        /// The address the message really comes from.
+        actual: String,
+    },
     /// A link's visible text names one domain while its `href` goes to another.
     LinkDomainMismatch {
         /// The domain the reader sees.

@@ -168,12 +168,20 @@ pub enum Tag {
     Files(MessageId),
     /// An answered invitation (re-read afterwards).
     Answered(MessageId),
-    OpenVietCalendar,
+    /// VietCalendar was asked for from a message; `gmail`: of a Gmail account.
+    OpenVietCalendar { gmail: bool },
     /// Answers for the settings window.
     Settings,
-    /// A settings change: the note to show when it worked.
+    /// A settings change: the note to show when it worked, and whether open messages are shown
+    /// by it (the security policy).
     SettingsSaved {
         note: String,
+        reread_open: bool,
+    },
+    /// "Luôn hiện" / "Không bao giờ hiện ảnh từ người gửi này" saved: it holds for every message
+    /// of the sender.
+    SenderImagesSaved {
+        toast: String,
     },
     /// "Ngắt kết nối hoặc gỡ tài khoản" of `account` (`address`) done; `purge`: its data on this
     /// machine deleted too. Carried here, not read back from the window, which may have moved on.
@@ -1266,6 +1274,16 @@ impl DesktopApp {
         self.bridge.run(tag, |host| async move { host.engine().execute(c).await.map(Done::Command) });
     }
 
+    /// Reads the open messages again after a setting they are shown by changed; until the answers
+    /// come they stay as they are. What was kept of other messages is dropped.
+    fn reread_open(&mut self) {
+        self.views.retain(|id, _| self.open.contains(id));
+        let Some(account) = self.account else { return };
+        for id in &self.open {
+            self.command(Tag::Read(*id), Command::ReadMessage { account, message: *id });
+        }
+    }
+
     fn changed(&self, toast: &str, reread: Option<MessageId>, c: Command) {
         self.command(Tag::Changed { toast: toast.to_owned(), reread }, c);
     }
@@ -2109,6 +2127,9 @@ impl DesktopApp {
             (Tag::ImmersiveReader(account, message), Done::Query(QueryResult::ImmersiveReader { document })) => {
                 self.open_immersive_reader(account, message, document);
             }
+            (Tag::OpenVietCalendar { gmail }, Done::VietCalendar { to_import: Some(file) }) => {
+                self.toast(texts::vietcalendar_import(&file, gmail), false);
+            }
             (Tag::ReadAloud, Done::Query(QueryResult::ReadAloudStatus { status })) => self.update_read_aloud(status),
             (Tag::DictationStarted(draft), Done::Command(CommandResult::Done)) => self.dictation_ready(draft, false),
             (Tag::DictationPaused(draft), Done::Command(CommandResult::Done)) => self.dictation_ready(draft, true),
@@ -2375,7 +2396,12 @@ impl DesktopApp {
                     st.set_policy(&policy);
                 }
             }
-            (Tag::SettingsSaved { note }, done) => {
+            (Tag::SenderImagesSaved { toast }, _) => {
+                self.toast(toast, false);
+                self.reread_open();
+                self.dirty = true;
+            }
+            (Tag::SettingsSaved { note, reread_open }, done) => {
                 let note = match done {
                     Done::Command(CommandResult::RulesSaved { on_server }) => {
                         if on_server {
@@ -2403,6 +2429,9 @@ impl DesktopApp {
                 if let Some(st) = &mut self.settings {
                     st.busy = false;
                     st.note = Some((note, false));
+                }
+                if reread_open {
+                    self.reread_open();
                 }
                 self.dirty = true;
             }
@@ -2445,8 +2474,11 @@ impl DesktopApp {
             (Tag::QuickSteps(account), Done::Query(QueryResult::QuickSteps { steps }))
                 if Some(account) == self.account =>
             {
+                // Every reload (each sync) asks again: once the settings window has its copy, that
+                // copy is the user's, with edits not saved yet.
                 if let Some(st) = &mut self.settings
                     && st.account == account
+                    && st.quick_steps.is_none()
                 {
                     st.set_quick_steps(&steps);
                 }
@@ -2712,8 +2744,7 @@ impl DesktopApp {
                 self.request_ai_settings(account);
             }
             Tag::AiRun { request } => self.ai_answered(request, Err(e)),
-            Tag::OpenVietCalendar => self
-                .toast("Không mở được VietCalendar.", true),
+            Tag::OpenVietCalendar { .. } => self.toast(texts::vietcalendar_failed(e), true),
             Tag::ReadAloud => self.read_aloud_error(e),
             Tag::DictationPaused(draft) | Tag::DictationPoll(draft) => {
                 if self.speech.dictation.as_ref().is_some_and(|s| s.draft == draft) {
@@ -3317,10 +3348,10 @@ impl DesktopApp {
             ReadIntent::Unsubscribe => {
                 self.changed("Đã gửi yêu cầu hủy đăng ký.", None, Command::Unsubscribe { account, message })
             }
-            ReadIntent::OpenLink { href } => {
+            ReadIntent::OpenLink { href, names } => {
                 let view = self.views.get(&message).and_then(|v| v.as_ref().ok());
                 let in_junk = summary.as_ref().is_some_and(|s| s.junk) || self.in_junk(message);
-                match reading::link_risk(&href, view, in_junk) {
+                match reading::link_risk(&href, names, view, in_junk) {
                     Some(risk) => self.pending_link = Some((href, risk)),
                     None => {
                         if let Err(e) = open_url(&href) {
@@ -3340,9 +3371,11 @@ impl DesktopApp {
                     .and_then(|view| view.invitation.as_ref())
                     .map(|invitation| invitation.event.clone())
                 {
-                    self.bridge.run(Tag::OpenVietCalendar, move |host| async move {
-                        host.open_in_vietcalendar(account, &event)?;
-                        Ok(Done::Command(CommandResult::Done))
+                    let gmail = self.accounts.iter().any(|a| {
+                        a.record.id == account && a.record.provider == vietmail_core_types::ProviderKind::Gmail
+                    });
+                    self.bridge.run(Tag::OpenVietCalendar { gmail }, move |host| async move {
+                        Ok(Done::VietCalendar { to_import: host.open_in_vietcalendar(account, &event)? })
                     });
                 }
             }
@@ -3444,6 +3477,26 @@ impl DesktopApp {
                 }
             }
             ReadIntent::Snooze { choice } => self.snooze_messages(account, vec![message], choice),
+            ReadIntent::SenderImages { allow } => {
+                if let Some(sender) = self.records.get(&message).and_then(|r| r.from.first()).map(|f| f.addr.clone()) {
+                    let vouched = self
+                        .views
+                        .get(&message)
+                        .and_then(|v| v.as_ref().ok())
+                        .is_some_and(|v| v.remote_images.sender_vouched);
+                    let toast = match (allow, vouched) {
+                        (false, _) => "Sẽ không bao giờ hiện ảnh từ người gửi này.",
+                        (true, true) => "Sẽ luôn hiện ảnh từ người gửi này.",
+                        (true, false) => {
+                            "Đã ghi nhớ. Ảnh chỉ tự hiện khi máy chủ thư xác thực được người gửi này (DKIM/DMARC)."
+                        }
+                    };
+                    self.command(
+                        Tag::SenderImagesSaved { toast: toast.to_owned() },
+                        Command::AllowRemoteImages { account, sender, allow },
+                    );
+                }
+            }
         }
     }
 
@@ -3646,11 +3699,9 @@ impl DesktopApp {
             c.assist.offer(ready, &mut c.text);
         }
         // "Gửi sau" says whether the server holds the message or VietMail must stay open.
-        c.server_schedule = self
-            .accounts
-            .iter()
-            .find(|a| a.record.id == c.account)
-            .and_then(|a| a.record.capabilities.delayed_send.as_ref().map(|d| d.max_seconds));
+        let caps = self.accounts.iter().find(|a| a.record.id == c.account).map(|a| &a.record.capabilities);
+        c.server_schedule = caps.and_then(|caps| caps.delayed_send.as_ref().map(|d| d.max_seconds));
+        c.size_limit = caps.and_then(|caps| caps.max_message_size).unwrap_or(crate::compose::ATTACHMENT_LIMIT);
         if c.pending() || c.queued_intent.is_some() {
             return;
         }
@@ -3856,7 +3907,7 @@ impl DesktopApp {
         }
         let Some(st) = &mut self.settings else { return };
         let account = st.account;
-        let saved = |note: &str| Tag::SettingsSaved { note: note.to_owned() };
+        let saved = |note: &str| Tag::SettingsSaved { note: note.to_owned(), reread_open: false };
         st.busy = true;
         match intent {
             SettingsIntent::SaveRules(rules) => self.command(saved(""), Command::SaveRules { account, rules }),
@@ -3875,7 +3926,8 @@ impl DesktopApp {
                 self.command(saved(""), Command::SetSignatures { account, signatures })
             }
             SettingsIntent::SavePolicy(policy) => {
-                self.command(saved("Đã lưu chính sách bảo mật."), Command::SetSecurityPolicy { account, policy });
+                let tag = Tag::SettingsSaved { note: "Đã lưu chính sách bảo mật.".to_owned(), reread_open: true };
+                self.command(tag, Command::SetSecurityPolicy { account, policy });
             }
             SettingsIntent::ImportPkcs12 { password } => {
                 let picked = rfd::FileDialog::new()
@@ -5541,9 +5593,9 @@ impl DesktopApp {
             {
                 back = true;
             }
-            let readable = self.views.get(&head.id).is_some_and(Result::is_ok);
+            let view = self.views.get(&head.id).and_then(|v| v.as_ref().ok());
             let context = self.read_context(&latest, &folders);
-            if let Some(i) = reading::action_bar(ui, &head, readable, &context) {
+            if let Some(i) = reading::action_bar(ui, &head, view, &context) {
                 intent = Some(i);
             }
         });
@@ -6366,6 +6418,15 @@ impl DesktopApp {
 impl eframe::App for DesktopApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.draw(ui);
+        self.open_clicked_links(&ctx);
+    }
+}
+
+impl DesktopApp {
+    /// Draws the window's content: the first-run screen or the mailbox, and the windows over it.
+    fn draw(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         self.handle(&ctx);
         if let Some(command) = self.desktop_close(ctx.input(|i| i.viewport().close_requested())) {
             ctx.send_viewport_cmd(command);
@@ -6413,9 +6474,27 @@ impl eframe::App for DesktopApp {
         }
         self.windows(&ctx);
     }
-}
 
-impl DesktopApp {
+    /// Opens the links clicked in this frame (`Ui::hyperlink_to`) in the system browser. eframe
+    /// would only do so with its `links` feature, which is off here: without this they do nothing.
+    fn open_clicked_links(&mut self, ctx: &egui::Context) {
+        let mut urls = Vec::new();
+        ctx.output_mut(|o| {
+            o.commands.retain(|command| match command {
+                egui::OutputCommand::OpenUrl(open) => {
+                    urls.push(open.url.clone());
+                    false
+                }
+                _ => true,
+            });
+        });
+        for url in urls {
+            if let Err(e) = open_url(&url) {
+                self.toast(texts::error(&e), true);
+            }
+        }
+    }
+
     /// The header, the sidebar (docked or slide-over drawer), the conversation list and the
     /// reading pane.
     fn mailbox_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -7305,6 +7384,52 @@ mod tests {
         }
     }
 
+    /// Every message of an open conversation follows a new "Ảnh từ xa" choice, for all mail or
+    /// for its sender, at once; what was kept of messages not open is read again when opened.
+    #[test]
+    fn open_messages_follow_a_changed_remote_image_choice() {
+        use vietmail_engine::RemoteImagesStatus::{Ask, SenderBlocked, Shown};
+        use vietmail_engine::{RemoteImagesMode, SecurityPolicy};
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        let account = rig.account;
+        rig.until(|app| app.mailbox.is_some());
+        let mailbox = rig.app.mailbox.unwrap();
+        let page = Page { offset: 0, limit: 50 };
+        let QueryResult::Messages { messages } =
+            rig.runtime.block_on(rig.host.engine().query(Query::Messages { account, mailbox, page })).unwrap()
+        else {
+            panic!()
+        };
+        for m in &messages {
+            rig.app.records.insert(m.id, m.clone());
+        }
+        let ids: Vec<MessageId> = messages
+            .iter()
+            .filter(|m| m.from.first().is_some_and(|f| f.addr == "binh.tran@vietsoft.vn"))
+            .map(|m| m.id)
+            .collect();
+        assert!(ids.len() >= 2, "the sample has several messages of one sender");
+        let status = |app: &DesktopApp, id: &MessageId| {
+            app.views.get(id).and_then(|v| v.as_ref().ok()).map(|v| v.remote_images.status)
+        };
+        rig.app.read(account, ids.clone());
+        rig.until(|app| ids.iter().all(|id| status(app, id).is_some()));
+        let elsewhere = MessageId::new();
+        rig.app.views.insert(elsewhere, Err(String::new()));
+
+        // Each is a change from the one before (asking is the default): saves are not to overlap.
+        for (remote_images, expected) in [(RemoteImagesMode::Always, Shown), (RemoteImagesMode::Ask, Ask)] {
+            rig.app.settings = Some(Settings::new(account, "an.nguyen@vietsoft.vn".into()));
+            rig.app.on_settings_intent(SettingsIntent::SavePolicy(SecurityPolicy { remote_images, ..Default::default() }));
+            rig.until(|app| ids.iter().all(|id| status(app, id) == Some(expected)));
+        }
+        assert!(!rig.app.views.contains_key(&elsewhere));
+
+        rig.app.on_read_intent(ids[0], ReadIntent::SenderImages { allow: false });
+        rig.until(|app| ids.iter().all(|id| status(app, id) == Some(SenderBlocked)));
+    }
+
     /// Engine jobs run side by side, so the answer to a search asked before a flag changed can
     /// arrive after the newer one: it must not bring the old flag back, in the hit row or in
     /// the reader.
@@ -7680,6 +7805,61 @@ mod tests {
             panic!()
         };
         accounts
+    }
+
+    /// Every sync asks for the quick actions again: the answer must not replace what is being
+    /// edited in Cài đặt.
+    #[test]
+    fn a_sync_keeps_the_quick_action_being_edited() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        rig.app.open_settings();
+        let account = rig.account;
+        let answer = |rig: &mut Rig| {
+            rig.app.on_done(Tag::QuickSteps(account), Done::Query(QueryResult::QuickSteps { steps: Vec::new() }));
+        };
+        answer(&mut rig);
+        let edited = vietmail_model::QuickStep {
+            name: "Thao tác 1".into(),
+            actions: vec![vietmail_model::QuickAction::MarkRead],
+        };
+        let st = rig.app.settings.as_mut().unwrap();
+        assert_eq!(st.quick_steps, Some(Vec::new()), "the saved ones fill the window once");
+        st.quick_steps.as_mut().unwrap().push(edited.clone());
+        answer(&mut rig);
+        assert_eq!(rig.app.settings.as_ref().unwrap().quick_steps, Some(vec![edited]));
+    }
+
+    /// egui only asks for a clicked link to be opened: the app takes the request and answers
+    /// for it (here an address that is refused, so that no browser opens).
+    #[test]
+    fn a_clicked_link_is_opened_by_the_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::open(dir.path());
+        rig.app.toasts.clear();
+        let mut link = egui::Rect::NOTHING;
+        let mut frame = |rig: &mut Rig, events: Vec<egui::Event>| {
+            let mut out = rig.ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                link = ui.hyperlink_to("Mở cài đặt Gmail", "file:///khong-mo").rect;
+                rig.app.open_clicked_links(ui.ctx());
+            });
+            out.textures_delta.clear();
+            assert!(!out.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::OpenUrl(_))));
+            link.center()
+        };
+        let _ = frame(&mut rig, Vec::new());
+        let at = frame(&mut rig, Vec::new());
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = frame(&mut rig, vec![egui::Event::PointerMoved(at)]);
+        let _ = frame(&mut rig, vec![button(true)]);
+        assert!(rig.app.toasts.is_empty(), "nothing clicked yet");
+        let _ = frame(&mut rig, vec![button(false)]);
+        assert!(matches!(rig.app.toasts.as_slice(), [t] if t.error), "the click reached the app");
     }
 
     /// Ngắt kết nối through the confirmation: nothing happens before "Xác nhận"; then the

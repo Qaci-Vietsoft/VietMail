@@ -1,10 +1,9 @@
 //! The VietSoft integrations configured beside the store, as Cài đặt › Tích hợp shows them:
 //! VietCalendar (`calendar-bridge.json`), the `vs-proof-vi` spell checker (`spell-checker.json`)
-//! and the VietSoft Suite applications (`suite-apps.json`).
+//! and the VietSoft Suite applications (installed by V-Launcher, or named in `suite-apps.json`).
 //!
-//! Read-only: the VietSoft installers write these files and the host reads them when VietMail
-//! opens, so a change takes effect at the next start. Detection only reads files: it never starts
-//! a program.
+//! Read-only: the host reads the files when VietMail opens, so a change to them takes effect at
+//! the next start. Detection only reads files: it never starts a program.
 
 use std::path::{Path, PathBuf};
 
@@ -101,6 +100,9 @@ impl Integration {
     #[must_use]
     pub fn summary(&self) -> String {
         match &self.state {
+            IntegrationState::NotConfigured if self.kind == IntegrationKind::Suite => {
+                "Chưa thấy ứng dụng nào: cài từ V-Launcher.".to_owned()
+            }
             IntegrationState::NotConfigured => {
                 format!("Chưa có tệp {}: bộ cài VietSoft tạo tệp này khi cài ứng dụng.", self.kind.file())
             }
@@ -120,13 +122,13 @@ pub fn detect(data_dir: &Path) -> Vec<Integration> {
         .into_iter()
         .map(|kind| {
             let path = data_dir.join(kind.file());
-            let state = state_of(kind, &path);
+            let state = state_of(kind, data_dir, &path);
             Integration { kind, path, state }
         })
         .collect()
 }
 
-fn state_of(kind: IntegrationKind, path: &Path) -> IntegrationState {
+fn state_of(kind: IntegrationKind, data_dir: &Path, path: &Path) -> IntegrationState {
     match kind {
         IntegrationKind::Calendar => match CalendarBridgeConfig::load(path) {
             Ok(None) => IntegrationState::NotConfigured,
@@ -164,16 +166,16 @@ fn state_of(kind: IntegrationKind, path: &Path) -> IntegrationState {
             Err(_) => IntegrationState::Invalid,
         },
         IntegrationKind::Suite => {
-            if !path.is_file() {
-                return IntegrationState::NotConfigured;
-            }
-            match ProcessSuiteLauncher::load(path) {
+            match ProcessSuiteLauncher::for_data_dir(data_dir) {
                 Ok(launcher) => {
                     let installed: Vec<_> = SuiteApp::ALL
                         .into_iter()
                         .filter(|app| launcher.is_installed(*app))
                         .map(SuiteApp::name)
                         .collect();
+                    if installed.is_empty() && !path.is_file() {
+                        return IntegrationState::NotConfigured;
+                    }
                     let detail = if installed.is_empty() {
                         "Chưa tìm thấy tệp chạy của ứng dụng nào trong danh sách.".to_owned()
                     } else {
@@ -204,7 +206,8 @@ mod tests {
             assert_eq!(card.state, IntegrationState::NotConfigured, "{:?}", card.kind);
             assert_eq!(card.badge(), ("Chưa cấu hình", Tone::Info));
             assert!(card.path.starts_with(dir.path()));
-            assert!(card.summary().contains(card.kind.file()));
+            let expected = if card.kind == IntegrationKind::Suite { "V-Launcher" } else { card.kind.file() };
+            assert!(card.summary().contains(expected));
         }
         assert_eq!(found[0].path.file_name().and_then(|n| n.to_str()), Some("calendar-bridge.json"));
         assert_eq!(found[1].path.file_name().and_then(|n| n.to_str()), Some("spell-checker.json"));
@@ -230,6 +233,19 @@ mod tests {
         let found = detect(dir.path());
         assert!(found.iter().all(|c| c.badge() == ("Đã cấu hình", Tone::Ok)), "{found:?}");
         assert_eq!(found[2].summary(), "Sẵn sàng 1/4: VietWord.");
+    }
+
+    #[test]
+    fn applications_installed_by_the_launcher_are_ready_without_a_file() {
+        let root = tempfile::tempdir().unwrap();
+        let app = root.path().join("apps").join("vietpdf").join("1.0");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("VietPDF.exe"), b"").unwrap();
+        let state = serde_json::json!({ "apps": { "vietpdf": { "current": { "version": "1.0", "entry": "VietPDF.exe" } } } });
+        std::fs::write(root.path().join("state.json"), state.to_string()).unwrap();
+        let card = detect(&root.path().join("appdata").join("vietmail")).remove(2);
+        assert_eq!(card.badge(), ("Đã cấu hình", Tone::Ok));
+        assert_eq!(card.summary(), "Sẵn sàng 1/4: VietPDF.");
     }
 
     #[test]

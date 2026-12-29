@@ -7,6 +7,8 @@
 
 #[path = "reading_images.rs"]
 mod reading_images;
+#[path = "reading_remote.rs"]
+mod reading_remote;
 use reading_images::Images;
 
 use eframe::egui::{self, Color32, RichText, Ui};
@@ -86,8 +88,10 @@ pub enum ReadIntent {
     Print,
     ImmersiveReader,
     Unsubscribe,
+    /// `names`: the other domain the link's text names, as the pane shows it.
     OpenLink {
         href: String,
+        names: Option<String>,
     },
     /// Answer the meeting invitation.
     Rsvp {
@@ -123,6 +127,10 @@ pub enum ReadIntent {
     /// Hide from Hộp thư đến until the chosen time.
     Snooze {
         choice: SnoozeChoice,
+    },
+    /// Always (`allow`) or never show this sender's remote images.
+    SenderImages {
+        allow: bool,
     },
     /// Answer the sender's read receipt request.
     ReadReceipt {
@@ -308,7 +316,7 @@ pub fn bar_labels(width: f32) -> bool {
 pub fn action_bar(
     ui: &mut Ui,
     summary: &MessageSummary,
-    readable: bool,
+    view: Option<&MessageView>,
     context: &ReadContext,
 ) -> Option<(MessageId, ReadIntent)> {
     let mut intent = None;
@@ -342,7 +350,7 @@ pub fn action_bar(
             }
         }
         let more = widgets::icon_button(ui, Icon::More, "Thêm", 36.0);
-        more_menu(&more, summary, readable, context, &mut ask);
+        more_menu(&more, summary, view, context, &mut ask);
         ui.add_space(6.0);
         if summary.pinned {
             icons::show(ui, Icon::Pin, 16.0, Palette::get(ui).muted_fg).on_hover_text("Đã ghim");
@@ -359,11 +367,12 @@ pub fn action_bar(
 fn more_menu(
     anchor: &egui::Response,
     summary: &MessageSummary,
-    readable: bool,
+    view: Option<&MessageView>,
     context: &ReadContext,
     ask: &mut impl FnMut(ReadIntent),
 ) {
     use egui::containers::menu::SubMenuButton;
+    let readable = view.is_some();
     egui::Popup::menu(anchor).width(240.0).show(|ui| {
         let item = |ui: &mut Ui, icon: Icon, text: &str| widgets::menu_item(ui, icon, text).clicked();
         if item(ui, Icon::Pin, if summary.pinned { "Bỏ ghim" } else { "Ghim" }) {
@@ -434,6 +443,9 @@ fn more_menu(
                 ask(ReadIntent::FocusSender { focus: Focus::Other });
             }
         });
+        if let Some(view) = view {
+            reading_remote::menu_items(ui, summary.id, view, ask);
+        }
         if !context.quick_steps.is_empty() {
             SubMenuButton::new((icons::atom(Icon::Bolt, 16.0), "Thao tác nhanh")).ui(ui, |ui| {
                 for name in &context.quick_steps {
@@ -550,7 +562,7 @@ pub fn message(
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if with_menu {
                     let more = widgets::icon_button(ui, Icon::More, "Thao tác với thư này", 32.0);
-                    more_menu(&more, summary, view.is_some_and(Result::is_ok), context, &mut ask);
+                    more_menu(&more, summary, view.and_then(|v| v.as_ref().ok()), context, &mut ask);
                     for (icon, tip, i) in [
                         (Icon::Forward, "Chuyển tiếp", ReadIntent::Forward),
                         (Icon::ReplyAll, "Trả lời tất cả", ReadIntent::Reply { all: true }),
@@ -585,7 +597,7 @@ pub fn message(
                     }
                 }
                 let more = widgets::icon_button(ui, Icon::More, "Thao tác với thư này", 32.0);
-                more_menu(&more, summary, view.is_some_and(Result::is_ok), context, &mut ask);
+                more_menu(&more, summary, view.and_then(|v| v.as_ref().ok()), context, &mut ask);
             }
         });
     }
@@ -677,19 +689,28 @@ pub fn message(
             {
                 ask(ReadIntent::ExportInvoices);
             }
+            reading_remote::bar(ui, summary.id, view, &mut ask);
             ui.add_space(2.0);
             widgets::card(ui, |ui| {
                 ui.style_mut()
                     .text_styles
                     .insert(egui::TextStyle::Body, egui::FontId::proportional(theme::SIZE_READING));
                 ui.spacing_mut().item_spacing.y = 10.0;
-                let images = Images { message: summary.id, view, junk: summary.junk || context.in_junk };
-                for block in &view.blocks {
-                    if let Some(href) = draw_block(ui, block, &images) {
-                        ask(ReadIntent::OpenLink { href });
+                if view.bodies.is_empty() {
+                    // Decrypted mail keeps its text out of the UI copy: the engine's blocks only.
+                    let images = Images { message: summary.id, view, junk: summary.junk || context.in_junk };
+                    for block in &view.blocks {
+                        if let Some(href) = draw_block(ui, block, &images) {
+                            ask(ReadIntent::OpenLink { href, names: None });
+                        }
+                    }
+                } else {
+                    let shown = new_view(ui, summary.id, view, summary.junk || context.in_junk);
+                    if let Some(href) = shown.clicked_link {
+                        ask(ReadIntent::OpenLink { href: href.to_string(), names: shown.clicked_link_names });
                     }
                 }
-                if view.blocks.is_empty() {
+                if view.blocks.is_empty() && view.bodies.is_empty() {
                     ui.label(RichText::new("(Thư không có nội dung.)").color(p.muted_fg));
                 }
                 if let Some(files) = files.filter(|f| !f.is_empty()) {
@@ -730,6 +751,42 @@ pub fn message(
         }
     }
     intent
+}
+
+/// The message's bodies through the native reader ported from MailCraft: layout tables without
+/// grids, centred columns, the sender's colours and backgrounds, pictures sized to the pane.
+/// Pictures from the web stay placeholders unless the remote-image decision allows them. In Junk
+/// every picture does, the message's own too. Links come back to be checked, never opened here.
+/// A data table wider than the pane scrolls sideways.
+fn new_view(ui: &mut Ui, message: MessageId, view: &MessageView, junk: bool) -> crate::look::view::Shown {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    message.hash(&mut hasher);
+    let bodies: Vec<crate::look::view::Body> = view
+        .bodies
+        .iter()
+        .map(|b| {
+            if b.html {
+                crate::look::view::Body { hide_pictures: junk, ..crate::look::view::Body::html(b.text.clone(), None) }
+            } else {
+                crate::look::view::Body::plain(b.text.clone())
+            }
+        })
+        .collect();
+    let parts = if junk { std::sync::Arc::default() } else { reading_images::parts(ui.ctx(), message, &view.inline_images) };
+    let remote = !junk && reading_remote::loads_now(ui.ctx(), message, view);
+    // Dragging stays with the pane, so that a touch screen still scrolls the message up and down.
+    let sideways = egui::scroll_area::ScrollSource { drag: egui::scroll_area::DragScroll::Never, ..Default::default() };
+    let shown = egui::ScrollArea::horizontal()
+        .id_salt(("reading-body", message))
+        .auto_shrink([false, true])
+        .scroll_source(sideways)
+        .show(ui, |ui| crate::look::view::show(ui, hasher.finish(), &bodies, &parts, remote))
+        .inner;
+    if remote {
+        reading_images::fetch_wanted(ui.ctx());
+    }
+    shown
 }
 
 /// Compact reply strip under the selected message when no inline reply editor is open yet.
@@ -1112,8 +1169,10 @@ fn host_in(host: &str, domain: &str) -> bool {
 /// off: the message is in Thư rác or carries a disguise (look-alike domain, name and address
 /// that differ), the link's text named another domain, the address is not `http(s)`/`mailto`,
 /// or its host is an IP address, a punycode (`xn--`) name or hides behind user info.
+/// `names`: the other domain the link's text names, as the pane shows it; the engine's own
+/// warnings are looked at as well.
 #[must_use]
-pub fn link_risk(href: &str, view: Option<&MessageView>, in_junk: bool) -> Option<LinkRisk> {
+pub fn link_risk(href: &str, names: Option<String>, view: Option<&MessageView>, in_junk: bool) -> Option<LinkRisk> {
     let href = href.trim();
     let lower = href.to_ascii_lowercase();
     let whole = || LinkRisk { shown: None, actual: href.chars().take(120).collect() };
@@ -1125,6 +1184,9 @@ pub fn link_risk(href: &str, view: Option<&MessageView>, in_junk: bool) -> Optio
     }
     let Some((host, userinfo)) = link_host(href) else { return Some(whole()) };
     let risk = |shown: Option<String>| Some(LinkRisk { shown, actual: host.clone() });
+    if names.is_some() {
+        return risk(names);
+    }
     let warnings = view.map_or(&[][..], |v| v.warnings.as_slice());
     for w in warnings {
         if let PhishingWarning::LinkDomainMismatch { shown_domain, actual_domain } = w
@@ -1134,7 +1196,12 @@ pub fn link_risk(href: &str, view: Option<&MessageView>, in_junk: bool) -> Optio
         }
     }
     let disguised = warnings.iter().any(|w| {
-        matches!(w, PhishingWarning::HomographDomain { .. } | PhishingWarning::DisplayNameAddressMismatch { .. })
+        matches!(
+            w,
+            PhishingWarning::HomographDomain { .. }
+                | PhishingWarning::DisplayNameAddressMismatch { .. }
+                | PhishingWarning::KnownNameOtherAddress { .. }
+        )
     });
     let odd_host = host.is_empty()
         || host.starts_with('[')
@@ -1447,6 +1514,111 @@ mod tests {
 
     use super::*;
 
+    /// One frame of the reading pane, `width` points wide, with `view`'s bodies in it under 40
+    /// points of other things; what was shown, and the words painted inside the pane.
+    fn pane_frame(
+        ctx: &egui::Context,
+        width: f32,
+        message: MessageId,
+        view: &MessageView,
+        junk: bool,
+        events: Vec<egui::Event>,
+    ) -> (crate::look::view::Shown, Vec<(String, egui::Rect)>) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 400.0))),
+            max_texture_side: Some(8192),
+            events,
+            ..Default::default()
+        };
+        let mut shown = None;
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui.add_space(40.0);
+                shown = Some(new_view(ui, message, view, junk));
+            });
+        });
+        out.textures_delta.clear();
+        let words = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.visual_bounding_rect(), s.clip_rect)),
+                _ => None,
+            })
+            .filter(|(_, at, clip)| clip.contains_rect(*at))
+            .map(|(text, at, _)| (text, at))
+            .collect();
+        (shown.unwrap(), words)
+    }
+
+    fn html_view(html: &str) -> MessageView {
+        let mut view = view();
+        view.bodies.push(vietmail_engine::BodyPart { html: true, text: html.into() });
+        view
+    }
+
+    #[test]
+    fn junk_shows_none_of_the_messages_own_pictures() {
+        use base64::Engine as _;
+        let png = crate::look::test_pictures::png(60, 40);
+        let data = base64::engine::general_purpose::STANDARD.encode(&png);
+        let mut view = html_view(&format!(
+            "<p>Đăng nhập</p><img src='data:image/png;base64,{data}' width='60' height='40'>\
+             <img src='cid:logo' width='60' height='40'>\
+             <table><tr><td style=\"background-image:url('data:image/png;base64,{data}')\"><p>Trên ảnh nền</p></td></tr></table>\
+             <table><tr><td background='cid:logo'><p>Trên ảnh nền</p></td></tr></table>"
+        ));
+        view.inline_images.insert("logo".into(), png.into());
+        let ctx = egui::Context::default();
+        theme::install(&ctx, false);
+        let id = MessageId::new();
+        let own = pane_frame(&ctx, 600.0, id, &view, false, Vec::new()).0.stats;
+        assert_eq!((own.pictures, own.behind, own.placeholders), (2, 2, 0));
+        // Moved to Thư rác while it is open.
+        let junk = pane_frame(&ctx, 600.0, id, &view, true, Vec::new()).0.stats;
+        assert_eq!((junk.pictures, junk.behind, junk.placeholders), (0, 0, 2));
+        let back = pane_frame(&ctx, 600.0, id, &view, false, Vec::new()).0.stats;
+        assert_eq!((back.pictures, back.behind), (2, 2), "Không phải thư rác");
+    }
+
+    #[test]
+    fn a_wide_table_scrolls_sideways_and_the_pane_still_scrolls_down() {
+        let row = |cell: &str| format!("<tr>{}</tr>", (1..=12).map(|n| format!("<td>{cell}{n}</td>")).collect::<String>());
+        let rows: String = (0..60).map(|_| row("Khoảnmục")).collect();
+        let view = html_view(&format!("<table border='1'>{}{rows}</table>", row("Cột")));
+        let ctx = egui::Context::default();
+        theme::install(&ctx, false);
+        let id = MessageId::new();
+        let find = |words: &[(String, egui::Rect)], text: &str| words.iter().find(|(t, _)| t == text).map(|(_, r)| *r);
+        let mut words = Vec::new();
+        for _ in 0..4 {
+            words = pane_frame(&ctx, 420.0, id, &view, false, Vec::new()).1;
+        }
+        assert!(find(&words, "Cột1").is_some() && find(&words, "Cột12").is_none());
+
+        let wheel = |delta: egui::Vec2| {
+            let events = vec![
+                egui::Event::PointerMoved(egui::pos2(200.0, 200.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            let mut words = pane_frame(&ctx, 420.0, id, &view, false, events).1;
+            for _ in 0..60 {
+                words = pane_frame(&ctx, 420.0, id, &view, false, Vec::new()).1;
+            }
+            words
+        };
+        let right = wheel(egui::vec2(-5000.0, 0.0));
+        assert!(find(&right, "Cột12").is_some() && find(&right, "Cột1").is_none(), "{right:?}");
+        let down = wheel(egui::vec2(0.0, -200.0));
+        assert!(find(&down, "Cột12").is_none() && find(&down, "Khoảnmục12").is_some(), "{down:?}");
+    }
+
     #[test]
     fn embedded_image_replaces_alt_text_and_cached_pixels_stay_hidden_in_junk() {
         use base64::Engine as _;
@@ -1477,9 +1649,105 @@ mod tests {
         assert!(!draw(&images));
     }
 
+    #[test]
+    fn attached_pictures_are_copied_once_while_the_message_is_open() {
+        let ctx = egui::Context::default();
+        let message = MessageId::new();
+        let images = std::collections::BTreeMap::from([("logo@a".to_owned(), std::sync::Arc::from(&[1_u8, 2, 3][..]))]);
+        let parts = |images: &std::collections::BTreeMap<String, std::sync::Arc<[u8]>>| {
+            let mut parts = None;
+            ctx.run_ui(egui::RawInput::default(), |ui| parts = Some(reading_images::parts(ui.ctx(), message, images)))
+                .textures_delta
+                .clear();
+            parts.unwrap()
+        };
+        let first = parts(&images);
+        assert!(first.find("cid:logo@a").is_some());
+        assert!(std::sync::Arc::ptr_eq(&first, &parts(&images.clone())), "the same ones in the next frame");
+        // Other bytes under the same name are other pictures.
+        let changed = std::collections::BTreeMap::from([("logo@a".to_owned(), std::sync::Arc::from(&[4_u8, 5, 6][..]))]);
+        assert_eq!(parts(&changed).find("cid:logo@a").unwrap().1.data.as_slice(), [4, 5, 6]);
+    }
+
+    #[test]
+    fn the_menu_of_an_open_message_hides_its_images() {
+        use vietmail_core_types::{DisplayBlock, ImageBlock, ImageSource, ImageState};
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx, false);
+        let summary = MessageSummary {
+            id: MessageId::new(),
+            subject: "Bản tin".into(),
+            from: "Shop <shop@a.example>".into(),
+            from_addr: "shop@a.example".into(),
+            to: "ban@b.example".into(),
+            at: crate::texts::parse_local_time("17/12/2026 10:00").unwrap(),
+            pinned: false,
+            flagged: false,
+            important: false,
+            junk: false,
+            seen: true,
+        };
+        let mut view = view();
+        view.remote_images.status = vietmail_engine::RemoteImagesStatus::Shown;
+        view.blocks.push(DisplayBlock::Image(ImageBlock {
+            source: ImageSource::Remote { url: "https://a.example/x.png".into() },
+            alt: None,
+            state: ImageState::RemoteAllowed,
+        }));
+        let context = ReadContext::default();
+        let bar = |events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 800.0))),
+                events,
+                ..Default::default()
+            };
+            let mut intent = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                intent = action_bar(ui, &summary, Some(&view), &context);
+            });
+            out.textures_delta.clear();
+            let words: Vec<(String, egui::Rect)> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.visual_bounding_rect())),
+                    _ => None,
+                })
+                .collect();
+            (intent, words)
+        };
+        let click = |pos| {
+            [true, false].map(|pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            })
+        };
+        bar(Vec::new());
+        // "Thêm" is the last button of the bar: found by trying along it.
+        let words = (0..90).rev().map(|n| egui::pos2(n as f32 * 10.0, 20.0)).find_map(|pos| {
+            bar(vec![egui::Event::PointerMoved(pos)]);
+            let [down, up] = click(pos);
+            bar(vec![down]);
+            bar(vec![up]);
+            bar(Vec::new());
+            let words = bar(Vec::new()).1;
+            words.iter().any(|(w, _)| w == "Ẩn ảnh trong thư này").then_some(words)
+        });
+        let words = words.expect("the menu has the image items");
+        let never = words.iter().find(|(w, _)| w == "Không bao giờ hiện ảnh từ người gửi này").expect("and the sender's").1;
+        bar(vec![egui::Event::PointerMoved(never.center())]);
+        let [down, up] = click(never.center());
+        bar(vec![down]);
+        let (intent, _) = bar(vec![up]);
+        assert!(matches!(intent, Some((id, ReadIntent::SenderImages { allow: false })) if id == summary.id), "{intent:?}");
+    }
+
     fn view() -> MessageView {
         MessageView {
             blocks: Vec::new(),
+            bodies: Vec::new(),
             inline_images: Default::default(),
             attachments: Vec::new(),
             signatures: Vec::new(),
@@ -1490,6 +1758,7 @@ mod tests {
             unsubscribe: None,
             invitation: None,
             read_receipt: None,
+            remote_images: Default::default(),
         }
     }
 
@@ -1616,8 +1885,8 @@ mod tests {
     #[test]
     fn only_suspicious_links_ask_before_opening() {
         let clean = view();
-        assert_eq!(link_risk("https://example.com/a?b=1", Some(&clean), false), None);
-        assert_eq!(link_risk("mailto:an@x.vn", Some(&clean), true), None);
+        assert_eq!(link_risk("https://example.com/a?b=1", None, Some(&clean), false), None);
+        assert_eq!(link_risk("mailto:an@x.vn", None, Some(&clean), true), None);
 
         let mut tricked = view();
         tricked.warnings.push(PhishingWarning::LinkDomainMismatch {
@@ -1625,11 +1894,17 @@ mod tests {
             actual_domain: "evil.example".into(),
         });
         assert_eq!(
-            link_risk("https://login.evil.example/x", Some(&tricked), false),
+            link_risk("https://login.evil.example/x", None, Some(&tricked), false),
             Some(LinkRisk { shown: Some("paypal.com".into()), actual: "login.evil.example".into() })
         );
         // Another, ordinary link of the same message opens straight away.
-        assert_eq!(link_risk("https://vietsoft.vn", Some(&tricked), false), None);
+        assert_eq!(link_risk("https://vietsoft.vn", None, Some(&tricked), false), None);
+
+        // The text the pane shows names another site, though the engine warned of nothing.
+        assert_eq!(
+            link_risk("https://evil.example/x", Some("paypal.com".into()), Some(&clean), false),
+            Some(LinkRisk { shown: Some("paypal.com".into()), actual: "evil.example".into() })
+        );
 
         for odd in [
             "http://192.168.1.1/x",
@@ -1638,10 +1913,10 @@ mod tests {
             "https://paypal.com@evil.example/",
             "file:///C:/a.exe",
         ] {
-            assert!(link_risk(odd, Some(&clean), false).is_some(), "{odd}");
+            assert!(link_risk(odd, None, Some(&clean), false).is_some(), "{odd}");
         }
-        assert_eq!(link_risk("https://paypal.com@evil.example:8443/", None, false).unwrap().actual, "evil.example");
-        assert!(link_risk("https://example.com", Some(&clean), true).is_some(), "anything in Thư rác asks");
+        assert_eq!(link_risk("https://paypal.com@evil.example:8443/", None, None, false).unwrap().actual, "evil.example");
+        assert!(link_risk("https://example.com", None, Some(&clean), true).is_some(), "anything in Thư rác asks");
     }
 
     #[test]

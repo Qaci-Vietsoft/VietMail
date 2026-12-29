@@ -23,7 +23,7 @@ use vietmail_core_types::{
     AccountId, DictationChunk, DictationTarget, DraftId, EmailAddress, ErrorCode, MessageId, UtcTimestamp,
 };
 use vietmail_engine::{
-    Draft, DraftAttachment, DraftContent, DraftKind, SecureProtocol, SecurityOptions, SignatureBlock, insert_dictation,
+    CloudLink, Draft, DraftAttachment, DraftContent, DraftKind, SecureProtocol, SecurityOptions, SignatureBlock, insert_dictation,
 };
 use vietmail_ports::BlobRef;
 
@@ -235,7 +235,7 @@ pub fn frame_rect(mode: WindowMode, screen: Rect) -> Rect {
     }
 }
 
-/// Largest message, as sent (files base64-encoded), that one message may be (Gmail's limit).
+/// Largest message, as sent (files base64-encoded), when the account's server does not say.
 pub const ATTACHMENT_LIMIT: u64 = 25 * 1024 * 1024;
 
 /// Bytes `raw` bytes take inside the sent message: base64 in 76-character lines ending CRLF (as
@@ -252,6 +252,8 @@ pub fn encoded_size(raw: u64) -> u64 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Oversize {
     pub encoded: u64,
+    /// The most the server takes.
+    pub limit: u64,
     pub leave_out: Vec<(String, u64)>,
 }
 
@@ -283,7 +285,7 @@ pub fn oversize(text_bytes: u64, files: &[(&str, u64)], limit: u64) -> Option<Ov
         total = total.saturating_sub(encoded_size(*size));
         leave_out.push(((*name).to_owned(), *size));
     }
-    Some(Oversize { encoded, leave_out })
+    Some(Oversize { encoded, limit, leave_out })
 }
 
 /// `1,5 MB`, `320 KB`.
@@ -348,6 +350,13 @@ impl Picker {
         let t = send_later::local(crate::reading::SnoozeChoice::Tomorrow.wake_at(now));
         Self { year: t.year, month: t.month, day: t.day, hour: 8, minute: 0 }
     }
+}
+
+/// "Gửi bằng liên kết Google Drive…": the link the user gives for the first file too many.
+#[derive(Debug, Default)]
+struct FileLink {
+    url: String,
+    refused: bool,
 }
 
 /// An open draft.
@@ -447,6 +456,9 @@ pub struct Compose {
     /// The longest delay the account's server holds a scheduled send, in seconds (`None`:
     /// VietMail holds it, so it goes only while VietMail is open, as with Gmail).
     pub server_schedule: Option<u64>,
+    /// The largest message, as sent, the account's server takes.
+    pub size_limit: u64,
+    file_link: Option<FileLink>,
     /// "Viết lại bằng AI" (offered once the app gives the account's provider).
     pub rewrite: crate::ai::DraftRewrite,
     /// "Viết cùng AI" (Ctrl+J).
@@ -525,6 +537,8 @@ impl Compose {
             uploads: 0,
             forwarded: draft.forwarded_message.is_some(),
             server_schedule: None,
+            size_limit: ATTACHMENT_LIMIT,
+            file_link: None,
             rewrite: crate::ai::DraftRewrite::default(),
             assist: crate::ai_compose::ComposeAssist::default(),
         };
@@ -774,13 +788,76 @@ impl Compose {
         to || cc || bcc
     }
 
-    /// The message is over [`ATTACHMENT_LIMIT`] once encoded: by how much, and which files to
+    /// The message is over the server's limit once encoded: by how much, and which files to
     /// leave out.
     #[must_use]
     pub fn oversize(&self) -> Option<Oversize> {
         let files: Vec<(&str, u64)> = self.attachments.iter().map(|a| (a.filename.as_str(), blob_size(&a.blob))).collect();
         let text = u64::try_from(self.text.len().saturating_add(self.subject.len())).unwrap_or(u64::MAX);
-        oversize(text, &files, ATTACHMENT_LIMIT)
+        oversize(text, &files, self.size_limit)
+    }
+
+    /// The file `filename` of `size` bytes goes as the link `url` the user gave; `false`, and
+    /// nothing changes, when that is not a web link or the file is not there.
+    fn send_as_link(&mut self, filename: &str, size: u64, url: &str) -> bool {
+        let url = url.trim();
+        let host = url.strip_prefix("https://").and_then(|rest| rest.split(['/', '?', '#']).next()).unwrap_or_default();
+        let safe = host.contains('.') && !host.contains('@') && !url.contains(|c: char| c.is_whitespace() || c.is_control());
+        let file = self.attachments.iter().position(|a| a.filename == filename && blob_size(&a.blob) == size);
+        let Some(at) = file.filter(|_| safe) else { return false };
+        self.attachments.remove(at);
+        self.base.cloud_links.push(CloudLink { filename: filename.to_owned(), size, url: url.to_owned(), expires_at: None });
+        true
+    }
+
+    /// The message is too large: its size once encoded, what to leave out, and how the large
+    /// files can go as links: uploaded by VietMail when the account can (`upload`), else by the
+    /// user, one file at a time. Red once Gửi was refused.
+    fn oversize_banner(
+        &mut self,
+        ui: &mut egui::Ui,
+        over: &Oversize,
+        upload: bool,
+        intent: &mut Option<ComposeIntent>,
+        edited: &mut bool,
+    ) {
+        let tone = if self.blocked.is_some() { Tone::Bad } else { Tone::Wait };
+        widgets::banner(ui, tone, Some(Icon::Paperclip), |ui| {
+            ui.label(texts::compose::too_large(over, true));
+            if upload {
+                if ui.button(texts::compose::AS_LINKS).clicked() {
+                    *intent = Some(ComposeIntent::ConvertToLinks);
+                }
+                return;
+            }
+            let Some((filename, size)) = over.leave_out.first() else { return };
+            let Some(link) = self.file_link.as_mut() else {
+                if ui.button(texts::compose::DRIVE_LINK).clicked() {
+                    self.file_link = Some(FileLink::default());
+                }
+                return;
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(texts::compose::upload_step(filename));
+                ui.hyperlink_to(texts::compose::OPEN_DRIVE, "https://drive.google.com/drive/my-drive");
+            });
+            ui.label(texts::compose::PASTE_LINK);
+            let field = ui.add(egui::TextEdit::singleline(&mut link.url).hint_text("https://").desired_width(320.0));
+            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let url = link.url.clone();
+            if ui.button(texts::compose::USE_LINK).clicked() || enter {
+                if self.send_as_link(filename, *size, &url) {
+                    self.file_link = None;
+                    self.blocked = None;
+                    *edited = true;
+                } else if let Some(link) = self.file_link.as_mut() {
+                    link.refused = true;
+                }
+            }
+            if self.file_link.as_ref().is_some_and(|l| l.refused) {
+                ui.label(texts::compose::BAD_FILE_LINK);
+            }
+        });
     }
 
     /// Why the message cannot be sent as it is: no recipient, an address that cannot be right
@@ -794,7 +871,7 @@ impl Compose {
         if let Some(addr) = fields.iter().find_map(|f| f.first_invalid()) {
             return Some(texts::compose::bad_address(&addr));
         }
-        self.oversize().map(|over| texts::compose::too_large(&over, false))
+        self.oversize().map(|over| texts::compose::too_large(&over, true))
     }
 
     /// Whether anything goes with the message as a file.
@@ -1418,7 +1495,7 @@ impl Compose {
             widgets::banner(ui, Tone::Bad, Some(Icon::Alert), |ui| ui.label(why));
         }
         if let Some(over) = self.oversize() {
-            oversize_banner(ui, &over, self.blocked.is_some(), env.cloud_upload, intent);
+            self.oversize_banner(ui, &over, env.cloud_upload, intent, edited);
         }
         if let Some((left, focus)) = self.unfilled.as_mut() {
             let answer = crate::template_fill::unfilled_banner(ui, left, *focus);
@@ -1658,12 +1735,20 @@ impl Compose {
                     ui.spinner();
                 }
             });
-            for link in &self.base.cloud_links {
+            let mut remove = None;
+            for (i, link) in self.base.cloud_links.iter().enumerate() {
                 ui.horizontal(|ui| {
                     let muted = ui.visuals().weak_text_color();
                     icons::show(ui, Icon::Link, 14.0, muted);
-                    ui.label(RichText::new(format!("{} — {}", link.filename, link.url)).weak());
+                    if widgets::icon_button(ui, Icon::Close, texts::compose::REMOVE_LINK, 20.0).clicked() {
+                        remove = Some(i);
+                    }
+                    ui.add(egui::Label::new(RichText::new(format!("{} — {}", link.filename, link.url)).weak()).truncate());
                 });
+            }
+            if let Some(i) = remove {
+                self.base.cloud_links.remove(i);
+                *edited = true;
             }
         }
     }
@@ -1867,6 +1952,26 @@ impl Compose {
     }
 }
 
+/// One part of a time of day, `0..end`: − and + change it by `step` (round the clock), and the
+/// number between them can be typed. No list to unfold: egui keeps one popup open at a time, so
+/// a list inside the "Gửi sau" menu would close the menu.
+fn time_part(ui: &mut egui::Ui, value: &mut u32, end: u32, step: u32, unit: &str) -> bool {
+    let before = *value;
+    ui.spacing_mut().item_spacing.x = 3.0;
+    if ui.button("−").on_hover_text(format!("Giảm {step} {unit}")).clicked() {
+        *value = (*value + end - step) % end;
+    }
+    let number = egui::DragValue::new(value)
+        .range(0..=end - 1)
+        .speed(0.1)
+        .custom_formatter(|n, _| format!("{n:02.0}"));
+    ui.add(number).on_hover_text(format!("Bấm để gõ {unit}"));
+    if ui.button("+").on_hover_text(format!("Tăng {step} {unit}")).clicked() {
+        *value = (*value + step) % end;
+    }
+    *value != before
+}
+
 /// The month calendar and hour / minute of "Chọn ngày giờ…"; `Some(true)` when the `action`
 /// button ("Hẹn gửi", "Tạm ẩn") was pressed, `Some(false)` when something changed.
 pub(crate) fn calendar(ui: &mut egui::Ui, picker: &mut Picker, now: UtcTimestamp, action: &str) -> Option<bool> {
@@ -1916,20 +2021,9 @@ pub(crate) fn calendar(ui: &mut egui::Ui, picker: &mut Picker, now: UtcTimestamp
     });
     ui.horizontal(|ui| {
         ui.label("Lúc");
-        egui::ComboBox::from_id_salt("compose-hour").width(52.0).selected_text(format!("{:02}", picker.hour)).show_ui(ui, |ui| {
-            for h in 0..24 {
-                changed |= ui.selectable_value(&mut picker.hour, h, format!("{h:02}")).changed();
-            }
-        });
+        changed |= time_part(ui, &mut picker.hour, 24, 1, "giờ");
         ui.label(":");
-        egui::ComboBox::from_id_salt("compose-minute")
-            .width(52.0)
-            .selected_text(format!("{:02}", picker.minute))
-            .show_ui(ui, |ui| {
-                for m in (0..60).step_by(5) {
-                    changed |= ui.selectable_value(&mut picker.minute, m, format!("{m:02}")).changed();
-                }
-            });
+        changed |= time_part(ui, &mut picker.minute, 60, 5, "phút");
     });
     // The month changed under a day it does not have (31 → 30).
     if send_later::at_local(picker.year, picker.month, picker.day, 0, 0).is_none() {
@@ -1937,18 +2031,6 @@ pub(crate) fn calendar(ui: &mut egui::Ui, picker: &mut Picker, now: UtcTimestamp
     }
     let schedule = widgets::button(ui, Kind::Primary, Some(Icon::Clock), action, 30.0).clicked();
     (schedule || changed).then_some(schedule)
-}
-
-/// The message is too large: its size once encoded, what to leave out, and "Gửi tệp lớn dạng
-/// liên kết" only when the account can upload. Red once Gửi was refused.
-fn oversize_banner(ui: &mut egui::Ui, over: &Oversize, refused: bool, links: bool, intent: &mut Option<ComposeIntent>) {
-    let tone = if refused { Tone::Bad } else { Tone::Wait };
-    widgets::banner(ui, tone, Some(Icon::Paperclip), |ui| {
-        ui.label(texts::compose::too_large(over, links));
-        if links && ui.button(texts::compose::AS_LINKS).clicked() {
-            *intent = Some(ComposeIntent::ConvertToLinks);
-        }
-    });
 }
 
 /// A label in front of a field row, the same width for all.
@@ -2258,7 +2340,7 @@ mod tests {
         c.attachments = vec![big("a.pdf", 10), big("b.pdf", 20)];
         let over = c.oversize().expect("30 MB of files");
         assert_eq!(over.leave_out, [("b.pdf".to_owned(), 20 * 1024 * 1024)]);
-        assert_eq!(c.send_blocker(), Some(texts::compose::too_large(&over, false)));
+        assert_eq!(c.send_blocker(), Some(texts::compose::too_large(&over, true)));
         // try_send shows why and sends nothing.
         assert_eq!(c.try_send(ComposeIntent::Send { acknowledge: false }), None);
         assert!(c.blocked.is_some());
@@ -2266,6 +2348,101 @@ mod tests {
         c.attachments.pop();
         assert_eq!(c.try_send(ComposeIntent::Send { acknowledge: false }), Some(ComposeIntent::Send { acknowledge: false }));
         assert!(c.blocked.is_none());
+    }
+
+    #[test]
+    fn a_file_too_large_goes_as_the_link_the_user_gives() {
+        const MB: u64 = 1024 * 1024;
+        let file = |name: &str, mb: u64| DraftAttachment {
+            filename: name.into(),
+            content_type: "video/mp4".into(),
+            blob: BlobRef::Sha256 { hash: vietmail_ports::BlobHash([0; 32]), size: mb * MB },
+        };
+        let mut c = Compose::from_draft(&draft_with(None));
+        c.to.push(EmailAddress::new("binh@vietsoft.vn"));
+        c.attachments = vec![file("bai_giang.mp4", 24)];
+        assert!(c.send_blocker().is_some());
+        // What Gmail's server announces leaves room for 24 MB on disk.
+        c.size_limit = 35_882_577;
+        assert_eq!(c.send_blocker(), None);
+
+        c.attachments = vec![file("ghi_chu.pdf", 2), file("bai_giang.mp4", 45)];
+        for bad in ["", "http://drive.google.com/x", "https://", "https://x", "https://a b.vn", "https://drive.google.com@evil", "file:///c:/x"] {
+            assert!(!c.send_as_link("bai_giang.mp4", 45 * MB, bad), "{bad}");
+        }
+        assert_eq!(c.attachments.len(), 2, "nothing changed");
+        assert!(c.send_as_link("bai_giang.mp4", 45 * MB, " https://drive.google.com/file/d/abc/view?usp=sharing "));
+        assert_eq!(c.send_blocker(), None);
+        assert!(c.has_unsaved_changes() && c.has_files());
+        let content = c.content();
+        assert_eq!(content.attachments.len(), 1);
+        assert_eq!(
+            content.cloud_links,
+            [CloudLink {
+                filename: "bai_giang.mp4".into(),
+                size: 45 * MB,
+                url: "https://drive.google.com/file/d/abc/view?usp=sharing".into(),
+                expires_at: None,
+            }]
+        );
+    }
+
+    /// The banner of a file too large leads to Drive and takes the link pasted there.
+    #[test]
+    fn the_size_banner_replaces_the_file_with_a_pasted_link() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx, false);
+        let mut c = Compose::from_draft(&draft_with(None));
+        c.attachments = vec![DraftAttachment {
+            filename: "video.mp4".into(),
+            content_type: "video/mp4".into(),
+            blob: BlobRef::Sha256 { hash: vietmail_ports::BlobHash([0; 32]), size: 45 * 1024 * 1024 },
+        }];
+        let draw = |c: &mut Compose, events: Vec<egui::Event>| {
+            let mut edited = false;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(700.0, 400.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                if let Some(over) = c.oversize() {
+                    c.oversize_banner(ui, &over, false, &mut None, &mut edited);
+                }
+            });
+            out.textures_delta.clear();
+            let texts: Vec<(String, Rect)> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.visual_bounding_rect())),
+                    _ => None,
+                })
+                .collect();
+            (edited, texts)
+        };
+        let click = |c: &mut Compose, label: &str| {
+            let _ = draw(c, Vec::new());
+            let (_, texts) = draw(c, Vec::new());
+            let at = texts.iter().find(|(t, _)| t == label).unwrap_or_else(|| panic!("no {label}: {texts:?}")).1.center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let _ = draw(c, vec![egui::Event::PointerMoved(at)]);
+            let _ = draw(c, vec![button(true)]);
+            draw(c, vec![button(false)]).0
+        };
+        assert!(!click(&mut c, texts::compose::DRIVE_LINK));
+        let (_, shown) = draw(&mut c, Vec::new());
+        assert!(shown.iter().any(|(t, _)| t == texts::compose::OPEN_DRIVE), "{shown:?}");
+        assert!(!click(&mut c, texts::compose::USE_LINK), "nothing pasted yet");
+        assert!(draw(&mut c, Vec::new()).1.iter().any(|(t, _)| t == texts::compose::BAD_FILE_LINK));
+        c.file_link.as_mut().unwrap().url = "https://drive.google.com/file/d/abc".into();
+        assert!(click(&mut c, texts::compose::USE_LINK), "the draft changed");
+        assert!(c.attachments.is_empty() && c.base.cloud_links.len() == 1 && c.oversize().is_none());
     }
 
     #[test]
@@ -2338,6 +2515,64 @@ mod tests {
         c.text = "Kính gửi Thầy/Cô Bình,\n\nEm là Nguyễn Văn An.".into();
         assert_eq!(c.try_send(ComposeIntent::Send { acknowledge: false }), Some(ComposeIntent::Send { acknowledge: false }));
         assert!(c.unfilled.is_none() && c.pending_send.is_none());
+    }
+
+    /// "Gửi sau" › "Chọn ngày giờ…": the hour and minute change without closing the menu.
+    #[test]
+    fn the_hour_and_minute_of_a_scheduled_send_can_be_changed() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx, false);
+        let now = UtcTimestamp::from_millis(1_800_000_000_000);
+        let mut picker = Picker::starting(now);
+        let mut menu_open = false;
+        let mut draw = |picker: &mut Picker, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(900.0, 800.0))),
+                events,
+                ..Default::default()
+            };
+            menu_open = false;
+            let mut out = ctx.run_ui(input, |ui| {
+                sticky_menu(ui, "Gửi sau", |ui| {
+                    menu_open = true;
+                    calendar(ui, picker, now, "Hẹn gửi");
+                });
+            });
+            out.textures_delta.clear();
+            let texts: Vec<(String, Rect)> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.visual_bounding_rect())),
+                    _ => None,
+                })
+                .collect();
+            (menu_open, texts)
+        };
+        // Clicks the `nth` text equal to `label`.
+        let mut click = |picker: &mut Picker, label: &str, nth: usize| {
+            let _ = draw(picker, Vec::new());
+            let (_, texts) = draw(picker, Vec::new());
+            let found = texts.iter().filter(|(t, _)| t == label).nth(nth);
+            let at = found.unwrap_or_else(|| panic!("no {label}: {texts:?}")).1.center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let _ = draw(picker, vec![egui::Event::PointerMoved(at)]);
+            let _ = draw(picker, vec![button(true)]);
+            let _ = draw(picker, vec![button(false)]);
+            draw(picker, Vec::new()).0
+        };
+        assert!(click(&mut picker, "Gửi sau", 0), "the menu opens");
+        assert_eq!((picker.hour, picker.minute), (8, 0));
+        assert!(click(&mut picker, "+", 0), "the menu stays open");
+        assert!(click(&mut picker, "+", 1));
+        assert_eq!((picker.hour, picker.minute), (9, 5));
+        assert!(click(&mut picker, "−", 1) && click(&mut picker, "−", 1));
+        assert_eq!((picker.hour, picker.minute), (9, 55), "round the clock");
     }
 
     #[test]

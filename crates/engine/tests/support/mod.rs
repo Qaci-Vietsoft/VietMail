@@ -217,6 +217,7 @@ impl FakeServer {
                     server_threading: true,
                     push_mode: PushMode::JmapEventSource,
                     cloud_upload_limit: None,
+                    max_message_size: None,
                     vacation_sieve: true,
                 },
                 vec![
@@ -236,6 +237,7 @@ impl FakeServer {
                     server_threading: true,
                     push_mode: PushMode::ImapIdle,
                     cloud_upload_limit: None,
+                    max_message_size: None,
                     vacation_sieve: false,
                 },
                 vec![

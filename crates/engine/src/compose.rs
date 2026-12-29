@@ -122,10 +122,11 @@ fn body_with_signature(content: &DraftContent, utc_offset_minutes: i32) -> Body 
     }
 }
 
-/// `45 MiB, hết hạn 16/12/2026` (the date in the user's time zone).
+/// `45 MiB, hết hạn 16/12/2026` (the date in the user's time zone), or the size alone.
 fn link_details(link: &CloudLink, utc_offset_minutes: i32) -> String {
     let mib = link.size.div_ceil(1024 * 1024).max(1);
-    let d = link.expires_at.saturating_add_millis(i64::from(utc_offset_minutes) * 60_000).to_civil();
+    let Some(expires_at) = link.expires_at else { return format!("{mib} MiB") };
+    let d = expires_at.saturating_add_millis(i64::from(utc_offset_minutes) * 60_000).to_civil();
     format!("{mib} MiB, hết hạn {:02}/{:02}/{:04}", d.day, d.month, d.year)
 }
 
@@ -587,7 +588,7 @@ impl Core {
                 filename: a.filename.clone(),
                 size: blob_size(&a.blob),
                 url: shared.url,
-                expires_at: shared.expires_at,
+                expires_at: Some(shared.expires_at),
             });
         }
         // The draft may have been edited during the uploads: apply the change to its latest state.
@@ -626,6 +627,7 @@ impl Core {
     }
 
     /// Runs the spell checker on the subject and the plain text; spans outside the text are dropped.
+    /// Real words in the wrong place, which it does not look for, are added.
     pub(crate) fn query_spell_check(&self, account: AccountId, id: DraftId) -> Result<QueryResult, ErrorCode> {
         let draft = self.draft(account, id)?;
         let checker = self
@@ -633,15 +635,25 @@ impl Core {
             .clone()
             .ok_or(ErrorCode::CapabilityMissing { capability: RequiredCapability::SpellChecker })?;
         let check = |text: &str| -> Result<Vec<SpellDiagnostic>, ErrorCode> {
-            let found = self.blocking(|| checker.check(text, LOCALE_VI_VN))?;
-            Ok(found
+            let mut found: Vec<SpellDiagnostic> = self
+                .blocking(|| checker.check(text, LOCALE_VI_VN))?
                 .into_iter()
                 .filter(|d| {
                     d.span.start <= d.span.end
                         && text.is_char_boundary(d.span.start)
                         && text.is_char_boundary(d.span.end)
                 })
-                .collect())
+                .collect();
+            let misused: Vec<_> = vietmail_model::misused_words(text)
+                .into_iter()
+                .filter(|m| !found.iter().any(|d| d.span.start < m.span.end && m.span.start < d.span.end))
+                .collect();
+            // The checker's own order stays: it may rank findings on the same words.
+            for m in misused {
+                let at = found.iter().position(|d| d.span.start > m.span.start).unwrap_or(found.len());
+                found.insert(at, m);
+            }
+            Ok(found)
         };
         Ok(QueryResult::SpellCheck { subject: check(&draft.content.subject)?, body: check(&draft.content.text)? })
     }

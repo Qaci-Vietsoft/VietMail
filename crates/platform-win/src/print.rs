@@ -1,4 +1,5 @@
-//! Hand a static print page to the Windows HTML viewer for preview and printing.
+//! Hand a static print page to the Windows HTML viewer, which opens its print dialog (preview,
+//! printer, save as PDF) by itself.
 #![allow(unsafe_code)]
 
 use std::io::Write;
@@ -13,6 +14,19 @@ use vietmail_ports::PrintService;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+/// Opens the print dialog once the page and its pictures are there.
+const PRINT_SCRIPT: &str = r#"addEventListener("load",()=>print())"#;
+/// The only script the page's Content-Security-Policy lets run: SHA-256 of [`PRINT_SCRIPT`].
+const PRINT_SCRIPT_HASH: &str = "sha256-mLwZK/58pwnQlrLLG9VetvWBvS+jgUzfbG6LTwhkmas=";
+
+/// The page with [`PRINT_SCRIPT`]. Both places are in the page's own head, before anything that
+/// comes from the message.
+fn with_print_dialog(html: &str) -> String {
+    let policy = format!("default-src 'none'; script-src '{PRINT_SCRIPT_HASH}';");
+    let script = format!("<script>{PRINT_SCRIPT}</script><title>");
+    html.replacen("default-src 'none';", &policy, 1).replacen("<title>", &script, 1)
+}
 
 fn printing_failed() -> ErrorCode {
     ErrorCode::PlatformFailure { service: PlatformService::Printing }
@@ -66,7 +80,7 @@ fn preview(path: &Path) -> Result<(), ErrorCode> {
 impl PrintService for WindowsPrintService {
     fn print(&self, _document: &PrintDocument, html: &str) -> Result<(), ErrorCode> {
         // The port supplies the engine's static, CSP-protected render, never the original mail.
-        let file = self.write_page(html)?;
+        let file = self.write_page(&with_print_dialog(html))?;
         preview(&file)?;
         file.keep().map_err(|_| printing_failed())?;
         Ok(())
@@ -75,6 +89,8 @@ impl PrintService for WindowsPrintService {
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine as _;
+    use sha2::Digest as _;
     use vietmail_core_types::UtcTimestamp;
     use vietmail_html_blocks::{PrintLabels, print_html};
 
@@ -92,7 +108,7 @@ mod tests {
             attachments: vec![],
             blocks: vec![],
         };
-        let html = print_html(&doc, &PrintLabels::default(), 420);
+        let html = with_print_dialog(&print_html(&doc, &PrintLabels::default(), 420));
         let path = print.write_page(&html).unwrap().keep().unwrap();
         let other = print.write_page(&html).unwrap();
 
@@ -104,7 +120,13 @@ mod tests {
         let saved = std::fs::read_to_string(&path).unwrap();
         assert_eq!(saved, html);
         assert!(saved.contains("default-src 'none'"));
-        assert!(saved.contains("&lt;script&gt;") && !saved.contains("<script>"));
+        // One script, ours, named by its hash; the subject's stays text.
+        assert!(saved.contains("&lt;script&gt;alert(1)"));
+        assert_eq!(saved.matches("<script>").count(), 1);
+        assert!(saved.contains(&format!("<script>{PRINT_SCRIPT}</script>")));
+        let hash = base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(PRINT_SCRIPT));
+        assert_eq!(PRINT_SCRIPT_HASH, format!("sha256-{hash}"));
+        assert!(saved.contains(&format!("content=\"default-src 'none'; script-src '{PRINT_SCRIPT_HASH}';")));
 
         drop(other);
         drop(print);

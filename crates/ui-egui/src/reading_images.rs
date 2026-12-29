@@ -1,7 +1,7 @@
 //! Bounded, in-memory image cache for the visible messages in this egui context.
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Cursor;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use eframe::egui::{self, ColorImage, Id, TextureHandle, Ui};
 use image::{ImageFormat, ImageReader, Limits};
@@ -9,6 +9,39 @@ use tokio::runtime::Runtime;
 use tokio::sync::Semaphore;
 use vietmail_core_types::{ImageBlock, ImageSource, ImageState, MessageId};
 use vietmail_engine::MessageView;
+
+use crate::look::images::Parts;
+
+/// The pictures attached to a message on screen, as the reader takes them.
+struct Attached {
+    message: MessageId,
+    /// What they were made from.
+    from: BTreeMap<String, Arc<[u8]>>,
+    parts: Arc<Parts>,
+    /// The frame they were last asked for in.
+    used: u64,
+}
+
+/// The pictures attached to `message` (`from`, by content id), copied into the form the reader
+/// takes once, when the message is opened, and kept while it is on screen.
+pub(super) fn parts(ctx: &egui::Context, message: MessageId, from: &BTreeMap<String, Arc<[u8]>>) -> Arc<Parts> {
+    if from.is_empty() {
+        return Arc::default();
+    }
+    let frame = crate::look::images::frame(ctx);
+    let kept = ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<Mutex<Vec<Attached>>>>(Id::unique("reading-attached")).clone());
+    let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
+    kept.retain(|k| k.used.saturating_add(1) >= frame);
+    let same = |k: &Attached| k.from.len() == from.len() && k.from.iter().zip(from).all(|(a, b)| a.0 == b.0 && Arc::ptr_eq(a.1, b.1));
+    if let Some(k) = kept.iter_mut().find(|k| k.message == message && same(k)) {
+        k.used = frame;
+        return k.parts.clone();
+    }
+    kept.retain(|k| k.message != message);
+    let parts = Arc::new(Parts::new(from));
+    kept.push(Attached { message, from: from.clone(), parts: parts.clone(), used: frame });
+    parts
+}
 
 pub(super) struct Images<'a> {
     pub message: MessageId,
@@ -79,6 +112,31 @@ fn background(job: impl Future<Output = ()> + Send + 'static) {
     }
 }
 
+/// Get the web pictures the new reading view noted as wanted (only ever on the owner's say-so:
+/// the view notes nothing while remote pictures are hidden), through the same filtered download
+/// as before (HTTPS, public addresses only, no redirects, size cap), and hand them in.
+pub(super) fn fetch_wanted(ctx: &egui::Context) {
+    let pictures = crate::look::images::Pictures::of(ctx);
+    let wanted = pictures.lock().map(|mut p| p.take_wanted_remote()).unwrap_or_default();
+    for url in wanted {
+        let ctx = ctx.clone();
+        let pictures = pictures.clone();
+        background(async move {
+            static LIMIT: Semaphore = Semaphore::const_new(4);
+            let Ok(_permit) = LIMIT.acquire().await else { return };
+            let got = vietmail_net::http::remote_image(&url).await;
+            let frame = crate::look::images::frame(&ctx);
+            if let Ok(mut p) = pictures.lock() {
+                match got {
+                    Some(bytes) => p.remote_arrived(&url, bytes, frame),
+                    None => p.remote_failed(&url, "máy chủ không trả về ảnh hợp lệ", frame),
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+}
+
 impl Images<'_> {
     pub(super) fn draw(&self, ui: &mut Ui, img: &ImageBlock) -> bool {
         let frame = ui.ctx().cumulative_frame_nr();
@@ -86,7 +144,10 @@ impl Images<'_> {
         let (id, allowed) = match &img.source {
             ImageSource::Remote { url } => (
                 Id::unique((self.message, "remote", url)),
-                img.state == ImageState::RemoteAllowed && !self.view.decrypted,
+                // Held back by the setting or the sender list: loads only once the user shows them.
+                matches!(img.state, ImageState::RemoteAllowed | ImageState::Blocked)
+                    && !self.view.decrypted
+                    && super::reading_remote::loads_now(ui.ctx(), self.message, self.view),
             ),
             ImageSource::InlineCid { content_id } => (
                 Id::unique((self.message, "cid", content_id)),

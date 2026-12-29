@@ -1,18 +1,20 @@
-//! `suite-apps.json`: where the VietSoft Suite applications are installed, and the launcher
-//! that starts them on an attachment.
+//! Where the VietSoft Suite applications are installed, and the launcher that starts them on an
+//! attachment.
 //!
-//! The file maps an application to the absolute path of its executable, for example
-//! `{ "viet_word": "C:\\Program Files\\VietSoft\\VietWord\\VietWord.exe" }` (written by the Suite
-//! installer). An application missing from it, or whose executable is gone, is "not installed".
+//! Applications come from V-Launcher ([`LauncherApps`]). An optional `suite-apps.json` names
+//! others, or replaces those: it maps an application to the absolute path of its executable, for
+//! example `{ "viet_word": "C:\\Program Files\\VietSoft\\VietWord\\VietWord.exe" }`. An application
+//! in neither, or whose executable is gone, is "not installed".
 //! The executable is started directly with the file as its only argument: never through a
 //! shell, a script interpreter or a file association.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use vietmail_core_types::{ErrorCode, PlatformService, RequiredCapability, SuiteApp};
 use vietmail_ports::SuiteAppLauncher;
+
+use crate::launcher_apps::{LauncherApps, start};
 
 /// File (beside the store) naming the Suite executables.
 pub const SUITE_APPS_FILE: &str = "suite-apps.json";
@@ -21,10 +23,21 @@ pub const SUITE_APPS_FILE: &str = "suite-apps.json";
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProcessSuiteLauncher {
     apps: BTreeMap<SuiteApp, PathBuf>,
+    launcher: Option<LauncherApps>,
 }
 
 impl ProcessSuiteLauncher {
-    /// Reads `suite-apps.json`; a missing file means nothing is installed.
+    /// The applications available to a VietMail with this data directory: its
+    /// `suite-apps.json`, then what V-Launcher installed.
+    ///
+    /// # Errors
+    /// Those of [`ProcessSuiteLauncher::load`].
+    pub fn for_data_dir(data_dir: &Path) -> Result<Self, ErrorCode> {
+        let launcher = LauncherApps::for_data_dir(data_dir);
+        Ok(Self { launcher, ..Self::load(&data_dir.join(SUITE_APPS_FILE))? })
+    }
+
+    /// Reads `suite-apps.json` alone; a missing file means nothing is installed.
     ///
     /// # Errors
     /// `storage_corrupted` for an unreadable file, I/O errors.
@@ -34,12 +47,23 @@ impl ProcessSuiteLauncher {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
             Err(e) => return Err(e.into()),
         };
-        Ok(Self { apps })
+        Ok(Self { apps, launcher: None })
     }
 
     /// The executable of `app`, when it is a real, absolute program file.
-    fn executable(&self, app: SuiteApp) -> Option<&Path> {
-        self.apps.get(&app).map(PathBuf::as_path).filter(|p| p.is_absolute() && p.is_file() && is_program(p))
+    fn executable(&self, app: SuiteApp) -> Option<PathBuf> {
+        let named = self.apps.get(&app).filter(|p| p.is_absolute() && p.is_file() && is_program(p)).cloned();
+        named.or_else(|| self.launcher.as_ref()?.executable(launcher_id(app)))
+    }
+}
+
+/// The application's name in V-Launcher's catalogue.
+const fn launcher_id(app: SuiteApp) -> &'static str {
+    match app {
+        SuiteApp::VietWord => "vietword",
+        SuiteApp::VietCell => "vietcell",
+        SuiteApp::VietSlide => "vietslide",
+        SuiteApp::VietPdf => "vietpdf",
     }
 }
 
@@ -55,14 +79,7 @@ impl SuiteAppLauncher for ProcessSuiteLauncher {
 
     fn open(&self, app: SuiteApp, path: &Path) -> Result<(), ErrorCode> {
         let exe = self.executable(app).ok_or(ErrorCode::CapabilityMissing { capability: RequiredCapability::SuiteApp { app } })?;
-        Command::new(exe)
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map(drop)
-            .map_err(|_| ErrorCode::PlatformFailure { service: PlatformService::SuiteApp })
+        start(self.launcher.as_ref(), &exe, Some(path)).map_err(|_| ErrorCode::PlatformFailure { service: PlatformService::SuiteApp })
     }
 }
 
@@ -95,5 +112,29 @@ mod tests {
 
         std::fs::write(&file, b"not json").unwrap();
         assert_eq!(ProcessSuiteLauncher::load(&file), Err(ErrorCode::StorageCorrupted));
+    }
+
+    #[test]
+    fn applications_installed_by_the_launcher_need_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Launcher");
+        let data_dir = root.join("appdata").join("vietmail");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        crate::launcher_apps::tests::install(&root, &[("vietword", "0.1.0", "vietword.exe")]);
+        let launcher = ProcessSuiteLauncher::for_data_dir(&data_dir).unwrap();
+        assert!(launcher.is_installed(SuiteApp::VietWord));
+        assert!(!launcher.is_installed(SuiteApp::VietCell));
+
+        // Installed while VietMail runs: found without a restart.
+        crate::launcher_apps::tests::install(&root, &[("vietcell", "0.3.0", "VietCell/vietcell.exe")]);
+        assert!(launcher.is_installed(SuiteApp::VietCell));
+
+        // `suite-apps.json` comes first.
+        let own = dir.path().join("MyCell.exe");
+        std::fs::write(&own, b"MZ").unwrap();
+        let json = serde_json::json!({ "viet_cell": own });
+        std::fs::write(data_dir.join(SUITE_APPS_FILE), json.to_string()).unwrap();
+        let launcher = ProcessSuiteLauncher::for_data_dir(&data_dir).unwrap();
+        assert_eq!(launcher.executable(SuiteApp::VietCell), Some(own));
     }
 }

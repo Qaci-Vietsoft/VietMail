@@ -5,6 +5,7 @@
 //! every [`DomainEvent`]. Each delivery wakes the UI with a repaint request.
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 
 use tokio::sync::broadcast::error::RecvError;
@@ -26,6 +27,9 @@ pub enum Done {
     /// An account's AI set-up (`Query::AiSettings`) and whether the build can link Gemini
     /// (`Host::gemini_available`).
     AiSettings { result: QueryResult, gemini_available: bool },
+    /// VietCalendar was opened, on the event itself or with a file to import
+    /// (`Host::open_in_vietcalendar`).
+    VietCalendar { to_import: Option<PathBuf> },
 }
 
 /// Delivered to the UI.

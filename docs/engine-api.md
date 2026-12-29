@@ -52,7 +52,7 @@ Thao tác trên thư được ghi cục bộ trước và đưa vào hàng đợ
 | Thư | `set_keyword`, `move_message`, `delete_message`, `add_label`, `remove_label`, `set_pinned`, `archive_message`, `unarchive_message` (hoàn tác lưu trữ: về Inbox), `report_message {kind: spam\|phishing}`, `unreport_message {mailboxes, notjunk}` (hoàn tác báo cáo: bỏ `$junk`, về lại các thư mục cũ), `mark_not_junk` (đặt `$notjunk`, bỏ `$junk`, Junk → Inbox; chạy được ngoại tuyến), `unsubscribe`, `set_workflow` (hộp thư dùng chung) | `done` / `conflict` |
 | Tải | `load_body`, `open_server_hit` | `body` / `message` |
 | Đọc | `read_message` (giải mã, xác minh chữ ký, hiển thị an toàn EFAIL) | `reading {view: MessageView}` |
-| In | `export_print` (không cần dịch vụ in), `print_message` (qua `PrintService`) | `print {document, html}` |
+| In | `export_print` (không cần dịch vụ in), `print_message` (qua `PrintService`; trên Windows, trang mở trong trình duyệt và tự hiện hộp thoại In) | `print {document, html}` |
 | Đọc to | `start_read_aloud {account, message, locale?, rate?}`, `pause_read_aloud`, `resume_read_aloud`, `stop_read_aloud` | `done` |
 | Đọc chính tả | `start_dictation {locale?}`, `pause_dictation`, `stop_dictation`, `poll_dictation`, `apply_dictation {account, draft, target, cursor_char, text, is_final}` | `done`, `dictation_events {events}`, `dictation_applied {text, cursor_char}` |
 | Thư mục | `create_folder`, `rename_folder`, `move_folder`, `delete_folder` | `mailbox` / `done` |
@@ -114,7 +114,7 @@ Quy tắc Frontend phải tôn trọng:
 | `search_server {…, page}` | `server_hits` | Phần server tìm thêm, trừ kết quả đã có cục bộ |
 | `security_policy {account}` | `security_policy` | |
 | `student_templates` | `student_templates` | 4 mẫu thư sinh viên dựng sẵn |
-| `spell_check {account, draft}` | `spell_check {subject, body}` | `capability_missing {spell_checker}` khi chưa có `vs-proof-vi` |
+| `spell_check {account, draft}` | `spell_check {subject, body}` | `capability_missing {spell_checker}` khi chưa có bộ kiểm tra. Kết quả gồm cả từ có thật nhưng dùng nhầm (`bao cáo`) theo danh sách cụm từ của engine |
 | `salutation_check {account, draft}` | `salutation {missing}` | |
 | `message_text {account, message}` | `message_text {text}` | Văn bản sạch, **không giải mã**; `null` nếu thư có bất kỳ phần mã hóa nào. Dành cho agent / AI |
 | `immersive_reader {account, message}` | `immersive_reader {document: {text, config}}` | Chế độ đọc tập trung dùng nội dung thư đã tải. `config` có `font_scale_percent` và `line_spacing_percent` |
@@ -161,7 +161,7 @@ Mã không phụ thuộc ngôn ngữ; Frontend tự dịch. Nhóm chính:
 
 ## 7. AccountCapabilities
 
-`sieve`, `vacation_sieve` (trả lời tự động trên server), `delayed_send {max_seconds}`, `sharing`, `label_model` (`gmail_labels` / `imap_keywords` / `jmap_multi_mailbox`), `server_threading`, `push_mode`, `cloud_upload_limit`. UI ẩn hoặc làm mờ tính năng theo bảng này thay vì đoán theo nhà cung cấp.
+`sieve`, `vacation_sieve` (trả lời tự động trên server), `delayed_send {max_seconds}`, `sharing`, `label_model` (`gmail_labels` / `imap_keywords` / `jmap_multi_mailbox`), `server_threading`, `push_mode`, `cloud_upload_limit`, `max_message_size` (byte của thư sau mã hóa mà máy chủ nhận, không có khi máy chủ không báo). UI ẩn hoặc làm mờ tính năng theo bảng này thay vì đoán theo nhà cung cấp.
 
 ## 8. `vietmail-cli` — CLI headless
 
@@ -242,9 +242,11 @@ Trợ lý AI dùng port bất đồng bộ `vietmail_ports::AiProvider` (`summar
 
 Engine chỉ trích xuất tệp an toàn từ thư không mã hóa đã tải thân. Mỗi tệp tối đa 10 MiB, với ngân sách trích xuất 500 ms, giới hạn giải nén 16 MiB và tối đa 256 Ki ký tự đầu ra. Lỗi `limit_exceeded {text_extraction}` hoặc `invalid_input {attachment_text}` khiến engine bỏ qua nội dung tệp. Chỉ mục lấy tối đa 2 MiB văn bản đính kèm mỗi thư. Văn bản trích xuất và chỉ mục được giữ trong bộ nhớ.
 
-Bộ cài VietSoft ghi `suite-apps.json` cạnh kho dữ liệu để ánh xạ ứng dụng tới đường dẫn tuyệt đối của tệp `.exe`. Tệp mở bằng ứng dụng Suite được chép (kèm `Zone.Identifier`, `ZoneId=3`) vào `open-attachments/` trong thư mục dữ liệu.
+Ứng dụng Suite được tìm trong `state.json` của V-Launcher (`<launcher>/apps/<id>/<version>/<entry>`), đọc lại mỗi lần mở tệp. Ứng dụng do V-Launcher cài được mở với `FECO_APP_DATA_DIR` là `<launcher>/appdata/<id>`, cùng dữ liệu như khi mở từ V-Launcher. Tệp `suite-apps.json` cạnh kho dữ liệu là tùy chọn và được ưu tiên: tệp này ánh xạ ứng dụng tới đường dẫn tuyệt đối của tệp `.exe`. Tệp mở bằng ứng dụng Suite được chép (kèm `Zone.Identifier`, `ZoneId=3`) vào `open-attachments/` trong thư mục dữ liệu.
 
 ### VietCalendar
+
+Khi chưa có cấu hình bàn giao, "Mở trong VietCalendar" lưu sự kiện thành tệp `.ics` trong thư mục Tải xuống rồi khởi động VietCalendar đã cài; người dùng nhập tệp đó ở "Nhập / xuất .ics". Với tài khoản Gmail, người đã nối Google trong VietCalendar không cần nhập: cuộc họp đến qua Google Calendar.
 
 Bộ cài có thể ghi `<data-dir>/calendar-bridge.json` với một đường dẫn tuyệt đối đến thư mục tiếp nhận riêng của VietCalendar.
 

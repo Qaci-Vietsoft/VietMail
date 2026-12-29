@@ -1,0 +1,22 @@
+[package]
+name = "mailcraft-names"
+version.workspace = true
+edition.workspace = true
+license = "MIT OR Apache-2.0"
+publish = false
+description = "MailCraft's names: one list of Unicode's format characters, and the two steps a name takes, coming in and being shown"
+
+# Vendored from MailCraft (MIT OR Apache-2.0); its own lint set, not VietMail's stricter one.
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+too_many_arguments = "allow"
+type_complexity = "allow"
+
+[dependencies]
+
+[dev-dependencies]
+proptest = { workspace = true }

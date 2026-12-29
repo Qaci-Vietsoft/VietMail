@@ -81,4 +81,6 @@ jobs:
         run: cargo test --locked --no-fail-fast -p vietmail-platform-win -p vietmail-host -p vietmail-ui-egui
       - name: Show which Vietnamese language services this macOS has
         if: always()
-        run: cargo test --locked -p vietmail-platform-win -p vietmail-host -p vietmail-ui-egui --lib -- --show-output spell:: speech::
+        run: >-
+          cargo test --locked -p vietmail-platform-win -p vietmail-host -p vietmail-ui-egui --lib
+          -- --show-output spell:: speech::

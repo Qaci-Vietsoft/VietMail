@@ -16,7 +16,7 @@ Phân hệ **Email Core (Windows-first, pure Rust, UI-agnostic)** kết hợp ma
 
 ## Hướng dẫn sử dụng
 
-Dành cho người dùng VietMail 0.2.2 trên Windows và macOS. Phần sau mục này dành cho nhà phát triển.
+Dành cho người dùng VietMail 0.2.3 trên Windows, macOS và Linux. Phần sau mục này dành cho nhà phát triển.
 
 - [1. Cài đặt](#1-cài-đặt)
 - [2. Thêm tài khoản Gmail](#2-thêm-tài-khoản-gmail)
@@ -32,7 +32,7 @@ Dành cho người dùng VietMail 0.2.2 trên Windows và macOS. Phần sau mụ
 
 **Windows**
 
-1. Mở trang [Releases](https://github.com/Qaci-Vietsoft/VietMail/releases), tải `vietmail-0.2.2-windows-x64.zip`.
+1. Mở trang [Releases](https://github.com/Qaci-Vietsoft/VietMail/releases), tải `vietmail-0.2.3-windows-x64.zip`.
 2. Giải nén vào một thư mục, ví dụ `C:\VietMail`.
 3. Bấm đúp `vietmail-desktop.exe`.
 
@@ -41,10 +41,18 @@ Không cần cài thêm gì. Máy không có GPU hoặc đang dùng Remote Deskt
 
 **macOS** (11 trở lên, Apple Silicon hoặc Intel)
 
-1. Mở trang [Releases](https://github.com/Qaci-Vietsoft/VietMail/releases), tải `vietmail-0.2.2-macos-arm64.zip` (dùng cho cả Mac Intel).
+1. Mở trang [Releases](https://github.com/Qaci-Vietsoft/VietMail/releases), tải `vietmail-0.2.3-macos-arm64.zip` (dùng cho cả Mac Intel).
 2. Giải nén, kéo **VietMail** vào thư mục **Applications**, rồi mở.
 3. Bản thử nghiệm chưa có chữ ký Apple Developer nên macOS chặn lần mở đầu. Vào **System Settings** ›
    **Privacy & Security**, bấm **Open Anyway** ở dòng VietMail, rồi mở lại.
+
+**Linux** (x64, Ubuntu 22.04 hoặc bản tương đương trở lên)
+
+1. Mở trang [Releases](https://github.com/Qaci-Vietsoft/VietMail/releases), tải `vietmail-0.2.3-linux-x64.zip`.
+2. Giải nén vào một thư mục rồi chạy `./vietmail-desktop` trong Terminal ở thư mục đó.
+3. Máy cần GNOME Keyring hoặc KWallet đang chạy để lưu mật khẩu (Ubuntu, Fedora và KDE có sẵn).
+
+Bản Linux chưa có kiểm tra chính tả, đọc thư thành tiếng, đọc chính tả bằng giọng nói và S/MIME. OpenPGP dùng GnuPG.
 
 Trong hướng dẫn này, phím **Ctrl** là **⌘** trên máy Mac. macOS hỏi quyền khi VietMail cần gửi thông báo, dùng
 micrô hoặc nhận dạng giọng nói. Trên máy Mac, OpenPGP cần GPG Suite; ứng dụng VietSoft khác chưa mở được từ VietMail.
@@ -158,18 +166,19 @@ Với Gmail, **Bộ lọc** chỉ chạy khi VietMail đang mở và chỉ với
 | --- | --- |
 | **Cần đăng nhập lại** | Gmail: tạo mật khẩu ứng dụng mới, chọn **Nhập mật khẩu ứng dụng mới**. Tài khoản khác: **Cài đặt** › **Tài khoản**. |
 | **Mất kết nối** | Kiểm tra mạng. VietMail tự thử lại; nhấn **F5** để thử ngay. |
-| Không có gạch đỏ chính tả | Thêm Tiếng Việt vào ngôn ngữ của Windows (mục 4). Trên macOS, cần máy có từ điển tiếng Việt. |
+| Không có gạch đỏ chính tả | Thêm Tiếng Việt vào ngôn ngữ của Windows (mục 4). Trên macOS, cần máy có từ điển tiếng Việt. Bản Linux chưa có. |
 | Thư hẹn giờ chưa đi | Với Gmail, VietMail phải đang mở. Thư lỡ giờ được gửi khi mở lại. |
 | AI báo **Chưa bật Trợ lý AI** | Bật trong **Cài đặt** › **Trợ lý AI**. |
 | AI báo khóa không hợp lệ | Kiểm tra khóa API và số dư tài khoản API của bạn. |
-| Cửa sổ trắng hoặc không mở | Chạy `vietmail-desktop.exe --renderer glow` (macOS: `/Applications/VietMail.app/Contents/MacOS/vietmail-desktop --renderer glow` trong Terminal). |
+| Cửa sổ trắng hoặc không mở | Chạy `vietmail-desktop.exe --renderer glow` (macOS: `/Applications/VietMail.app/Contents/MacOS/vietmail-desktop --renderer glow` trong Terminal; Linux: `./vietmail-desktop --renderer glow`). |
+| Linux báo không lưu được mật khẩu | Mở khóa GNOME Keyring (ứng dụng **Mật khẩu và khóa**) hoặc KWallet, rồi thử lại. |
 
 Vẫn chưa được? Gửi cho nhóm phát triển: ảnh chụp màn hình, các bước đã làm và nội dung trong mục **Chi tiết** của thông báo lỗi.
 
 ### 9. Dữ liệu và quyền riêng tư
 
-- Thư, thư nháp và cài đặt lưu trên máy tại `%LOCALAPPDATA%\VietMail` (macOS: `~/Library/Application Support/VietMail`).
-- Mật khẩu ứng dụng và khóa API lưu trong Windows Credential Manager (macOS: Keychain), không lưu dạng chữ thường.
+- Thư, thư nháp và cài đặt lưu trên máy tại `%LOCALAPPDATA%\VietMail` (macOS: `~/Library/Application Support/VietMail`; Linux: `~/.local/share/VietMail`).
+- Mật khẩu ứng dụng và khóa API lưu trong Windows Credential Manager (macOS: Keychain; Linux: GNOME Keyring hoặc KWallet), không lưu dạng chữ thường.
 - VietMail kết nối trực tiếp tới Gmail; không có máy chủ trung gian nào đọc thư của bạn.
 - Gỡ tài khoản trong **Cài đặt** › **Tài khoản**. Để thu hồi quyền phía Google, xóa mật khẩu ứng dụng
   tại [myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords).
@@ -261,7 +270,7 @@ giữ nguyên hành vi. Không dùng tính năng này cho bản phát hành.
 ## Đóng gói phát hành Windows x64 cho V-Launcher (F-Eco)
 
 Bản phát hành cho V-Launcher (F-Eco) dùng manifest [`f-app.toml`](f-app.toml) (`id = "vietmail"`,
-`version = "0.2.2"`; trên `windows-x64`, `entry = "vietmail-desktop.exe"`) và **bản dựng thường**
+`version = "0.2.3"`; trên `windows-x64`, `entry = "vietmail-desktop.exe"`) và **bản dựng thường**
 (không bật `preview-profile`) để ứng dụng nhận `FECO_APP_DATA_DIR`, hiển thị tiêu đề cửa sổ
 `VietMail` và trao đổi mã khởi chạy `FECO_LAUNCH_CODE` ở nền.
 
@@ -344,12 +353,18 @@ Workflow [`macos.yml`](.github/workflows/macos.yml) dựng, đóng gói và ch�
 `main` thay đổi; gói `vietmail-<phiên bản>-macos-arm64.zip` nằm trong mục Artifacts của lượt chạy. Tự đóng gói
 trên máy Mac: xem đầu tệp [`scripts/package-macos.sh`](scripts/package-macos.sh). Gói chỉ ký ad hoc, chưa notarize.
 
+## Đóng gói bản Linux
+
+Workflow [`linux.yml`](.github/workflows/linux.yml) dựng trên Ubuntu 22.04, đóng gói, mở thử và chạy test. Tự đóng gói trên
+máy Linux: xem đầu tệp [`scripts/package-linux.sh`](scripts/package-linux.sh). Test cần kho khóa và màn hình, nên chạy qua
+[`scripts/test-linux.sh`](scripts/test-linux.sh), ví dụ `scripts/test-linux.sh cargo test --workspace`.
+
 ## Phát hành
 
 1. Đổi phiên bản trong `Cargo.toml`, `f-app.toml` và README; chạy `cargo update --workspace` để cập nhật `Cargo.lock`.
 2. Thêm mục `## <phiên bản> (<ngày>)` vào [`CHANGELOG.md`](CHANGELOG.md); mục này thành ghi chú phát hành.
-3. Khi `main` qua CI, đẩy tag `v<phiên bản>`. Workflow [`release.yml`](.github/workflows/release.yml) dựng gói Windows và
-   macOS, chạy test macOS, rồi đăng cả hai gói cùng `SHA256SUMS.txt` lên GitHub Releases dưới dạng bản thử nghiệm.
+3. Khi `main` qua CI, đẩy tag `v<phiên bản>`. Workflow [`release.yml`](.github/workflows/release.yml) dựng gói Windows,
+   macOS và Linux, chạy test macOS và Linux, rồi đăng cả ba gói cùng `SHA256SUMS.txt` lên GitHub Releases dưới dạng bản thử nghiệm.
 
 ## Kiểm tra Spec với OpenSpec CLI
 

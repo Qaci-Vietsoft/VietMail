@@ -1,0 +1,89 @@
+name: Linux build
+
+on:
+  push:
+    branches: [main, linux-build]
+  workflow_dispatch:
+  workflow_call:
+
+concurrency:
+  group: linux-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  app:
+    # The programs run on this system's glibc (2.35) and newer ones.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install --profile minimal --no-self-update
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Build
+        run: cargo build --release --locked -p vietmail-ui-egui -p vietmail-cli -p vietmail-mcp
+      - name: Package
+        run: scripts/package-linux.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VietMail-linux
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS-linux.txt
+          if-no-files-found: error
+      - name: Install a desktop session for the checks
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dbus gnome-keyring xvfb x11-utils imagemagick \
+            libxkbcommon-x11-0 libegl1 libgl1 libgl1-mesa-dri
+      - name: Check that the packaged app opens the sample mailbox and stays open
+        run: |
+          mkdir -p smoke/data packaged
+          unzip -q dist/*.zip -d packaged
+          packaged/vietmail-cli --data-dir "$PWD/smoke/data" demo seed
+          scripts/test-linux.sh bash -c '
+            packaged/vietmail-desktop --data-dir "$PWD/smoke/data" > smoke/output.txt 2>&1 &
+            pid=$!
+            sleep 15
+            xwininfo -root -tree | grep VietMail
+            import -window root smoke/screen.png
+            cat smoke/output.txt
+            kill -0 "$pid"
+            # A second launch brings the open window forward and ends.
+            timeout 10 packaged/vietmail-desktop --data-dir "$PWD/smoke/data"
+            kill "$pid"
+          '
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-linux
+          path: smoke
+          if-no-files-found: ignore
+
+  tests:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install --profile minimal --component clippy --no-self-update
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Install a desktop session for the tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dbus gnome-keyring gnupg xvfb
+      - name: Lint what is built for Linux
+        run: >-
+          cargo clippy --locked --all-targets -p vietmail-platform-win -p vietmail-host -p vietmail-ui-egui
+          -p vietmail-cli -p vietmail-mcp -- -D warnings
+      - name: Test the Linux adapters, the host and the desktop app
+        run: >-
+          scripts/test-linux.sh cargo test --locked --no-fail-fast
+          -p vietmail-platform-win -p vietmail-host -p vietmail-ui-egui

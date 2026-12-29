@@ -400,7 +400,7 @@ function Test-FAppManifest([hashtable]$Parsed, [string]$ExpectedVersion) {
         $os = [string]$p['os']
         $arch = [string]$p['arch']
         $entry = [string]$p['entry']
-        if (@('windows', 'macos') -notcontains $os) { $errors.Add("platforms[$i].os invalid: $os") }
+        if (@('windows', 'macos', 'linux') -notcontains $os) { $errors.Add("platforms[$i].os invalid: $os") }
         if (@('x64', 'arm64') -notcontains $arch) { $errors.Add("platforms[$i].arch invalid: $arch") }
         if (-not (Test-SafeEntry $entry)) { $errors.Add("platforms[$i].entry unsafe: $entry") }
         $key = "$os-$arch"

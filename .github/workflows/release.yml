@@ -1,4 +1,4 @@
-# Builds the Windows and macOS packages and publishes them on the tag's GitHub release (a pre-release),
+# Builds the Windows, macOS and Linux packages and publishes them on the tag's GitHub release (a pre-release),
 # with SHA256SUMS.txt. The packages are named <app-id>-<version>-<platform>.zip, as for every VietSoft app.
 # To release: set the version in Cargo.toml and f-app.toml, add its section to CHANGELOG.md (it becomes
 # the release notes), then push the tag v<version>.
@@ -35,6 +35,10 @@ jobs:
     needs: version
     uses: ./.github/workflows/macos.yml
 
+  linux:
+    needs: version
+    uses: ./.github/workflows/linux.yml
+
   windows:
     needs: version
     runs-on: windows-latest
@@ -61,7 +65,7 @@ jobs:
 
   publish:
     if: github.ref_type == 'tag'
-    needs: [version, macos, windows]
+    needs: [version, macos, linux, windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -78,9 +82,11 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           cd packages
-          sha256sum --check SHA256SUMS-macos.txt
-          sha256sum "vietmail-$VERSION-windows-x64.zip" "vietmail-$VERSION-macos-arm64.zip" | tee SHA256SUMS.txt
+          sha256sum --check SHA256SUMS-macos.txt SHA256SUMS-linux.txt
+          sha256sum "vietmail-$VERSION-windows-x64.zip" "vietmail-$VERSION-macos-arm64.zip" \
+            "vietmail-$VERSION-linux-x64.zip" | tee SHA256SUMS.txt
           awk -v heading="## $VERSION " 'index($0, heading) == 1 { on = 1; next } on && /^## / { exit } on' ../CHANGELOG.md > notes.md
           gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease \
-            --title "VietMail v$VERSION — Windows và macOS" --notes-file notes.md \
-            "vietmail-$VERSION-windows-x64.zip" "vietmail-$VERSION-macos-arm64.zip" SHA256SUMS.txt
+            --title "VietMail v$VERSION — Windows, macOS và Linux" --notes-file notes.md \
+            "vietmail-$VERSION-windows-x64.zip" "vietmail-$VERSION-macos-arm64.zip" \
+            "vietmail-$VERSION-linux-x64.zip" SHA256SUMS.txt

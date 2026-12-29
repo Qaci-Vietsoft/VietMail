@@ -79,3 +79,6 @@ jobs:
           cache-on-failure: true
       - name: Test the macOS adapters, the host and the desktop app
         run: cargo test --locked --no-fail-fast -p vietmail-platform-win -p vietmail-host -p vietmail-ui-egui
+      - name: Show which Vietnamese language services this macOS has
+        if: always()
+        run: cargo test --locked -p vietmail-platform-win -p vietmail-host -p vietmail-ui-egui --lib -- --show-output spell:: speech::

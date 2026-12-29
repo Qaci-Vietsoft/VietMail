@@ -205,17 +205,22 @@ impl KeyProvider for KeychainCertStore {
     }
 
     fn sign_digest(&self, key: &KeyHandle, algorithm: SignatureAlgorithm, digest: &[u8]) -> Result<Vec<u8>, ErrorCode> {
-        let (algorithm, ecdsa_half) = match algorithm {
-            SignatureAlgorithm::RsaPkcs1Sha256 => (Algorithm::RSASignatureDigestPKCS1v15SHA256, None),
-            SignatureAlgorithm::RsaPkcs1Sha384 => (Algorithm::RSASignatureDigestPKCS1v15SHA384, None),
-            SignatureAlgorithm::RsaPkcs1Sha512 => (Algorithm::RSASignatureDigestPKCS1v15SHA512, None),
+        let (algorithm, digest_len, ecdsa_half) = match algorithm {
+            SignatureAlgorithm::RsaPkcs1Sha256 => (Algorithm::RSASignatureDigestPKCS1v15SHA256, 32, None),
+            SignatureAlgorithm::RsaPkcs1Sha384 => (Algorithm::RSASignatureDigestPKCS1v15SHA384, 48, None),
+            SignatureAlgorithm::RsaPkcs1Sha512 => (Algorithm::RSASignatureDigestPKCS1v15SHA512, 64, None),
             // The salt is as long as the digest: 32 bytes.
-            SignatureAlgorithm::RsaPssSha256 => (Algorithm::RSASignatureDigestPSSSHA256, None),
-            SignatureAlgorithm::EcdsaP256Sha256 => (Algorithm::ECDSASignatureDigestX962SHA256, Some(32)),
-            SignatureAlgorithm::EcdsaP384Sha384 => (Algorithm::ECDSASignatureDigestX962SHA384, Some(48)),
+            SignatureAlgorithm::RsaPssSha256 => (Algorithm::RSASignatureDigestPSSSHA256, 32, None),
+            SignatureAlgorithm::EcdsaP256Sha256 => (Algorithm::ECDSASignatureDigestX962SHA256, 32, Some(32)),
+            SignatureAlgorithm::EcdsaP384Sha384 => (Algorithm::ECDSASignatureDigestX962SHA384, 48, Some(48)),
             SignatureAlgorithm::Ed25519 => return Err(ErrorCode::CryptoUnsupported { feature: CryptoFeature::KeyType }),
         };
-        let signature = keys::sign(&self.private_key(key)?, algorithm, digest, key_store())?;
+        let key = self.private_key(key)?;
+        // The file keychain signs a digest of any length; such a signature would mean nothing.
+        if digest.len() != digest_len {
+            return Err(key_store());
+        }
+        let signature = keys::sign(&key, algorithm, digest, key_store())?;
         match ecdsa_half {
             Some(half) => der::ecdsa_raw(&signature, half).ok_or_else(key_store),
             None => Ok(signature),

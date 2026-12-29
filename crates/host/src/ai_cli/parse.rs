@@ -50,19 +50,23 @@ const MAX_DETAIL: usize = 300;
 const MAX_FALLBACK_MODELS: usize = 16;
 
 /// Where the tools are looked for, in order: `PATH`, then npm's global folder (`%APPDATA%\npm`:
-/// an app started by double-click may not get the terminal's `PATH`), then `~/.local/bin`.
+/// an app started by double-click may not get the terminal's `PATH`), then `~/.local/bin`, then
+/// on macOS the folders of [`mac_dirs`].
 #[derive(Debug, Clone, Default)]
 pub struct SearchDirs {
     pub path: Option<OsString>,
     pub appdata: Option<PathBuf>,
     pub home: Option<PathBuf>,
+    pub extra: Vec<PathBuf>,
 }
 
 impl SearchDirs {
     /// From this process's environment.
     #[must_use]
     pub fn from_env() -> Self {
-        Self { path: env::var_os("PATH"), appdata: env::var_os("APPDATA").map(PathBuf::from), home: home_dir() }
+        let home = home_dir();
+        let extra = if cfg!(target_os = "macos") { mac_dirs(home.as_deref(), subfolders) } else { Vec::new() };
+        Self { path: env::var_os("PATH"), appdata: env::var_os("APPDATA").map(PathBuf::from), home, extra }
     }
 
     fn dirs(&self) -> Vec<PathBuf> {
@@ -73,10 +77,66 @@ impl SearchDirs {
         if let Some(home) = &self.home {
             dirs.push(home.join(".local").join("bin"));
         }
+        dirs.extend(self.extra.iter().cloned());
         // A relative entry (`.`, empty) would resolve against whatever folder is current.
         dirs.retain(|d| d.is_absolute());
         dirs
     }
+
+    /// The `PATH` for a tool at `program`: its own folder first, then the inherited one, then the
+    /// folder of `node` when none of those has it, then the system's. npm installs its tools as
+    /// `#!/usr/bin/env node` scripts, which do not start without it.
+    #[cfg(any(unix, test))]
+    pub fn child_path(&self, program: &Path, is_file: impl Fn(&Path) -> bool) -> Option<OsString> {
+        let mut path: Vec<PathBuf> = program.parent().map(Path::to_path_buf).into_iter().collect();
+        path.extend(self.path.as_ref().map(|p| env::split_paths(p).collect::<Vec<_>>()).unwrap_or_default());
+        // A relative entry would resolve against the folder the tool runs in.
+        path.retain(|d| d.is_absolute());
+        let has_node = |dir: &PathBuf| is_file(&dir.join("node"));
+        if !path.iter().any(has_node) {
+            path.extend(self.dirs().into_iter().find(has_node));
+        }
+        path.extend(["/usr/bin", "/bin", "/usr/sbin", "/sbin"].map(PathBuf::from));
+        let mut unique: Vec<PathBuf> = Vec::with_capacity(path.len());
+        for dir in path {
+            if !unique.contains(&dir) {
+                unique.push(dir);
+            }
+        }
+        env::join_paths(unique).ok()
+    }
+}
+
+/// Where the tools and `node` are on a Mac. An app opened from the Dock gets only the system's
+/// folders in its `PATH`, none of the ones a terminal adds: Homebrew (Apple silicon, then Intel),
+/// MacPorts, Claude Code's own installer, npm, Volta, Bun and pnpm, then the Node versions nvm and
+/// fnm keep (fnm's default first, then the newest).
+pub fn mac_dirs(home: Option<&Path>, subfolders: impl Fn(&Path) -> Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"].map(PathBuf::from).into();
+    let Some(home) = home else { return dirs };
+    dirs.extend([".claude/local", ".npm-global/bin", ".volta/bin", ".bun/bin", "Library/pnpm"].map(|d| home.join(d)));
+    let versions = |dir: PathBuf| {
+        let mut found: Vec<_> = subfolders(&dir).into_iter().filter_map(|d| Some((node_version(&d)?, d))).collect();
+        found.sort_by_key(|(version, _)| std::cmp::Reverse(*version));
+        found.into_iter().map(|(_, d)| d)
+    };
+    dirs.extend(versions(home.join(".nvm/versions/node")).map(|d| d.join("bin")));
+    for fnm in [home.join(".local/share/fnm"), home.join("Library/Application Support/fnm")] {
+        dirs.push(fnm.join("aliases/default/bin"));
+        dirs.extend(versions(fnm.join("node-versions")).map(|d| d.join("installation/bin")));
+    }
+    dirs
+}
+
+/// `v22.11.0` → `(22, 11, 0)`.
+fn node_version(dir: &Path) -> Option<(u32, u32, u32)> {
+    let mut parts = dir.file_name()?.to_str()?.strip_prefix('v')?.split('.').map(|n| n.parse().ok());
+    Some((parts.next()??, parts.next()??, parts.next()??))
+}
+
+/// What is in `dir` (nothing when it cannot be read).
+fn subfolders(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir).map(|entries| entries.flatten().map(|e| e.path()).collect()).unwrap_or_default()
 }
 
 /// The user's home folder (`USERPROFILE` on Windows, `HOME` elsewhere).
@@ -659,6 +719,7 @@ mod tests {
             path: Some(env::join_paths([PathBuf::from("relative"), abs("sys")]).unwrap()),
             appdata: Some(abs("AppData/Roaming")),
             home: Some(abs("home")),
+            extra: Vec::new(),
         };
         let npm = abs("AppData/Roaming").join("npm");
         // npm's extension-less shell script is never picked on Windows.
@@ -681,6 +742,83 @@ mod tests {
             locate(AiCliTool::Gemini, &dirs, false, only(vec![sys.join("gemini")])).unwrap(),
             sys.join("gemini")
         );
+    }
+
+    #[test]
+    fn a_mac_is_searched_where_installers_put_the_tools_with_the_newest_node_first() {
+        let home = Path::new("/Users/alice");
+        let installed = |dir: &Path| {
+            let names: &[&str] = match dir.to_str().unwrap().replace('\\', "/").as_str() {
+                "/Users/alice/.nvm/versions/node" => &["v9.11.2", "v22.3.0", ".DS_Store", "v22.11.0"],
+                "/Users/alice/.local/share/fnm/node-versions" => &["v20.1.0"],
+                _ => &[],
+            };
+            names.iter().map(|n| dir.join(n)).collect()
+        };
+        let dirs: Vec<String> =
+            mac_dirs(Some(home), installed).iter().map(|d| d.to_str().unwrap().replace('\\', "/")).collect();
+        assert_eq!(
+            dirs,
+            [
+                "/opt/homebrew/bin",
+                "/usr/local/bin",
+                "/opt/local/bin",
+                "/Users/alice/.claude/local",
+                "/Users/alice/.npm-global/bin",
+                "/Users/alice/.volta/bin",
+                "/Users/alice/.bun/bin",
+                "/Users/alice/Library/pnpm",
+                "/Users/alice/.nvm/versions/node/v22.11.0/bin",
+                "/Users/alice/.nvm/versions/node/v22.3.0/bin",
+                "/Users/alice/.nvm/versions/node/v9.11.2/bin",
+                "/Users/alice/.local/share/fnm/aliases/default/bin",
+                "/Users/alice/.local/share/fnm/node-versions/v20.1.0/installation/bin",
+                "/Users/alice/Library/Application Support/fnm/aliases/default/bin",
+            ]
+        );
+        assert_eq!(mac_dirs(None, |_| Vec::new()).len(), 3, "without a home only the shared folders");
+    }
+
+    #[test]
+    fn path_then_local_bin_then_the_extra_folders_decide_which_tool_runs() {
+        let (sys, local, brew) = (abs("sys"), abs("home").join(".local").join("bin"), abs("opt/homebrew/bin"));
+        let dirs = SearchDirs {
+            path: Some(sys.clone().into_os_string()),
+            appdata: None,
+            home: Some(abs("home")),
+            extra: vec![brew.clone(), PathBuf::from("relative")],
+        };
+        let everywhere: Vec<PathBuf> = [&brew, &local, &sys].map(|d| d.join("claude")).into();
+        for (missing, expected) in [&sys, &local, &brew].into_iter().enumerate() {
+            let left = everywhere.get(..everywhere.len() - missing).unwrap();
+            let found = locate(AiCliTool::Claude, &dirs, false, |p| left.iter().any(|f| f == p));
+            assert_eq!(found, Some(expected.join("claude")));
+        }
+        let relative = Path::new("relative").join("claude");
+        assert_eq!(locate(AiCliTool::Claude, &dirs, false, |p| p == relative), None);
+    }
+
+    #[test]
+    fn a_tool_gets_a_path_with_its_own_folder_and_node() {
+        let (sys, npm, brew) = (abs("sys"), abs("home/.npm-global/bin"), abs("opt/homebrew/bin"));
+        let dirs = SearchDirs {
+            path: Some(env::join_paths([PathBuf::from("relative"), sys.clone()]).unwrap()),
+            appdata: None,
+            home: None,
+            extra: vec![npm.clone(), brew.clone()],
+        };
+        let path = |node: &Path| -> Vec<PathBuf> {
+            let path = dirs.child_path(&npm.join("gemini"), |p| p == node.join("node")).unwrap();
+            env::split_paths(&path).collect()
+        };
+        assert_eq!(path(&brew).get(..3).unwrap(), [npm.clone(), sys.clone(), brew.clone()]);
+        // Already within reach: nothing is added, and the user's own order stays.
+        for node in [&sys, &npm] {
+            let path = path(node);
+            assert_eq!(path.get(..2).unwrap(), [npm.clone(), sys.clone()]);
+            assert!(!path.contains(&brew));
+        }
+        assert_eq!(path(&brew).last(), Some(&PathBuf::from("/sbin")));
     }
 
     fn abs(p: &str) -> PathBuf {

@@ -24,7 +24,8 @@
 //!   time bounded ([`ASK_TIMEOUT`]);
 //! - is stopped with its whole process tree when it times out or its caller drops the future
 //!   (the user pressed "Dừng"): npm installs `.cmd` shims, so the real tool runs as a child of
-//!   `cmd.exe` and ending `cmd.exe` alone would leave it running.
+//!   `cmd.exe` and ending `cmd.exe` alone would leave it running. On macOS a tool gets a process
+//!   group of its own, and the group is ended.
 //!
 //! Claude Code answers word by word ([`AiCli::stream`]) and can be started ahead of the question
 //! ([`AiCli::keep_warm`]): one spare process waits, signed in and loaded, for its one message,
@@ -226,7 +227,7 @@ impl AiCli {
     /// Where `tool` is installed.
     #[must_use]
     pub fn locate(tool: AiCliTool) -> Option<PathBuf> {
-        parse::locate(tool, &parse::SearchDirs::from_env(), cfg!(windows), Path::is_file)
+        parse::locate(tool, &parse::SearchDirs::from_env(), cfg!(windows), runnable)
     }
 
     /// Every tool, checked at the same time, in [`AiCliTool::ALL`] order.
@@ -565,6 +566,17 @@ enum RunError {
     Io(String),
 }
 
+/// Whether `path` is a file this user may start.
+fn runnable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    path.is_file()
+}
+
 /// Runs `program` with `args` in a new empty folder, writes `stdin` and reads its output; see
 /// [`finish`].
 async fn run<R>(
@@ -602,6 +614,14 @@ fn start(program: &Path, args: impl FnOnce(&Path) -> Vec<OsString>, env: &[(&str
         .kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
+    #[cfg(unix)]
+    {
+        // A group of its own, so that `end_tree` reaches what the tool starts and nothing else.
+        cmd.process_group(0);
+        if let Some(path) = parse::SearchDirs::from_env().child_path(program, runnable) {
+            cmd.env("PATH", path);
+        }
+    }
     let mut child = cmd.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound { RunError::NotFound } else { RunError::Io(e.to_string()) }
     })?;
@@ -713,7 +733,7 @@ impl Drop for Tree {
             return;
         }
         // `id()` is `None` once the child was reaped: its id may then belong to another process.
-        #[cfg(windows)]
+        #[cfg(any(windows, unix))]
         if let Some(pid) = self.child.id() {
             end_tree(pid);
         }
@@ -733,6 +753,18 @@ fn end_tree(pid: u32) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
+        .status();
+}
+
+/// Ends the process group `pid` leads. The leader was not reaped yet, so the number is still its
+/// own. `kill` is the system's program, never one found on `PATH`.
+#[cfg(unix)]
+fn end_tree(pid: u32) {
+    let _ = std::process::Command::new("/bin/kill")
+        .args(["-KILL", "--", &format!("-{pid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status();
 }
 
@@ -817,6 +849,158 @@ mod tests {
         assert_eq!(cli.ask(AiCliTool::Codex, "--yolo", "ok?", AiTask::Test).await, Err(AiCliError::InvalidRequest));
         let long = "a".repeat(MAX_PROMPT + 1);
         assert_eq!(cli.ask(AiCliTool::Claude, "", &long, AiTask::Test).await, Err(AiCliError::InvalidRequest));
+    }
+
+    /// An npm-like shim: a script, with the real work in a grandchild.
+    #[cfg(unix)]
+    mod unix_shim {
+        use std::os::unix::fs::PermissionsExt;
+
+        use super::super::*;
+
+        fn shim(dir: &Path, name: &str, body: &str) -> PathBuf {
+            let path = dir.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        }
+
+        /// Writes the folder it runs in and the id of a grandchild that outlives the test when
+        /// nothing ends it.
+        fn slow_shim(dir: &Path) -> (PathBuf, PathBuf) {
+            let marker = dir.join("marker.txt");
+            let temp = dir.join("marker.tmp");
+            let body = format!(
+                "sleep 60 &\n{{ pwd; echo $!; }} > '{}'\nmv '{}' '{}'\nwait",
+                temp.display(),
+                temp.display(),
+                marker.display()
+            );
+            (shim(dir, "slow-tool", &body), marker)
+        }
+
+        fn alive(pid: &str) -> bool {
+            std::process::Command::new("/bin/kill").args(["-0", pid]).stderr(Stdio::null()).status().unwrap().success()
+        }
+
+        async fn within_ten_seconds(done: impl Fn() -> bool) -> bool {
+            for _ in 0..100 {
+                if done() {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            false
+        }
+
+        /// The grandchild ended and the work folder is gone.
+        async fn ended(marker: &Path) {
+            let text = std::fs::read_to_string(marker).unwrap();
+            let (work, pid) = text.trim().split_once('\n').unwrap();
+            let work = Path::new(work);
+            assert!(work.file_name().unwrap().to_string_lossy().starts_with("vietmail-ai-"), "{work:?}");
+            assert!(within_ten_seconds(|| !alive(pid)).await, "{pid} still runs: the process tree was not ended");
+            assert!(within_ten_seconds(|| !work.exists()).await, "{work:?} still there");
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn the_question_goes_through_stdin_intact_and_the_folder_starts_empty() {
+            let bin = tempfile::tempdir().unwrap();
+            let echo = shim(bin.path(), "echo-tool", "ls -A\ncat");
+            let question = "Câu hỏi & \"trích dẫn\" | $PATH `x` <y>\nDòng hai";
+            let (out, ()) = run(&echo, &[], question.as_bytes(), Duration::from_secs(20), |_| Ok(())).await.unwrap();
+            assert!(out.success, "{out:?}");
+            assert_eq!(out.stdout, question);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_tool_finds_the_interpreter_installed_beside_it() {
+            let bin = tempfile::tempdir().unwrap();
+            shim(bin.path(), "node", "echo \"node ran $1\"");
+            let tool = bin.path().join("npm-tool");
+            std::fs::write(&tool, "#!/usr/bin/env node\n").unwrap();
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let (out, ()) = run(&tool, &[], b"", Duration::from_secs(20), |_| Ok(())).await.unwrap();
+            assert!(out.success && out.stdout.starts_with("node ran "), "{out:?}");
+        }
+
+        #[test]
+        fn a_file_that_may_not_be_run_is_not_a_tool() {
+            let bin = tempfile::tempdir().unwrap();
+            let tool = shim(bin.path(), "claude", "");
+            assert!(runnable(&tool));
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(!runnable(&tool) && !runnable(bin.path()));
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_timeout_ends_the_grandchild_and_removes_the_work_folder() {
+            let bin = tempfile::tempdir().unwrap();
+            let (slow, marker) = slow_shim(bin.path());
+            let result = run(&slow, &[], b"", Duration::from_secs(3), |_| Ok(())).await;
+            assert!(matches!(result, Err(RunError::TimedOut)), "{result:?}");
+            ended(&marker).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn dropping_the_request_ends_the_grandchild_too() {
+            let bin = tempfile::tempdir().unwrap();
+            let (slow, marker) = slow_shim(bin.path());
+            // The user pressed "Dừng": the caller drops the future.
+            let request = run(&slow, &[], b"", Duration::from_secs(120), |_| Ok(()));
+            assert!(tokio::time::timeout(Duration::from_secs(3), request).await.is_err());
+            ended(&marker).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn output_beyond_the_limit_is_refused() {
+            let bin = tempfile::tempdir().unwrap();
+            let big = bin.path().join("big.txt");
+            std::fs::write(&big, vec![b'x'; MAX_OUTPUT + 10]).unwrap();
+            let noisy = shim(bin.path(), "noisy-tool", &format!("cat '{}'", big.display()));
+            let result = run(&noisy, &[], b"", Duration::from_secs(20), |_| Ok(())).await;
+            assert!(matches!(result, Err(RunError::TooLarge)), "{result:?}");
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_spare_waits_for_its_question_and_hands_the_answer_over_line_by_line() {
+            let bin = tempfile::tempdir().unwrap();
+            let echo = shim(bin.path(), "spare-tool", "exec cat");
+            let cli = AiCli::default();
+            cli.spawn_spare(AccountId::new(), echo.clone(), "m".into(), Instant::now() + Duration::from_secs(60));
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            assert!(cli.take_spare(&echo, "other-model").is_none(), "only a spare for the same model is used");
+            let spare = cli.take_spare(&echo, "m").expect("still waiting after 1.5 s");
+            let mut lines = Vec::new();
+            let mut on_line = |l: &str| lines.push(l.trim().to_owned());
+            let (out, ()) =
+                finish(spare.started, "một\nhai\n".as_bytes(), Duration::from_secs(5), &mut on_line, |_| Ok(()))
+                    .await
+                    .unwrap();
+            assert!(out.success);
+            assert_eq!(lines, ["một", "hai"]);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn an_unwanted_spare_is_ended_with_its_tree_and_its_folder() {
+            let bin = tempfile::tempdir().unwrap();
+            let (waiting, marker) = slow_shim(bin.path());
+            let cli = AiCli::default();
+            cli.spawn_spare(AccountId::new(), waiting.clone(), "m".into(), Instant::now() + Duration::from_secs(3));
+            assert!(cli.has_spare());
+            assert!(within_ten_seconds(|| marker.exists()).await);
+            // No one asked for it again: ended once its idle time is over.
+            ended(&marker).await;
+            assert!(!cli.has_spare());
+
+            std::fs::remove_file(&marker).unwrap();
+            cli.spawn_spare(AccountId::new(), waiting, "m".into(), Instant::now() + Duration::from_secs(60));
+            assert!(within_ten_seconds(|| marker.exists()).await);
+            // The app closes.
+            cli.shutdown();
+            assert!(!cli.has_spare());
+            ended(&marker).await;
+        }
     }
 
     /// A `.cmd` shim like npm's: the real work runs in a grandchild under `cmd.exe`.

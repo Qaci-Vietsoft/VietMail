@@ -130,6 +130,22 @@ impl HostOptions {
             spell_checker: Some(Arc::new(vietmail_platform_win::spell::MacSpellChecker)),
         }
     }
+
+    /// The Linux set-up: the desktop's keyring for secrets, `gpg-agent` when GnuPG is there, the
+    /// distribution's certificates for TLS. S/MIME and spelling have no adapter there.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn linux(data_dir: PathBuf, background: bool) -> Self {
+        let pgp = vietmail_platform_win::gpg_agent::GpgAgent::discover().map(|agent| Arc::new(agent) as _);
+        Self {
+            data_dir,
+            secrets: Arc::new(vietmail_platform_win::keyring::Keyring::default()),
+            crypto: Some(CryptoDeps { smime: None, pgp }),
+            trust: TrustAnchors::Platform,
+            background,
+            spell_checker: None,
+        }
+    }
 }
 
 /// An account to add.
@@ -218,18 +234,15 @@ impl Host {
             .or(fallback_spell);
         let open_dir = data_dir.join(OPEN_ATTACHMENTS_DIR);
         std::fs::create_dir_all(&open_dir)?;
-        #[cfg(any(windows, target_os = "macos"))]
         let attachment_writer: Option<Arc<dyn vietmail_ports::AttachmentFileWriter>> =
             Some(Arc::new(vietmail_platform_win::motw::MotwFileWriter));
-        #[cfg(not(any(windows, target_os = "macos")))]
-        let attachment_writer: Option<Arc<dyn vietmail_ports::AttachmentFileWriter>> = None;
         #[cfg(windows)]
         let speech: Option<Arc<dyn vietmail_ports::SpeechEngine>> =
             Some(Arc::new(vietmail_platform_win::speech::WindowsSpeech::default()));
         #[cfg(target_os = "macos")]
         let speech: Option<Arc<dyn vietmail_ports::SpeechEngine>> =
             Some(Arc::new(vietmail_platform_win::speech::MacSpeech::default()));
-        #[cfg(not(any(windows, target_os = "macos")))]
+        #[cfg(target_os = "linux")]
         let speech = None;
         #[cfg(windows)]
         let notifier = background.then(|| {
@@ -237,7 +250,6 @@ impl Host {
             let render = Arc::new(render_notification);
             Arc::new(ToastNotifier::new(vietmail_platform_win::notifier::APP_ID, render)) as Arc<dyn vietmail_ports::Notifier>
         });
-        #[cfg(any(windows, target_os = "macos"))]
         let print_service = background.then(|| {
             Arc::new(vietmail_platform_win::print::PagePrintService::default()) as Arc<dyn vietmail_ports::PrintService>
         });
@@ -246,10 +258,11 @@ impl Host {
             let render = Arc::new(render_notification);
             Arc::new(vietmail_platform_win::notifier::CenterNotifier::new(render)) as Arc<dyn vietmail_ports::Notifier>
         });
-        #[cfg(not(any(windows, target_os = "macos")))]
-        let notifier = None;
-        #[cfg(not(any(windows, target_os = "macos")))]
-        let print_service = None;
+        #[cfg(target_os = "linux")]
+        let notifier = background.then(|| {
+            let render = Arc::new(render_notification);
+            Arc::new(vietmail_platform_win::notifier::DesktopNotifier::new(render)) as Arc<dyn vietmail_ports::Notifier>
+        });
         let ai_cli = Arc::new(ai_cli::AiCli::default());
         let router = Arc::new(ai_cli::AiRouter::new(Arc::clone(&ai), Arc::clone(&ai_cli)));
         let engine = EngineFacade::new(
@@ -600,15 +613,25 @@ fn imap_name(server: &ServerMailboxRef) -> Option<&str> {
 }
 
 /// The launcher-provided directory, or for a standalone launch `%LOCALAPPDATA%\VietMail`
-/// (macOS: `~/Library/Application Support/VietMail`).
+/// (macOS: `~/Library/Application Support/VietMail`; Linux: `~/.local/share/VietMail`, or under
+/// `XDG_DATA_HOME`).
 #[must_use]
 pub fn default_data_dir() -> PathBuf {
-    let base = if cfg!(target_os = "macos") {
-        std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Application Support").into_os_string())
-    } else {
+    resolve_data_dir(std::env::var_os("FECO_APP_DATA_DIR"), user_data_dir())
+}
+
+/// The folder where this system keeps the user's application data.
+#[must_use]
+pub fn user_data_dir() -> Option<OsString> {
+    let in_home = |dir: &str| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(dir).into_os_string());
+    if cfg!(windows) {
         std::env::var_os("LOCALAPPDATA")
-    };
-    resolve_data_dir(std::env::var_os("FECO_APP_DATA_DIR"), base)
+    } else if cfg!(target_os = "macos") {
+        in_home("Library/Application Support")
+    } else {
+        // The XDG specification has a relative path ignored.
+        std::env::var_os("XDG_DATA_HOME").filter(|dir| std::path::Path::new(dir).is_absolute()).or_else(|| in_home(".local/share"))
+    }
 }
 
 fn resolve_data_dir(feco_dir: Option<OsString>, local_app_data: Option<OsString>) -> PathBuf {
@@ -618,7 +641,6 @@ fn resolve_data_dir(feco_dir: Option<OsString>, local_app_data: Option<OsString>
     local_app_data.map_or_else(|| PathBuf::from("VietMail"), |dir| PathBuf::from(dir).join("VietMail"))
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn render_notification(notice: &vietmail_ports::Notification) -> (String, String) {
     use vietmail_ports::NotificationKind;
     let body = match &notice.kind {

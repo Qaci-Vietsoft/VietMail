@@ -1142,6 +1142,15 @@ impl DesktopApp {
             let ctx = ctx.clone();
             vietmail_platform_win::notifier::on_activation(move || ctx.request_repaint());
         }
+        #[cfg(target_os = "linux")]
+        {
+            let ctx = ctx.clone();
+            vietmail_platform_win::instance::on_show(move || {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ctx.request_repaint();
+            });
+        }
         let bridge = Bridge::new(runtime, host, Arc::new(move || wake_ctx.request_repaint()));
         let mut app = Self {
             bridge,
@@ -1596,7 +1605,6 @@ impl DesktopApp {
 
     /// A notification was clicked: its account's Inbox, and its message when it names one. An
     /// account no longer here leaves the screen as it is.
-    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     fn activate(&mut self, account: AccountId, message: Option<MessageId>) {
         if !self.accounts.iter().any(|a| a.record.id == account) {
             return;
@@ -6466,7 +6474,6 @@ impl DesktopApp {
                 None => {}
             }
         } else if self.accounts_loaded {
-            #[cfg(any(windows, target_os = "macos"))]
             if let Some((account, message)) = vietmail_platform_win::notifier::take_activation() {
                 self.activate(account, message);
             }
@@ -6882,29 +6889,14 @@ fn texts_salutation(p: vietmail_model::SalutationPart) -> &'static str {
     }
 }
 
-/// The system browser for an OAuth sign-in (Windows and macOS).
+/// The system browser for an OAuth sign-in.
 fn system_browser() -> Result<&'static dyn BrowserLauncher, ErrorCode> {
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        Ok(&vietmail_platform_win::browser::SystemBrowser)
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        Err(ErrorCode::PlatformFailure { service: vietmail_core_types::PlatformService::Browser })
-    }
+    Ok(&vietmail_platform_win::browser::SystemBrowser)
 }
 
-/// Opens a link in the system browser (Windows and macOS); elsewhere the link is only shown.
+/// Opens a link in the system browser.
 fn open_url(href: &str) -> Result<(), ErrorCode> {
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        vietmail_platform_win::browser::SystemBrowser.open_url(href)
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let _ = href;
-        Err(ErrorCode::CapabilityMissing { capability: vietmail_core_types::RequiredCapability::Browser })
-    }
+    vietmail_platform_win::browser::SystemBrowser.open_url(href)
 }
 
 /// What the conversation list asks the engine for: with a label open (its display name), the

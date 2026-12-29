@@ -56,9 +56,9 @@ fn options(data_dir: std::path::PathBuf) -> vietmail_host::HostOptions {
     vietmail_host::HostOptions::macos(data_dir, true)
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
-fn options(_: std::path::PathBuf) -> vietmail_host::HostOptions {
-    fail("only Windows and macOS are supported for now")
+#[cfg(target_os = "linux")]
+fn options(data_dir: std::path::PathBuf) -> vietmail_host::HostOptions {
+    vietmail_host::HostOptions::linux(data_dir, true)
 }
 
 fn fail(message: &str) -> ! {

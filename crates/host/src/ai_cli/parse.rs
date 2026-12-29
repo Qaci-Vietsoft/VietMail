@@ -51,7 +51,7 @@ const MAX_FALLBACK_MODELS: usize = 16;
 
 /// Where the tools are looked for, in order: `PATH`, then npm's global folder (`%APPDATA%\npm`:
 /// an app started by double-click may not get the terminal's `PATH`), then `~/.local/bin`, then
-/// on macOS the folders of [`mac_dirs`].
+/// on macOS and Linux the folders of [`unix_dirs`].
 #[derive(Debug, Clone, Default)]
 pub struct SearchDirs {
     pub path: Option<OsString>,
@@ -65,7 +65,7 @@ impl SearchDirs {
     #[must_use]
     pub fn from_env() -> Self {
         let home = home_dir();
-        let extra = if cfg!(target_os = "macos") { mac_dirs(home.as_deref(), subfolders) } else { Vec::new() };
+        let extra = if cfg!(unix) { unix_dirs(home.as_deref(), subfolders) } else { Vec::new() };
         Self { path: env::var_os("PATH"), appdata: env::var_os("APPDATA").map(PathBuf::from), home, extra }
     }
 
@@ -107,11 +107,11 @@ impl SearchDirs {
     }
 }
 
-/// Where the tools and `node` are on a Mac. An app opened from the Dock gets only the system's
-/// folders in its `PATH`, none of the ones a terminal adds: Homebrew (Apple silicon, then Intel),
+/// Where the tools and `node` are on a Mac (most also on Linux). An app opened from the Dock or a
+/// Linux menu gets only the system's folders in its `PATH`, none of the ones a terminal adds: Homebrew (Apple silicon, then Intel),
 /// MacPorts, Claude Code's own installer, npm, Volta, Bun and pnpm, then the Node versions nvm and
 /// fnm keep (fnm's default first, then the newest).
-pub fn mac_dirs(home: Option<&Path>, subfolders: impl Fn(&Path) -> Vec<PathBuf>) -> Vec<PathBuf> {
+pub fn unix_dirs(home: Option<&Path>, subfolders: impl Fn(&Path) -> Vec<PathBuf>) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"].map(PathBuf::from).into();
     let Some(home) = home else { return dirs };
     dirs.extend([".claude/local", ".npm-global/bin", ".volta/bin", ".bun/bin", "Library/pnpm"].map(|d| home.join(d)));
@@ -756,7 +756,7 @@ mod tests {
             names.iter().map(|n| dir.join(n)).collect()
         };
         let dirs: Vec<String> =
-            mac_dirs(Some(home), installed).iter().map(|d| d.to_str().unwrap().replace('\\', "/")).collect();
+            unix_dirs(Some(home), installed).iter().map(|d| d.to_str().unwrap().replace('\\', "/")).collect();
         assert_eq!(
             dirs,
             [
@@ -776,7 +776,7 @@ mod tests {
                 "/Users/alice/Library/Application Support/fnm/aliases/default/bin",
             ]
         );
-        assert_eq!(mac_dirs(None, |_| Vec::new()).len(), 3, "without a home only the shared folders");
+        assert_eq!(unix_dirs(None, |_| Vec::new()).len(), 3, "without a home only the shared folders");
     }
 
     #[test]

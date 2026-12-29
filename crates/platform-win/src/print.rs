@@ -58,6 +58,12 @@ fn preview(path: &Path) -> Result<(), ErrorCode> {
     if opened.is_ok_and(|status| status.success()) { Ok(()) } else { Err(printing_failed()) }
 }
 
+#[cfg(target_os = "linux")]
+fn preview(path: &Path) -> Result<(), ErrorCode> {
+    // The path is absolute (a temporary file we just created).
+    if crate::desktop::open(path.as_os_str()) { Ok(()) } else { Err(printing_failed()) }
+}
+
 #[cfg(windows)]
 fn preview(path: &Path) -> Result<(), ErrorCode> {
     use std::os::windows::ffi::OsStrExt;

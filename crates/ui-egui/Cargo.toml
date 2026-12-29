@@ -42,6 +42,13 @@ tokio = { workspace = true, features = ["rt-multi-thread"] }
 vietmail-net.workspace = true
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["wayland", "x11"] }
+# File choosers of the desktop (GNOME, KDE) through its portal.
+rfd = { version = "0.18", default-features = false, features = ["wayland", "xdg-portal"] }
+# On Wayland, GNOME leaves the title bar to the application.
+winit = { version = "0.30", default-features = false, features = ["wayland-csd-adwaita", "wayland-dlopen"] }
+
 [dev-dependencies]
 tempfile.workspace = true
 

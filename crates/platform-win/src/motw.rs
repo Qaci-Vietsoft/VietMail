@@ -9,6 +9,9 @@
 //!
 //! On macOS the same mark is the `com.apple.quarantine` attribute, which Gatekeeper checks before
 //! the file is first opened.
+//!
+//! Linux has no such mark. The file is created without the permission to run, so a program from
+//! mail does not start until the user allows it.
 
 use std::fs;
 use std::io::Write as _;
@@ -49,6 +52,12 @@ fn mark(path: &Path) -> bool {
         .stdin(std::process::Stdio::null())
         .status()
         .is_ok_and(|status| status.success())
+}
+
+/// Linux has no mark to leave; the file was created without the permission to run.
+#[cfg(target_os = "linux")]
+fn mark(_: &Path) -> bool {
+    true
 }
 
 /// `name`, or `stem (n).ext` for `n > 0`, re-sanitised.
@@ -120,6 +129,12 @@ mod tests {
     fn marked(path: &Path) -> bool {
         let read = std::process::Command::new("/usr/bin/xattr").args(["-p", "com.apple.quarantine"]).arg(path).output().unwrap();
         read.stdout.starts_with(b"0081;")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn marked(path: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::metadata(path).unwrap().permissions().mode() & 0o111 == 0
     }
 
     /// spam-phishing-defense › Làm sạch tên tệp hostile và ghi Mark-of-the-Web.

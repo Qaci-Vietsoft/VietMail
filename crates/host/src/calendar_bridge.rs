@@ -284,7 +284,6 @@ impl CalendarIntegration {
 
     pub(crate) fn open(&self, account: AccountId, event: &CalendarEvent) -> Result<(), ErrorCode> {
         let uri = self.uri(account, event)?;
-        #[cfg(any(windows, target_os = "macos"))]
         if vietmail_platform_win::browser::open_vietcalendar(&uri).is_ok() {
             return Ok(());
         }

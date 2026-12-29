@@ -9,11 +9,13 @@ publish.workspace = true
 [dependencies]
 vietmail-core-types.workspace = true
 vietmail-ports.workspace = true
-vietmail-smime.workspace = true
 zeroize.workspace = true
 getrandom.workspace = true
 aes-gcm.workspace = true
 url.workspace = true
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+vietmail-smime.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 tempfile.workspace = true
@@ -36,6 +38,12 @@ objc2-app-kit = "0.3"
 objc2-avf-audio = "0.3"
 objc2-speech = "0.3"
 objc2-user-notifications = "0.3"
+tempfile.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+secret-service = { version = "6", default-features = false, features = ["rt-default", "crypto-rust"] }
+zbus = "6"
+futures-util = { version = "0.3", default-features = false }
 tempfile.workspace = true
 
 [dev-dependencies]

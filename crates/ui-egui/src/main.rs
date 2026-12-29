@@ -51,7 +51,7 @@ const PREVIEW_PROFILE: bool = cfg!(feature = "preview-profile");
 const PREVIEW_DIR: &str = "VietMail-Preview-20261215-R3";
 
 /// How the start-up messages name this system, its folders and its command line.
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 mod system {
     pub const NAME: &str = "Windows";
     pub const APP_DATA: &str = "%LOCALAPPDATA%";
@@ -72,6 +72,17 @@ mod system {
     pub const TRIAL_DIR: &str = "$HOME/VietMail-Thu";
     pub const NO_OPENGL: &str = "Trên máy ảo, VietMail cần OpenGL 2 trở lên: hãy mở trên máy thật.";
 }
+#[cfg(target_os = "linux")]
+mod system {
+    pub const NAME: &str = "Linux";
+    pub const APP_DATA: &str = "~/.local/share";
+    pub const PREVIEW_PARENT: &str = "~/.local/share/";
+    pub const OPEN_SHELL: &str = "Mở Terminal trong thư mục chứa vietmail-desktop và";
+    pub const PROGRAM: &str = "./vietmail-desktop";
+    pub const TRIAL_DIR: &str = "$HOME/VietMail-Thu";
+    pub const NO_OPENGL: &str = "VietMail cần OpenGL 2 trở lên: cập nhật trình điều khiển đồ họa (Mesa) hoặc mở trên \
+         máy thật.";
+}
 
 /// Why VietMail could not start; each says what the user can do about it.
 #[derive(Debug)]
@@ -80,7 +91,6 @@ enum StartupError {
     NoSafeProfile,
     /// A tester build was given `--data-dir` without a folder after it.
     EmptyDataDir,
-    #[cfg(any(windows, target_os = "macos"))]
     Busy,
     CreateDataDir(PathBuf, std::io::Error),
     Runtime(std::io::Error),
@@ -96,7 +106,6 @@ impl StartupError {
             "Bỏ --data-dir để dùng thư mục mặc định.".to_owned()
         };
         match self {
-            #[cfg(any(windows, target_os = "macos"))]
             Self::Busy => "VietMail đang mở thư mục này nhưng chưa phản hồi. Hãy đợi một lát rồi thử lại. Nếu vẫn không được, hãy đóng cửa sổ VietMail cũ rồi mở lại.".to_owned(),
             Self::NoSafeProfile => format!(
                 "Bản thử nghiệm không tìm thấy thư mục {} nên không mở, để không ghi vào hồ \
@@ -198,17 +207,7 @@ fn pick_data_dir(
 
 fn data_dir() -> Result<PathBuf, StartupError> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    pick_data_dir(flag(&args, "--data-dir"), PREVIEW_PROFILE, local_app_data(), default_data_dir)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn local_app_data() -> Option<OsString> {
-    std::env::var_os("LOCALAPPDATA")
-}
-
-#[cfg(target_os = "macos")]
-fn local_app_data() -> Option<OsString> {
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Application Support").into_os_string())
+    pick_data_dir(flag(&args, "--data-dir"), PREVIEW_PROFILE, vietmail_host::user_data_dir(), default_data_dir)
 }
 
 /// A Remote Desktop session (`SESSIONNAME` is `RDP-Tcp#n` there, `Console` locally).
@@ -249,15 +248,9 @@ fn options(dir: PathBuf) -> HostOptions {
     HostOptions::macos(dir, true)
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
-fn options(_dir: PathBuf) -> HostOptions {
-    unimplemented_platform()
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-fn unimplemented_platform() -> ! {
-    eprintln!("vietmail-desktop: only Windows and macOS are supported for now");
-    std::process::exit(1)
+#[cfg(target_os = "linux")]
+fn options(dir: PathBuf) -> HostOptions {
+    HostOptions::linux(dir, true)
 }
 
 fn main() -> ExitCode {
@@ -270,7 +263,6 @@ fn main() -> ExitCode {
 fn start() -> Result<(), StartupError> {
     let dir = data_dir()?;
     std::fs::create_dir_all(&dir).map_err(|e| StartupError::CreateDataDir(dir.clone(), e))?;
-    #[cfg(any(windows, target_os = "macos"))]
     let _profile_guard = {
         use vietmail_platform_win::instance::{Launch, enter};
         match enter(&dir).map_err(|e| StartupError::CreateDataDir(dir.clone(), e))? {
@@ -279,7 +271,6 @@ fn start() -> Result<(), StartupError> {
             Launch::Unavailable => return Err(StartupError::Busy),
         }
     };
-    #[cfg(any(windows, target_os = "macos"))]
     if let Err(e) = vietmail_platform_win::notifier::register() {
         eprintln!("VietMail không đăng ký được thông báo: {e}");
     }
@@ -304,6 +295,12 @@ fn start() -> Result<(), StartupError> {
     // An empty icon keeps the one in VietMail.app; eframe would put its own in the Dock.
     #[cfg(target_os = "macos")]
     let viewport = viewport.with_icon(eframe::egui::IconData::default());
+    // The name Linux desktops group the window under.
+    #[cfg(target_os = "linux")]
+    let viewport = match eframe::icon_data::from_png_bytes(include_bytes!("../assets/vietmail.png")) {
+        Ok(icon) => viewport.with_app_id("vietmail").with_icon(icon),
+        Err(_) => viewport.with_app_id("vietmail"),
+    };
     let native = eframe::NativeOptions {
         renderer,
         viewport: viewport

@@ -19,7 +19,7 @@ pub fn validate_url(raw: &str) -> Result<String, ErrorCode> {
     Ok(url.into())
 }
 
-/// `ShellExecuteW("open", url)`; `/usr/bin/open` on macOS.
+/// `ShellExecuteW("open", url)`; `/usr/bin/open` on macOS, `xdg-open` on Linux.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemBrowser;
 
@@ -61,6 +61,12 @@ fn shell_open(url: &str) -> Result<(), ErrorCode> {
     } else {
         Err(ErrorCode::PlatformFailure { service: PlatformService::Browser })
     }
+}
+
+#[cfg(target_os = "linux")]
+fn shell_open(url: &str) -> Result<(), ErrorCode> {
+    // `url` was validated: it starts with its scheme.
+    if crate::desktop::open(url.as_ref()) { Ok(()) } else { Err(ErrorCode::PlatformFailure { service: PlatformService::Browser }) }
 }
 
 #[cfg(windows)]

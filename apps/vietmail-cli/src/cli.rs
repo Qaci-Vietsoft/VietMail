@@ -269,14 +269,8 @@ fn new_oauth_account(args: &mut Vec<String>, input: &mut impl BufRead) -> Result
     Ok(NewOAuthAccount { address, provider, server, oauth, client_secret })
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 async fn add_oauth(host: &Host, new: NewOAuthAccount) -> Result<Value, ErrorCode> {
     host.add_account_oauth(new, &vietmail_platform_win::browser::SystemBrowser).await.map(|record| to_value(&record))
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-async fn add_oauth(_: &Host, _: NewOAuthAccount) -> Result<Value, ErrorCode> {
-    Err(ErrorCode::PlatformFailure { service: vietmail_core_types::PlatformService::Browser })
 }
 
 fn account_server(args: &mut Vec<String>) -> Result<(EmailAddress, ProviderKind, ServerConfig), Invalid> {

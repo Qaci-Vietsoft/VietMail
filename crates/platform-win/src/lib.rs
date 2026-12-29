@@ -16,6 +16,9 @@
 //! client. The modules under `macos/` are its own: `keychain` (`SecretStore`), `cert_store`
 //! (S/MIME on the Keychain), `notifier`, `speech`, `spell` and `instance`.
 //!
+//! Linux shares the same four. The modules under `linux/` are its own: `keyring` (`SecretStore`),
+//! `notifier` and `instance`. It has no S/MIME, speech or spelling adapter.
+//!
 //! `unsafe` is denied crate-wide; only the FFI modules opt in with `#[allow(unsafe_code)]`, each
 //! block justified by a `// SAFETY:` comment.
 #![deny(unsafe_code)]
@@ -24,11 +27,14 @@
 pub mod folders;
 pub mod gpg_agent;
 pub mod token_vault;
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 mod secret_names;
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub mod browser;
+#[cfg(target_os = "linux")]
+#[path = "linux/desktop.rs"]
+mod desktop;
 #[cfg(windows)]
 pub mod cng;
 #[cfg(windows)]
@@ -38,19 +44,28 @@ pub mod credential_manager;
 pub mod cert_store;
 #[cfg(target_os = "macos")]
 pub mod keychain;
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(target_os = "linux")]
+#[path = "linux/keyring.rs"]
+pub mod keyring;
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub mod motw;
 #[cfg(windows)]
 pub mod instance;
 #[cfg(target_os = "macos")]
 #[path = "macos/instance.rs"]
 pub mod instance;
+#[cfg(target_os = "linux")]
+#[path = "linux/instance.rs"]
+pub mod instance;
 #[cfg(windows)]
 pub mod notifier;
 #[cfg(target_os = "macos")]
 #[path = "macos/notifier.rs"]
 pub mod notifier;
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(target_os = "linux")]
+#[path = "linux/notifier.rs"]
+pub mod notifier;
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub mod print;
 #[cfg(windows)]
 pub mod speech;

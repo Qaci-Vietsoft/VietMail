@@ -245,8 +245,8 @@ pub fn bold(text: impl Into<String>, size: f32) -> RichText {
 }
 
 /// Be Vietnam Pro (SIL OFL 1.1, bundled: every Vietnamese letter at 400 / 500 / 700) for the
-/// interface; Consolas (Menlo on macOS) for code. Segoe UI, Segoe UI Symbol and Segoe UI Emoji, when Windows has
-/// them (Apple Symbols and Arial Unicode on macOS), only fill in characters the bundled faces lack (symbols, emoji typed in a message).
+/// interface; Consolas (Menlo on macOS, DejaVu Sans Mono on Linux) for code. Segoe UI, Segoe UI Symbol and Segoe UI Emoji, when Windows has
+/// them (Apple Symbols and Arial Unicode on macOS, DejaVu Sans on Linux), only fill in characters the bundled faces lack (symbols, emoji typed in a message).
 fn fonts() -> egui::FontDefinitions {
     use egui::epaint::text::FontData;
     let mut defs = egui::FontDefinitions::empty();
@@ -282,6 +282,23 @@ fn fonts() -> egui::FontDefinitions {
         if let Ok(bytes) = std::fs::read(dir.join("Menlo.ttc")) {
             add("menlo", FontData::from_owned(bytes));
             mono.push("menlo".to_owned());
+        }
+    }
+    if cfg!(target_os = "linux") {
+        let dir = std::path::Path::new("/usr/share/fonts");
+        // Debian and Ubuntu, Fedora, Arch.
+        let read = |file: &str| {
+            ["truetype/dejavu", "dejavu-sans-fonts", "dejavu-sans-mono-fonts", "TTF"]
+                .iter()
+                .find_map(|folder| std::fs::read(dir.join(folder).join(file)).ok())
+        };
+        if let Some(bytes) = read("DejaVuSans.ttf") {
+            add("dejavu", FontData::from_owned(bytes));
+            fallbacks.push("dejavu".to_owned());
+        }
+        if let Some(bytes) = read("DejaVuSansMono.ttf") {
+            add("dejavumono", FontData::from_owned(bytes));
+            mono.push("dejavumono".to_owned());
         }
     }
     let chain = |first: &str| std::iter::once(first.to_owned()).chain(fallbacks.iter().cloned()).collect::<Vec<_>>();

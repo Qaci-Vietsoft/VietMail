@@ -29,10 +29,12 @@ pub fn rsvp_queued(calendar: &CalendarSync) -> (String, bool) {
 }
 
 /// A sentence about a Windows service, naming the system VietMail runs on; for OpenPGP also the
-/// programs that Gpg4win and its Kleopatra are on macOS.
+/// programs that Gpg4win and its Kleopatra are there.
 pub(crate) fn on_this_system(text: &str) -> String {
     if cfg!(target_os = "macos") {
         text.replace("Windows", "macOS").replace("Gpg4win", "GPG Suite").replace("Kleopatra", "GPG Keychain")
+    } else if cfg!(target_os = "linux") {
+        text.replace("Windows", "Linux").replace("Gpg4win", "GnuPG")
     } else {
         text.to_owned()
     }
@@ -42,8 +44,11 @@ pub(crate) fn on_this_system(text: &str) -> String {
 #[cfg(target_os = "macos")]
 pub const SPELL_NO_DICTIONARY: &str = "Máy Mac này chưa có từ điển tiếng Việt để soát chính tả. Xem Cài đặt hệ thống › \
      Bàn phím › Đầu vào văn bản, rồi thử lại.";
+/// Spell checking refused: only `vs-proof-vi` checks spelling on Linux.
+#[cfg(target_os = "linux")]
+pub const SPELL_NO_DICTIONARY: &str = "Bản Linux chưa kiểm tra được chính tả tiếng Việt.";
 /// Spell checking refused: Windows has no Vietnamese dictionary yet (and no `vs-proof-vi`).
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 pub const SPELL_NO_DICTIONARY: &str = "Máy chưa có từ điển tiếng Việt để soát chính tả. Vào Cài đặt Windows › Thời gian \
      và ngôn ngữ › Ngôn ngữ và vùng › Thêm ngôn ngữ › Tiếng Việt, rồi thử lại.";
 
@@ -242,19 +247,23 @@ pub fn event_span(start: &CalendarTime, end: Option<&CalendarTime>) -> String {
 /// Đọc chính tả found no recognizer. VietMail dictates in Vietnamese (`vi-VN`) through the
 /// Windows desktop speech recognizer (SAPI), which Windows does not offer in Vietnamese; Windows 11
 /// voice typing (Windows + H) lists Vietnamese among its languages.
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 pub const DICTATION_NO_VIETNAMESE: &str = "Windows không cung cấp tiếng Việt cho Đọc chính tả. \
      Hãy bấm vào ô nội dung thư rồi nhấn Windows + H.";
+
+/// Đọc chính tả has no recognizer on Linux.
+#[cfg(target_os = "linux")]
+pub const DICTATION_NO_VIETNAMESE: &str = "Bản Linux chưa có Đọc chính tả bằng giọng nói.";
 
 /// Đọc chính tả found no recognizer: this version of macOS does not know Vietnamese.
 #[cfg(target_os = "macos")]
 pub const DICTATION_NO_VIETNAMESE: &str = "Bản macOS này không nhận dạng được giọng nói tiếng Việt.";
 
-/// The tooltip of the disabled "Đọc chính tả" on macOS.
-#[cfg(target_os = "macos")]
+/// The tooltip of the disabled "Đọc chính tả" on macOS and Linux.
+#[cfg(not(windows))]
 pub const DICTATION_UNAVAILABLE: &str = DICTATION_NO_VIETNAMESE;
 /// The tooltip of the disabled "Đọc chính tả" once Windows said it has no Vietnamese recognizer.
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 pub const DICTATION_UNAVAILABLE: &str =
     "Windows không có nhận dạng giọng nói tiếng Việt cho tính năng này. Thử phím Windows + H trong ô nội dung thư.";
 
@@ -276,6 +285,8 @@ pub fn error(e: &ErrorCode) -> String {
         ErrorCode::CapabilityMissing { capability: vietmail_core_types::RequiredCapability::TextToSpeech } => {
             if cfg!(target_os = "macos") {
                 "macOS chưa có giọng đọc cho ngôn ngữ này. Tải giọng trong Cài đặt hệ thống › Trợ năng.".into()
+            } else if cfg!(target_os = "linux") {
+                "Bản Linux chưa đọc được thư thành tiếng.".into()
             } else {
                 "Windows chưa có giọng đọc cho ngôn ngữ này.".into()
             }
@@ -453,6 +464,9 @@ pub fn platform_failure(service: PlatformService) -> String {
         PlatformService::Printing => {
             "Windows không mở được bản in: thử lại, hoặc dùng \"Xuất bản in (HTML)\" rồi in từ trình duyệt."
         }
+        PlatformService::CredentialStore if cfg!(target_os = "linux") => {
+            "Không lưu được mật khẩu: VietMail cần GNOME Keyring hoặc KWallet đang chạy và đã mở khóa."
+        }
         PlatformService::CredentialStore => {
             "Không lưu được mật khẩu vào Windows. Hãy thử lại."
         }
@@ -595,10 +609,12 @@ pub mod ai {
     pub const LINK_SHORT: &str = "Mở trình duyệt để đăng nhập Google. Không cần khóa API.";
     pub const LINK_ROUTE: &str = "Liên kết Google";
     pub const KEY_LABEL: &str = "Khóa API";
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     pub const KEY_WHERE: &str = "Lưu trong Windows Credential Manager.";
     #[cfg(target_os = "macos")]
     pub const KEY_WHERE: &str = "Lưu trong Keychain của macOS.";
+    #[cfg(target_os = "linux")]
+    pub const KEY_WHERE: &str = "Lưu trong kho khóa của máy (GNOME Keyring, KWallet).";
     pub const SERVICE: &str = "Dịch vụ AI";
     pub const LINK_NOT_PACKAGED: &str = "Bản VietMail này chưa kèm cấu hình liên kết Gemini (OAuth): dùng API key bên \
          dưới, hoặc cài bản phát hành có liên kết Gemini.";
@@ -1351,7 +1367,7 @@ mod tests {
         assert!(rules_where(None, "an@gmail.com").contains("Sieve"));
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     #[test]
     fn missing_dictation_says_windows_has_no_vietnamese_recognizer_and_points_to_voice_typing() {
         use vietmail_core_types::RequiredCapability;
@@ -1445,7 +1461,7 @@ mod tests {
     #[test]
     fn missing_services_are_named_in_plain_vietnamese() {
         for (capability, name) in [
-            (RequiredCapability::SpellChecker, if cfg!(target_os = "macos") { "từ điển tiếng Việt" } else { "Thêm ngôn ngữ › Tiếng Việt" }),
+            (RequiredCapability::SpellChecker, if cfg!(windows) { "Thêm ngôn ngữ › Tiếng Việt" } else { "tiếng Việt" }),
             (RequiredCapability::PrintService, "dịch vụ in hệ thống"),
             (RequiredCapability::CloudUpload, "lưu trữ đám mây"),
         ] {

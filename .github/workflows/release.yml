@@ -1,5 +1,6 @@
-# Builds the Windows, macOS and Linux packages and publishes them on the tag's GitHub release (a pre-release),
-# with SHA256SUMS.txt. The packages are named <app-id>-<version>-<platform>.zip, as for every VietSoft app.
+# Builds the Windows, macOS and Linux packages and publishes them on the tag's GitHub release, with
+# SHA256SUMS.txt. A version with a suffix, such as 1.0.0-beta.2, is published as a pre-release.
+# The packages are named <app-id>-<version>-<platform>.zip, as for every VietSoft app.
 # To release: set the version in Cargo.toml and f-app.toml, add its section to CHANGELOG.md (it becomes
 # the release notes), then push the tag v<version>.
 # Run by hand (Actions > Release > Run workflow), it only builds the packages and publishes nothing.
@@ -86,7 +87,9 @@ jobs:
           sha256sum "vietmail-$VERSION-windows-x64.zip" "vietmail-$VERSION-macos-arm64.zip" \
             "vietmail-$VERSION-linux-x64.zip" | tee SHA256SUMS.txt
           awk -v heading="## $VERSION " 'index($0, heading) == 1 { on = 1; next } on && /^## / { exit } on' ../CHANGELOG.md > notes.md
-          gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease \
+          prerelease=false
+          case "$VERSION" in *-*) prerelease=true ;; esac
+          gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease="$prerelease" \
             --title "VietMail v$VERSION — Windows, macOS và Linux" --notes-file notes.md \
             "vietmail-$VERSION-windows-x64.zip" "vietmail-$VERSION-macos-arm64.zip" \
             "vietmail-$VERSION-linux-x64.zip" SHA256SUMS.txt

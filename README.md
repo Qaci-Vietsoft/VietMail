@@ -364,7 +364,7 @@ máy Linux: xem đầu tệp [`scripts/package-linux.sh`](scripts/package-linux.
 1. Đổi phiên bản trong `Cargo.toml`, `f-app.toml` và README; chạy `cargo update --workspace` để cập nhật `Cargo.lock`.
 2. Thêm mục `## <phiên bản> (<ngày>)` vào [`CHANGELOG.md`](CHANGELOG.md); mục này thành ghi chú phát hành.
 3. Khi `main` qua CI, đẩy tag `v<phiên bản>`. Workflow [`release.yml`](.github/workflows/release.yml) dựng gói Windows,
-   macOS và Linux, chạy test macOS và Linux, rồi đăng cả ba gói cùng `SHA256SUMS.txt` lên GitHub Releases dưới dạng bản thử nghiệm.
+   macOS và Linux, chạy test macOS và Linux, rồi đăng cả ba gói cùng `SHA256SUMS.txt` lên GitHub Releases. Phiên bản có hậu tố, như `1.0.0-beta.2`, được đăng dưới dạng bản thử nghiệm (pre-release).
 
 ## Kiểm tra Spec với OpenSpec CLI
 

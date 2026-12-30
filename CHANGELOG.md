@@ -4,7 +4,7 @@ Ghi chú phát hành trên GitHub lấy từ mục của đúng phiên bản tro
 
 ## 0.2.3 (29/12/2026)
 
-Bản thử nghiệm cho Windows x64, macOS 11 trở lên (Apple Silicon và Intel) và Linux x64 (Ubuntu 22.04 hoặc bản tương đương trở lên). Đây là bản Linux đầu tiên.
+Bản cho Windows x64, macOS 11 trở lên (Apple Silicon và Intel) và Linux x64 (Ubuntu 22.04 hoặc bản tương đương trở lên). Đây là bản Linux đầu tiên.
 
 **Mới: bản Linux**
 - Đọc, soạn, gửi thư, thông báo thư mới, in, trợ lý AI và OpenPGP (cần GnuPG).
